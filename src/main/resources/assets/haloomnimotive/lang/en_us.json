@@ -1,0 +1,12 @@
+{
+  "item.haloomnimotive.carkey": "Car Key",
+  "block.haloomnimotive.design_desk": "Design Desk",
+  "block.haloomnimotive.lathe": "Lathe",
+  "haloomnimotive.configuration.title": "Halo OmniMotive Configs",
+  "haloomnimotive.configuration.section.haloomnimotive.common.toml": "Halo OmniMotive Configs",
+  "haloomnimotive.configuration.section.haloomnimotive.common.toml.title": "Halo OmniMotive Configs",
+  "haloomnimotive.configuration.items": "Item List",
+  "haloomnimotive.configuration.logDirtBlock": "Log Dirt Block",
+  "haloomnimotive.configuration.magicNumberIntroduction": "Magic Number Text",
+  "haloomnimotive.configuration.magicNumber": "Magic Number"
+}
