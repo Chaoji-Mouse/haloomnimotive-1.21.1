@@ -39,10 +39,15 @@ public class M12Vehicle extends Entity implements GeoEntity {
     private static final double NATURAL_DECEL = 2.5;       // m/s^2 (no input)
     private static final double TURN_RADIUS = 8.0;         // m at full lock (below cap)
     private static final double OMEGA_CAP = 2.0;           // rad/s
-    private static final double DRIFT_STEER_INERTIA = 3.5;   // 1/s, yaw rate follows input during a drift (with-turn fine-tune)
-    private static final double DRIFT_COUNTER_RESISTANCE = 1.2; // 1/s, much stronger resistance when counter-steering
-    private static final double INERTIA_SPEED_SCALE = 0.05;  // per m/s: drift inertia grows with speed
-    private static final double STEER_RAMP_RATE = 6.0;       // rad/s^2, linear steering-rate ramp (gripped, no instant lock)
+    private static final double DRIFT_MIN_OMEGA = 1.5;     // rad/s, floor for the drift target yaw rate (kills low-speed understeer)
+    private static final double DRIFT_FLOOR_START = 4.0;   // m/s: the drift min-omega floor starts ramping in at this speed
+    private static final double DRIFT_FLOOR_FULL = 9.0;    // m/s: the drift min-omega floor is fully active at this speed (~drift entry)
+    private static final double STOP_DRIFT_SPEED = 0.5;    // m/s: below this the drift ends (vehicle effectively stopped)
+    private static final double DRIFT_STEER_INERTIA = 8.0;   // 1/s, yaw rate follows input during a drift (with-turn fine-tune)
+    private static final double DRIFT_COUNTER_RESISTANCE = 2.0; // 1/s, much stronger resistance when counter-steering
+    private static final double INERTIA_SPEED_SCALE = 0.12;  // per m/s: drift inertia grows with speed
+    private static final double STEER_RAMP_RATE = 3.0;       // rad/s^2, linear steering-rate ramp (gripped, no instant lock)
+    private static final double STEER_COUNTER_RAMP_RATE = 3.0; // rad/s^2, ramp when counter-steering (wheel not back to center yet; same as base for now, tunable separately)
     private static final double GRAVITY = 9.81;            // m/s^2
     private static final double DRIFT_G_ENTER = 1.0;       // grip limit: steering lateral G needed to start a drift (~25 km/h with R=5)
     private static final double DRIFT_G_EXIT = 0.4;        // slide-based G below which a drift ends
@@ -135,29 +140,33 @@ public class M12Vehicle extends Entity implements GeoEntity {
         return false;
     }
 
-    // Server-authoritative movement: without this, the riding client sends ServerboundMoveVehiclePacket
-    // (isControlledByLocalInstance is true while the local player drives) and the server teleports the
-    // vehicle back to the client's stale position every tick, fighting the server-side physics. As a result
-    // the vehicle only appeared to move after the player dismounted. Returning false keeps movement server-side.
-    @Override
-    public boolean isControlledByLocalInstance() {
-        return false;
-    }
+    // Driving control flow uses the vanilla default isControlledByLocalInstance():
+    // - The driver's client (controlling passenger is a LocalPlayer) is locally controlled: it runs
+    //   its own prediction and sends ServerboundMoveVehiclePacket with fresh positions each tick.
+    //   Server position packets are NOT applied to it (ClientPacketListener.handleMoveEntity skips
+    //   locally-controlled entities), so prediction is the only mover - smooth, zero input latency.
+    // - On the server it is NOT locally controlled (passenger is a ServerPlayer): the server runs the
+    //   authoritative physics and ServerGamePacketListenerImpl.handleMoveVehicle re-anchors the server
+    //   vehicle to the driver's predicted position each tick.
+    // - Remote clients / parked vehicles are not locally controlled and follow the synced position.
+    // (The previous "return false" override existed when the client did not predict and kept sending
+    // stale spawn positions that pinned the vehicle - "only moved after dismount". Prediction now
+    // sends fresh positions, so the override is removed.)
 
     // Collision box: default vanilla-style box from the EntityType's sized(width, height).
     // Square footprint, bottom at the entity position. (Previously a custom rectangular box
     // snapped to the nearest axis, which jumped orientation at 45-degree headings.)
 
-    // --- Tick / physics (server only) ---
+    // --- Tick / physics ---
     @Override
     public void tick() {
         super.tick();
         if (this.level().isClientSide) {
-            // Client-side prediction for the locally-driven vehicle: run the same physics so the
-            // client vehicle moves itself every tick and the renderer interpolates smoothly
-            // (the server remains authoritative and reconciles via its position packets).
-            // Other players' vehicles just follow the server's synced position.
-            if (this.getControllingPassenger() instanceof Player p && p.isLocalPlayer()) {
+            // The driver's client predicts the vehicle (isControlledByLocalInstance is true when the
+            // controlling passenger is the local player), so it renders smoothly with zero input lag;
+            // server position packets are skipped for it, so prediction is the only mover. Remote and
+            // parked vehicles are not locally controlled and just follow the server's synced stream.
+            if (this.isControlledByLocalInstance()) {
                 this.runPhysicsAndMove();
             }
             return;
@@ -213,13 +222,25 @@ public class M12Vehicle extends Entity implements GeoEntity {
         // heading carries inertia that scales with speed (higher speed -> stronger resistance).
         boolean steering = a != d;
         double omega = steering ? Math.min(this.speed / TURN_RADIUS, OMEGA_CAP) : 0.0;
+        // During a drift the rear slides out, so the target yaw rate may exceed the kinematic
+        // (gripped) turn rate. Floor it so a low-speed drift actually rotates instead of pushing
+        // wide (understeer): at low speed speed/8 is tiny, which keeps the drift radius pinned to
+        // TURN_RADIUS. The floor is ramped in with speed so a car slowing toward a stop loses its
+        // drift rotation instead of spinning in place (the raw floor would force 1.5 rad/s even at
+        // 0 speed); it is fully active by the drift-entry speed and phases out once speed/8 exceeds
+        // DRIFT_MIN_OMEGA (>12 m/s), with OMEGA_CAP bounding it above. Gripped steering keeps using
+        // the kinematic omega; the drift-entry lateral-G check below uses the ACTUAL yaw rate.
+        double floorRamp = Mth.clamp((this.speed - DRIFT_FLOOR_START) / (DRIFT_FLOOR_FULL - DRIFT_FLOOR_START), 0.0, 1.0);
+        double driftOmega = steering
+                ? Math.min(Math.max(this.speed / TURN_RADIUS, DRIFT_MIN_OMEGA * floorRamp), OMEGA_CAP)
+                : 0.0;
         int turn = a ? -1 : 1; // A = left = decreasing yaw (sign to verify in-game)
         if (this.drifting) {
             // Drift steering carries inertia: the yaw rate follows input but builds/decays slowly,
             // and the resistance scales with speed. With no input the current rotation is HELD
             // (the drift keeps turning); counter-steering (input opposite the current rotation)
             // faces much stronger resistance, so the player has to fight the drift's momentum.
-            double targetYawRate = steering ? turn * omega : this.yawRate;
+            double targetYawRate = steering ? turn * driftOmega : this.yawRate;
             boolean counterSteer = steering && (turn * this.yawRate) < 0.0;
             double base = counterSteer ? DRIFT_COUNTER_RESISTANCE : DRIFT_STEER_INERTIA;
             double response = base / (1.0 + this.speed * INERTIA_SPEED_SCALE);
@@ -227,19 +248,27 @@ public class M12Vehicle extends Entity implements GeoEntity {
             this.setYRot(this.getYRot() + (float) (this.yawRate * DT * 180.0 / Math.PI));
         } else {
             // Gripped: the steering rate ramps up/down linearly toward the target - pressing A/D
-            // does not instantly snap to full lock.
+            // does not instantly snap to full lock, and releasing linearly returns to center.
+            // Counter-steering (input opposite the current rotation, the wheel hasn't returned to
+            // center yet) uses its own ramp rate; once the yaw rate matches the input side it
+            // falls back to the base rate.
             double targetYawRate = steering ? turn * omega : 0.0;
+            double rampRate = (steering && (turn * this.yawRate) < 0.0)
+                    ? STEER_COUNTER_RAMP_RATE : STEER_RAMP_RATE;
             if (this.yawRate < targetYawRate) {
-                this.yawRate = Math.min(targetYawRate, this.yawRate + STEER_RAMP_RATE * DT);
+                this.yawRate = Math.min(targetYawRate, this.yawRate + rampRate * DT);
             } else if (this.yawRate > targetYawRate) {
-                this.yawRate = Math.max(targetYawRate, this.yawRate - STEER_RAMP_RATE * DT);
+                this.yawRate = Math.max(targetYawRate, this.yawRate - rampRate * DT);
             }
             this.setYRot(this.getYRot() + (float) (this.yawRate * DT * 180.0 / Math.PI));
         }
 
-        // Lateral G from the intended turn - used to ENTER a drift. Uses the target omega so the
-        // entry is instant (not delayed by the drift steering inertia).
-        double lateralG = steering ? this.speed * omega / GRAVITY : 0.0;
+        // Lateral G the vehicle is ACTUALLY experiencing - used to ENTER a drift. Uses the real
+        // yaw rate (updated above) instead of the target omega, so a drift starts only when the
+        // car is actually cornering above the grip limit (a quick A/D tap doesn't build enough
+        // yaw to trip it). At full lock the settled yaw rate still equals the kinematic omega,
+        // so the trigger speed (~32 km/h) is unchanged.
+        double lateralG = steering ? this.speed * Math.abs(this.yawRate) / GRAVITY : 0.0;
 
         // Drift state machine.
         // A drift is entered from steering lateral G. While steering input is held it never exits,
@@ -249,7 +278,9 @@ public class M12Vehicle extends Entity implements GeoEntity {
         if (this.drifting) {
             float slide = Math.abs(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
             double driftG = slide / DRIFT_SLIDE_FULL_G_DEG;
-            if (!steering && driftG < DRIFT_G_EXIT) {
+            // The drift also ends once the vehicle effectively stops - a stopped car isn't
+            // drifting, and holding the steering must not let it rotate in place.
+            if ((!steering && driftG < DRIFT_G_EXIT) || this.speed < STOP_DRIFT_SPEED) {
                 this.drifting = false;
                 this.recovering = true;
             }

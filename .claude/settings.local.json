@@ -26,7 +26,8 @@
       "Bash(python -)",
       "Bash(mv geo/warthog.geo.json geo/m12.geo.json)",
       "Bash(mv textures/entity/warthog.png textures/entity/m12.png)",
-      "Bash(mv animations/warthog.animation.json animations/m12.animation.json)"
+      "Bash(mv animations/warthog.animation.json animations/m12.animation.json)",
+      "Bash(echo \"EXIT=$?\")"
     ]
   }
 }
