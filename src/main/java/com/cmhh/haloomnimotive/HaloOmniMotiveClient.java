@@ -2,6 +2,7 @@ package com.cmhh.haloomnimotive;
 
 import com.cmhh.haloomnimotive.block.entity.client.DesignDeskRenderer;
 import com.cmhh.haloomnimotive.block.entity.client.LatheRenderer;
+import com.cmhh.haloomnimotive.entity.client.M12Renderer;
 
 import net.minecraft.client.Minecraft;
 import net.neoforged.api.distmarker.Dist;
@@ -33,6 +34,7 @@ public class HaloOmniMotiveClient {
     private static void registerRenderers(EntityRenderersEvent.RegisterRenderers event) {
         event.registerBlockEntityRenderer(HaloOmniMotive.DESIGN_DESK_BE.get(), DesignDeskRenderer::new);
         event.registerBlockEntityRenderer(HaloOmniMotive.LATHE_BE.get(), LatheRenderer::new);
+        event.registerEntityRenderer(HaloOmniMotive.M12.get(), M12Renderer::new);
     }
 
     @SubscribeEvent

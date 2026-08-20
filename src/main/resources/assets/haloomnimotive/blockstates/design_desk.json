@@ -1,7 +1,8 @@
 {
   "variants": {
-    "": {
-      "model": "haloomnimotive:block/design_desk"
-    }
+    "facing=north": { "model": "haloomnimotive:block/design_desk" },
+    "facing=east": { "model": "haloomnimotive:block/design_desk", "y": 90 },
+    "facing=south": { "model": "haloomnimotive:block/design_desk", "y": 180 },
+    "facing=west": { "model": "haloomnimotive:block/design_desk", "y": 270 }
   }
 }

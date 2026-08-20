@@ -1,19 +1,27 @@
 package com.cmhh.haloomnimotive.block;
 
+import com.cmhh.haloomnimotive.HaloOmniMotive;
 import com.cmhh.haloomnimotive.block.entity.LatheBlockEntity;
 import com.mojang.serialization.MapCodec;
 
 import net.minecraft.core.BlockPos;
-import net.minecraft.world.level.block.BaseEntityBlock;
+import net.minecraft.core.Direction;
+import net.minecraft.world.item.context.BlockPlaceContext;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 import org.jetbrains.annotations.Nullable;
 
-// Lathe block with a block entity, animated via GeckoLib (custom model/texture).
-public class LatheBlock extends BaseEntityBlock {
+import java.util.List;
+
+// Lathe machine block with a block entity, animated via GeckoLib.
+// Multi-block footprint: 2 x 2 cells (master + right + back + diagonal), 1 block high.
+// Faces away from the player on placement.
+public class LatheBlock extends MultiBlockHorizontalBlock {
     public LatheBlock(BlockBehaviour.Properties properties) {
         super(properties);
     }
@@ -21,6 +29,34 @@ public class LatheBlock extends BaseEntityBlock {
     @Override
     protected MapCodec<? extends LatheBlock> codec() {
         return simpleCodec(LatheBlock::new);
+    }
+
+    @Override
+    protected List<BlockPos> footprintOffsets(Direction facing) {
+        Direction right = facing.getOpposite().getClockWise();
+        Direction back = facing;
+
+        return List.of(
+            BlockPos.ZERO,
+            new BlockPos(right.getStepX(), 0, right.getStepZ()),
+            new BlockPos(back.getStepX(), 0, back.getStepZ()),
+            new BlockPos(right.getStepX() + back.getStepX(), 0, right.getStepZ() + back.getStepZ())
+        );
+    }
+
+    @Override
+    protected Block fillerBlock() {
+        return HaloOmniMotive.COLLISION_FILLER_BLOCK.get();
+    }
+
+    @Override
+    protected VoxelShape cellShape() {
+        return Block.box(0, 0, 0, 16, 16, 16); // 1 block high
+    }
+
+    @Override
+    protected Direction getPlacementFacing(BlockPlaceContext context) {
+        return context.getHorizontalDirection().getOpposite();
     }
 
     @Override

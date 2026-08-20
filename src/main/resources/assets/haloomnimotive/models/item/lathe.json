@@ -1,3 +1,6 @@
 {
-  "parent": "haloomnimotive:block/lathe"
+  "parent": "minecraft:item/generated",
+  "textures": {
+    "layer0": "haloomnimotive:item/lathe"
+  }
 }

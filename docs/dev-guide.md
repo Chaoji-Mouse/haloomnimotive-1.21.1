@@ -6,8 +6,8 @@
 
 ## 环境要求
 
-- **JDK 21**（Temurin / Eclipse Adoptium 均可）
-- 构建工具：项目使用 Gradle Wrapper（`gradlew` / `gradlew.bat`）；本机也缓存了 Gradle 8.14.2 可用于直接构建（见下文）
+- **JDK 21**（Temurin / Eclipse Adoptium 均可；`gradlew.bat` 已内置本机 JDK 21 路径作为默认值）
+- 构建工具：项目使用 Gradle Wrapper（`gradlew` / `gradlew.bat`，Gradle 9.2.1）
 - IDE：VS Code（配合 Java 与 Gradle 扩展）或 IntelliJ IDEA
 
 ## 构建与运行
@@ -20,15 +20,7 @@
 
 产物位于 `build/libs/haloomnimotive-1.0.0.jar`。
 
-> 本机当前推荐使用下列命令（原因见「网络/代理问题」章节）：
-
-```bash
-# 用缓存的 Gradle 8.14.2 直接构建（绕开损坏的 wrapper 发行版）
-~/.gradle/wrapper/dists/gradle-8.14.2-bin/2pb3mgt1p815evrl3weanttgr/gradle-8.14.2/bin/gradle \
-  -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=7890 \
-  -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=7890 \
-  build --no-configuration-cache
-```
+> **当前标准流程即 `./gradlew.bat build`**（Gradle 9.2.1，配置缓存正常，无需代理）。此前环境问题时的规避命令见下文「历史记录：旧规避方式」。
 
 ### 运行任务
 
@@ -48,7 +40,7 @@ gradle data
 
 ## 网络 / 代理问题解决记录
 
-> 本节记录本机（Windows + Clash 代理）遇到的 Gradle 网络问题及解决办法，供后续开发参考。
+> 本节记录本机（Windows + Clash 代理）遇到的 Gradle 网络问题及解决办法，供后续开发参考。**当前标准流程（wrapper 9.2.1，依赖已缓存）无需代理**；仅当环境变化 / 缓存清空需重新下载时参考本节。
 
 ### 现象
 
@@ -110,13 +102,25 @@ curl -sL -o <file>.jar https://maven.aliyun.com/repository/central/<组路径>/<
 ### 关于 gradlew Wrapper 的说明
 
 - 项目 `gradle/wrapper/gradle-wrapper.properties` 固定使用 **Gradle 9.2.1**；
-- 本机该发行版下载处于**损坏状态**（wrapper 缓存 `~/.gradle/wrapper/dists/gradle-9.2.1-bin/` 下残留被 VS Code Gradle 扩展锁住的残缺 zip），因此 `./gradlew.bat` 首次运行会下载失败；
-- 当前规避方式：使用 `~/.gradle/wrapper/dists/gradle-8.14.2-bin/` 下已完整的 **Gradle 8.14.2** 直接构建；
-- 恢复 wrapper 为标准流程属于后续可选优化项（清理损坏 zip 并用镜像重新补一个 Gradle 9.2.1）。
+- **现状：已修复，`./gradlew.bat build` 为标准构建流程。** 曾因本机 Java 不走系统代理导致 wrapper 下载 9.2.1 失败、缓存残留残缺 zip；已通过**腾讯云镜像**直连下载 `gradle-9.2.1-bin.zip`（sha256 校验与官方一致）并预置进 wrapper 缓存修复；
+- `gradlew.bat` 已内置 **JAVA_HOME 默认值**（未定义时指向本机 JDK 21），旧终端 / IDE 直接可用，无需重启；
+- 若日后清空 `~/.gradle/wrapper/dists/` 缓存需重新预置（镜像：`https://mirrors.cloud.tencent.com/gradle/gradle-9.2.1-bin.zip`，华为云 `repo.huaweicloud.com` 亦可用）。
 
 ### 配置缓存说明
 
-本项目 `gradle.properties` 开启了 `org.gradle.configuration-cache=true`。在 Gradle 8.14.2 下曾遇到 ModDevGradle 的配置缓存序列化报错，故构建时附加 `--no-configuration-cache` 规避。切换回 Gradle 9.2.1 后配置缓存行为可能恢复，需再验证。
+本项目 `gradle.properties` 开启了 `org.gradle.configuration-cache=true`，**在 Gradle 9.2.1（wrapper 标准流程）下正常**。此前在 Gradle 8.14.2 兜底构建时曾遇 ModDevGradle 配置缓存序列化报错，故当时附加 `--no-configuration-cache` 规避（见下「历史记录」）。
+
+### 历史记录：旧规避方式（Gradle 8.14.2 兜底构建）
+
+> 环境问题修复前的临时方案，仅作排障参考。正常开发请直接用 `./gradlew.bat build`。
+
+```bash
+# 用缓存的 Gradle 8.14.2 直接构建（当时 wrapper 9.2.1 发行版损坏）
+~/.gradle/wrapper/dists/gradle-8.14.2-bin/2pb3mgt1p815evrl3weanttgr/gradle-8.14.2/bin/gradle \
+  -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=7890 \
+  -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=7890 \
+  build --no-configuration-cache
+```
 
 ## 常用调试技巧
 

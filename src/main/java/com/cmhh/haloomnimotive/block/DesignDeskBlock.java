@@ -1,19 +1,27 @@
 package com.cmhh.haloomnimotive.block;
 
+import com.cmhh.haloomnimotive.HaloOmniMotive;
 import com.cmhh.haloomnimotive.block.entity.DesignDeskBlockEntity;
 import com.mojang.serialization.MapCodec;
 
 import net.minecraft.core.BlockPos;
-import net.minecraft.world.level.block.BaseEntityBlock;
+import net.minecraft.core.Direction;
+import net.minecraft.world.item.context.BlockPlaceContext;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 import org.jetbrains.annotations.Nullable;
 
-// Design desk block with a block entity, animated via GeckoLib (custom model/texture).
-public class DesignDeskBlock extends BaseEntityBlock {
+import java.util.List;
+
+// Design desk machine block with a block entity, animated via GeckoLib.
+// Multi-block footprint: 2 cells (master + left), 2 blocks high, long axis perpendicular to the facing.
+// Faces the player's placement direction.
+public class DesignDeskBlock extends MultiBlockHorizontalBlock {
     public DesignDeskBlock(BlockBehaviour.Properties properties) {
         super(properties);
     }
@@ -21,6 +29,37 @@ public class DesignDeskBlock extends BaseEntityBlock {
     @Override
     protected MapCodec<? extends DesignDeskBlock> codec() {
         return simpleCodec(DesignDeskBlock::new);
+    }
+
+    @Override
+    protected List<BlockPos> footprintOffsets(Direction facing) {
+        Direction left = facing.getCounterClockWise();
+        int lx = left.getStepX();
+        int lz = left.getStepZ();
+
+        // Bottom layer (master + left cell) and second layer (master above + left above),
+        // each filled with 1x1 filler blocks.
+        return List.of(
+            BlockPos.ZERO,
+            new BlockPos(lx, 0, lz),
+            new BlockPos(0, 1, 0),
+            new BlockPos(lx, 1, lz)
+        );
+    }
+
+    @Override
+    protected Block fillerBlock() {
+        return HaloOmniMotive.COLLISION_FILLER_BLOCK.get();
+    }
+
+    @Override
+    protected VoxelShape cellShape() {
+        return Block.box(0, 0, 0, 16, 16, 16); // single cell; the second layer is a separate filler
+    }
+
+    @Override
+    protected Direction getPlacementFacing(BlockPlaceContext context) {
+        return context.getHorizontalDirection();
     }
 
     @Override

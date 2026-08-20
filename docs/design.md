@@ -8,8 +8,9 @@
 | --- | --- | --- |
 | Java 包 | 统一位于 `com.cmhh.haloomnimotive` 之下 | `com.cmhh.haloomnimotive` |
 | Mod ID | `haloomnimotive`，全小写，符合 `[a-z][a-z0-9_]` | `haloomnimotive` |
-| 注册 ID | 资源路径（path）使用 `snake_case` | `warthog`、`banshee` |
-| 资源命名空间 | 模组自带内容用 `haloomnimotive`；外部包用各自命名空间 | `haloomnimotive:entities/warthog` |
+| 注册 ID | 资源路径（path）使用 `snake_case` | `m12`、`banshee` |
+| 资源命名空间 | 模组自带内容用 `haloomnimotive`；外部包用各自命名空间 | `haloomnimotive:entities/m12` |
+| 载具资源 | 实体用载具内部名：模型 `geo/<id>.geo.json`、贴图 `textures/entity/<id>.png`、动画 `animations/<id>.animation.json` | `geo/m12.geo.json`、`textures/entity/m12.png` |
 | 语言键 | 以 `modid.` 前缀组织 | `haloomnimotive.configuration.*` |
 | 常量类 | 注册常量集中定义，配合 `DeferredRegister` | 主类中 `public static final String MODID` |
 
@@ -25,6 +26,8 @@ com.cmhh.haloomnimotive
 ├── client        # 客户端专属逻辑
 └── （根包）       # 主类 HaloOmniMotive、客户端类、Config
 ```
+
+> 现状注记（S1-1）：当前方块 / 方块实体 / 客户端渲染位于根包 `block/`、`block/entity/`、`block/entity/client/` 下；`core / content / pack` 分层待 S1-2 载具框架落地时引入。
 
 ## 3. 注册约定
 

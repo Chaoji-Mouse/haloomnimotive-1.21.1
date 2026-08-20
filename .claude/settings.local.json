@@ -22,7 +22,11 @@
       "Bash(unzip -o -q build/moddev/artifacts/neoforge-21.1.248-sources.jar \"net/minecraft/client/resources/model/ModelManager.java\" -d /tmp/mcsrc)",
       "Bash(unzip -o -q build/moddev/artifacts/neoforge-21.1.248-sources.jar \"net/neoforged/neoforge/client/model/RegistryAwareItemModelShaper.java\" -d /tmp/mcsrc)",
       "Bash(unzip -o -q build/moddev/artifacts/neoforge-21.1.248-sources.jar \"net/neoforged/neoforge/client/ClientHooks.java\" -d /tmp/mcsrc)",
-      "Bash(unzip -o -q build/moddev/artifacts/neoforge-21.1.248-sources.jar \"net/minecraft/client/resources/model/ModelBakery.java\" -d /tmp/mcsrc)"
+      "Bash(unzip -o -q build/moddev/artifacts/neoforge-21.1.248-sources.jar \"net/minecraft/client/resources/model/ModelBakery.java\" -d /tmp/mcsrc)",
+      "Bash(python -)",
+      "Bash(mv geo/warthog.geo.json geo/m12.geo.json)",
+      "Bash(mv textures/entity/warthog.png textures/entity/m12.png)",
+      "Bash(mv animations/warthog.animation.json animations/m12.animation.json)"
     ]
   }
 }

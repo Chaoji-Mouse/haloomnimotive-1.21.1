@@ -4,13 +4,17 @@ import org.slf4j.Logger;
 
 import com.mojang.logging.LogUtils;
 
+import com.cmhh.haloomnimotive.block.CollisionFillerBlock;
 import com.cmhh.haloomnimotive.block.DesignDeskBlock;
 import com.cmhh.haloomnimotive.block.LatheBlock;
 import com.cmhh.haloomnimotive.block.entity.DesignDeskBlockEntity;
 import com.cmhh.haloomnimotive.block.entity.LatheBlockEntity;
+import com.cmhh.haloomnimotive.entity.M12Vehicle;
 
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.level.block.Blocks;
@@ -60,16 +64,39 @@ public class HaloOmniMotive {
             () -> BlockEntityType.Builder.of(LatheBlockEntity::new, LATHE_BLOCK.get()).build(null));
     public static final DeferredItem<BlockItem> LATHE_BLOCK_ITEM = ITEMS.registerSimpleBlockItem("lathe", LATHE_BLOCK);
 
+    // Invisible structural block filling the non-master cells of multi-block machines (no item, not obtainable)
+    public static final DeferredBlock<CollisionFillerBlock> COLLISION_FILLER_BLOCK = BLOCKS.register("collision_filler",
+            () -> new CollisionFillerBlock(BlockBehaviour.Properties.of()
+                    .strength(3.0f)
+                    .noLootTable()
+                    .noOcclusion()
+                    .isSuffocating((state, level, pos) -> false)
+                    .isViewBlocking((state, level, pos) -> false)
+                    .isValidSpawn((state, level, pos, entityType) -> false)));
+
+    // Deferred Register to hold EntityTypes, registered under the "haloomnimotive" namespace
+    public static final DeferredRegister<EntityType<?>> ENTITY_TYPES = DeferredRegister.create(Registries.ENTITY_TYPE, MODID);
+
+    // M12 warthog vehicle entity (early driving physics, see docs/physics.md).
+    // Vanilla-style square collision box (width x width x height), bottom at the entity position.
+    public static final DeferredHolder<EntityType<?>, EntityType<M12Vehicle>> M12 = ENTITY_TYPES.register("m12",
+            () -> EntityType.Builder.<M12Vehicle>of(M12Vehicle::new, MobCategory.MISC)
+                    .sized(M12Vehicle.WIDTH, M12Vehicle.HEIGHT)
+                    .clientTrackingRange(16)
+                    .updateInterval(1)
+                    .build("m12"));
+
     // The constructor for the mod class is the first code that is run when your mod is loaded.
     // FML will recognize some parameter types like IEventBus or ModContainer and pass them in automatically.
     public HaloOmniMotive(IEventBus modEventBus, ModContainer modContainer) {
         // Register the commonSetup method for modloading
         modEventBus.addListener(this::commonSetup);
 
-        // Register the Deferred Registers to the mod event bus so items/blocks/block entity types get registered
+        // Register the Deferred Registers to the mod event bus so items/blocks/block entity types/entity types get registered
         ITEMS.register(modEventBus);
         BLOCKS.register(modEventBus);
         BLOCK_ENTITY_TYPES.register(modEventBus);
+        ENTITY_TYPES.register(modEventBus);
 
         // Register ourselves for server and other game events we are interested in.
         // Note that this is necessary if and only if we want *this* class (HaloOmniMotive) to respond directly to events.

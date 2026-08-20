@@ -1,7 +1,8 @@
 {
   "variants": {
-    "": {
-      "model": "haloomnimotive:block/lathe"
-    }
+    "facing=north": { "model": "haloomnimotive:block/lathe" },
+    "facing=east": { "model": "haloomnimotive:block/lathe", "y": 90 },
+    "facing=south": { "model": "haloomnimotive:block/lathe", "y": 180 },
+    "facing=west": { "model": "haloomnimotive:block/lathe", "y": 270 }
   }
 }
