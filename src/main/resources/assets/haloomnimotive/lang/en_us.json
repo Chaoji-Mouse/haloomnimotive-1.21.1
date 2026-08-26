@@ -2,6 +2,8 @@
   "item.haloomnimotive.carkey": "Car Key",
   "block.haloomnimotive.design_desk": "Design Desk",
   "block.haloomnimotive.lathe": "Lathe",
+  "key.haloomnimotive.dismount": "Dismount Vehicle (Hold)",
+  "haloomnimotive.dismount.hint": "Hold %s to exit in %ss",
   "haloomnimotive.configuration.title": "Halo OmniMotive Configs",
   "haloomnimotive.configuration.section.haloomnimotive.common.toml": "Halo OmniMotive Configs",
   "haloomnimotive.configuration.section.haloomnimotive.common.toml.title": "Halo OmniMotive Configs",

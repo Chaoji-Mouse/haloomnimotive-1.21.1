@@ -1,5 +1,7 @@
 {
   "item.haloomnimotive.carkey": "车钥匙",
   "block.haloomnimotive.design_desk": "设计台",
-  "block.haloomnimotive.lathe": "车床"
+  "block.haloomnimotive.lathe": "车床",
+  "key.haloomnimotive.dismount": "下车（按住）",
+  "haloomnimotive.dismount.hint": "长按%s离开%ss"
 }

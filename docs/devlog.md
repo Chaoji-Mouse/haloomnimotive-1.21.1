@@ -8,7 +8,7 @@
 - **S1-2 主体已完成**：疣猪号（M12）实体 + 早期驾驶物理已实现，持续调参中（详见 [physics.md](physics.md)）：
   - 加减速 / 转向（线性爬升 + 8m 半径 + 角速度封顶）
   - 甩尾（抓地 G 1.0 触发、前/侧向分解、侧向按刹车衰减、惯性随速度、反打对抗、松手保持）
-  - 攀爬 2 格 / 贴地下落 / 驾驶者端本地预测 + 服务端权威 / 模型随转向
+  - 原版踏步攀爬 2 格 / 重力下落 / 驾驶者端本地预测 + 服务端权威 / 模型随转向
 - **S1-2 待办**：整体游戏内验证与手感调参（转向、甩尾、攀爬等）。
 - **S1-1 待游戏内验证清单**（遗留）：
   - [ ] 相邻机器挖掘不再连锁破坏
@@ -780,3 +780,621 @@ if (s.getBlock() instanceof MultiBlockHorizontalBlock machine) {
 - **恢复 `tick()` 客户端预测**（`isControlledByLocalInstance()` 为 true 时 `runPhysicsAndMove()`）。
 
 **效果**：驾驶者端本地预测（平滑、零输入延迟），服务端仍权威（物理照跑 + `handleMoveVehicle` 每 tick 锚定客户端位置）。原「下车才动」bug 不会回归——那是客户端不预测发陈旧位置导致，现在发新鲜位置。
+
+## 2026-08-21 — M12 甩尾反打阻力随侧滑角缩放（解决低速推头）
+
+**需求（用户反馈）**：甩尾反打（对抗惯性）的阻力应随车头方向与速度方向的夹角（侧滑角）变化——夹角越小阻力越小，借此解决低速推头（低速甩尾车头转不进弯、往外推）。
+
+**根因**：反打阻力是常量 `DRIFT_COUNTER_RESISTANCE=2.0`，与侧滑角无关。低速推头时侧滑角小（车还没真正横滑），反打却仍按高阻力 → 车头跟不上。
+
+**改动**（`M12Vehicle`）：
+- 新增 `DRIFT_COUNTER_EASY_RESPONSE=8.0`（侧滑角≈0 时反打响应，= 同向）、`DRIFT_COUNTER_FULL_ANGLE=30°`（侧滑角满值点）。
+- 反打 base 改为按侧滑角插值：`base = lerp(clamp(slide/30, 0, 1), 8.0, 2.0)`——侧滑角 0→响应 8.0/s、≥30°→回到原 2.0/s 强阻力；随后仍除以 `(1 + speed·0.12)`。
+- 退出状态机与其余物理不变。
+
+**验证**：低速甩尾不再明显推头；满侧滑反打阻力手感不变。
+
+## 2026-08-21 — M12 修复攀爬（改用原版踏步）+ 移除贴地吸附
+
+**需求（用户反馈）**：载具无法爬上任何高度的方块（与预期的 2 格攀爬相悖）；不需要「贴地」下落吸附功能。
+
+**根因**（对照原版源码 `Entity.collide` / `maxUpStep`）：
+- 原版 `Entity` 默认 `maxUpStep()=0` → `move()` 不做自动踏步。
+- 自定义 `tryClimb()` 每 tick 把载具 `setPos` 抬到墙顶，但同一 tick 的 `updateFallSpeed()` 算出 `fallSpeed = gap/DT`（1 格落差 → 20 m/s，封顶 15），`move()` 又立刻把载具砸回去 → 碰撞箱底低于墙顶、与墙体重叠 → 前方水平移动被永久卡死 → **任何高度都爬不上去**（在墙前上下抖动）。
+
+**改动**（`M12Vehicle`）：
+- 删除 `tryClimb()`（自定义抬升）与 `SNAP_DISTANCE`（射线贴地）。
+- **覆写 `maxUpStep() = STEP_HEIGHT(2.0)`**——改用原版 `Entity.collide` 踏步机制：水平受阻且接地/下落时自动上 1–2 格障碍（顶部需可通行），>2 格为墙。
+- `updateFallSpeed()`（射线吸附）→ `updateGravity()`：纯重力累积（终端限速 15 m/s），落地靠 `move()` 碰撞、下崖自然下落；接地复位用 `move()` 后已有逻辑。
+- 清理不再使用的 import（`BlockPos`/`BlockState`/`ClipContext`/`BlockHitResult`/`HitResult`）。
+
+**效果**：2 格攀爬可用（原版踏步，比自定义 probe 更稳）；无贴地吸附抖动；下台阶/断崖自然下落。
+
+**验证**：1 格、2 格方块障碍可自动爬上；顶部有遮挡时不爬；3 格以上墙正确挡住。
+
+## 2026-08-21 — M12 载具动画：轮子自转 + 前轮转向 + 地形倾斜
+
+**需求（用户反馈）**：给载具制作动画——4 个轮胎随速度旋转、前轮随转向输入有角度、4 个轮胎处定位点 + 车辆随地形倾斜。
+
+**设计决策（用户确认）**：直接旋转 `wheelR0Turn`/`wheelL0Turn`/`wheelR1`/`wheelL1` 4 个轮胎骨（不加独立旋转骨）；倾斜为**纯视觉**（碰撞箱保持水平）；定位点用**代码常量**（模型轮轴 × MODEL_SCALE）。
+
+**关键 API（对照 GeckoLib 4.8.1 jar 确认）**：`GeoModel.setCustomAnimations` 每渲染帧被调用（`handleAnimations` → `setCustomAnimations`，bytecode 验证）；`getBone(name)` → `GeoBone.setRotX/setRotY`（度）。
+
+**改动**：
+- `M12Vehicle`：新增同步数据 `SPEED`/`STEER`（服务端每 tick 写，远程观众不跑物理也能动画）；`steerAngle` 视觉转向角（目标 = `-driver.xxa × 30°`，指数平滑）；客户端 `updateVisualState()` 累计 `wheelAngle`（= 距离/轮胎半径，模 2π）+ 4 点射线算 pitch/roll（指数平滑 + 钳 ±45°）；访问器带 partialTick 插值。
+- `M12Model`：`setCustomAnimations` 转 4 个轮胎骨——`setRotX(自转)`，前两骨叠 `setRotY(转向)`（同向 = 平行转向）。
+- `M12Renderer`：`applyRotations` 在 yaw 后叠加 `-pitch` / `roll`。
+- 文档：新建 `docs/m12-animation.md`（设计 + 参数表 + 校准步骤）；physics.md §8/§10 补引用。
+
+**待进游戏校准**：`MODEL_SCALE`（实测模型长）、自转方向、转向符号、倾斜符号（详见 m12-animation.md §7）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**；游戏内行驶看轮子转动、A/D 看前轮转角、上坡下坡看车身倾斜。
+
+## 2026-08-21 — M12 动画修复：自转过快 / 转向转圈 / 倾斜反了
+
+**问题（用户反馈，逐一解决）**：
+1. 轮胎转速过快，与车速不匹配。
+2. 前轮转向「转了几圈后停」，应连一圈都转不上。
+3. 载具倾斜前后反了。
+
+**排查**：
+- 问题 1：`MODEL_SCALE` 原用 6/68（文档估「6格」），用户实测车长 **5 格**；`WHEEL_RADIUS=0.38`（估）小于真实轮胎半径（轮轴高 8.64×scale ≈ 0.635 格）→ 自转偏快。
+- 问题 2：`rotY=steer` 有界 ±30°，组合旋转 Ry·Rx 数学正确。「转几圈后停」= 自转过快 + **轮角插值回绕 bug**（`Mth.lerp` 在 2π 处反向扫一整圈，高速每圈一次反向闪烁）；车速归零自转停 → 「后停」。
+- 问题 3：pitch 应用符号反。
+
+**改动**：
+- `M12Vehicle`：`MODEL_SCALE = 5/68`；`WHEEL_RADIUS = 8.64 × MODEL_SCALE`（≈0.635，按外观可调）；`getWheelAngle` 插值**去回绕**（delta>π 时 ±2π 归一后再 lerp）。
+- `M12Renderer`：倾斜 `-pitch` → `+pitch`。
+
+**兜底**（若问题 2 仍在）：自转与转向拆到不同骨骼——自转转 16 个轮辋网格骨 rotX，转向保留 `wheelR0Turn`/`wheelL0Turn` rotY。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**；进游戏看：轮胎跟车速匹配、上坡车头上扬、按住转向是否还多圈乱转。
+
+## 2026-08-21 — M12 动画修复②：自转校准 + 自转/转向拆骨
+
+**问题（用户反馈）**：自转仍过快；转向仍「一次性转几圈」。
+
+**排查/处理**：
+- **自转**：用户实测轮胎直径约 **1 格** → `WHEEL_RADIUS = 0.5`（此前 0.38→0.635 均为估测）。
+- **转向多圈**：自转(rotX)与转向(rotY)在同一前轮骨上组合旋转导致乱转 → **拆到不同骨骼**：转向只转 `wheelR0Turn`/`wheelL0Turn`（rotY，rotX 清零）；自转改转 **16 个轮辋网格骨**（bone6-9 / bone2-5 / bone10,15,16,17 / bone18-21）的 `rotX`（它们的 pivot 都在同一条车轴上，整体滚动一致）；后轮毂 `wheelR1`/`wheelL1` 清零。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖到实例 mods/。进游戏看：轮胎跟车速匹配（若还快/慢调 `WHEEL_RADIUS`）；转向时前轮只转到 ±30° 不再多圈。
+
+## 2026-08-21 — M12 动画修复③：自转校准完成 + 前轮转向暂缓（模型竖鼓限制）
+
+**问题（用户反馈）**：自转仍快；前轮「原地自转」（陀螺），无法表现转向。
+
+**排查（加了调试日志 + bytecode 验证，数据确凿）**：
+- 日志实测 `steer` **全程有界 ±29.4°**（平滑收敛正常）、`setRotX/Y` 是**设值**非累加（bytecode 确认 `putfield`）→ 数值层完全正常。
+- 用户确认前轮形态为「**轮胎原地自转**」→ 根因是**模型几何**：前轮是「竖鼓」（轮胎纹路绕 **Y** 成环），绕中心 **Y** 旋转 = 轮胎绕自己转（陀螺）；竖鼓没有朝向，任何绕中心的旋转都表现不出「轮子指向一侧」。
+
+**改动**：
+- **前轮转向动画关闭**（`M12Model` 前两骨 `rotY=0`），只保留 4 轮自转（rotX）。
+- 清理 M12Vehicle 中已无用的转向数据管线（`STEER` 同步 / `steerAngle` 字段 / 计算 / 访问器、`STEER_MAX`/`STEER_SMOOTH_RATE` 常量）。
+- 移除调试日志。
+
+**前轮转向的出路（需改模型，见 m12-animation.md §7）**：A. 前轮改垂直圆盘（纹路绕 X 成环）→ 绕 Y pivot 旋转才是转向；B. 加转向 pivot 骨（偏离轮心模拟主销偏距）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏看：4 轮滚动跟车速匹配、车身倾斜正常、前轮不再原地自转（车辆物理转向不受影响）。
+
+## 2026-08-22 — M12 动画修复④：重新启用前轮转向（满舵 30°→10°）
+
+**用户纠正**：前轮转向逻辑（前轮骨 `rotY=steer`）目测没有问题，只是**角度太大**（`STEER_MAX=30°`）。此前以「竖鼓无法表现转向」为由关闭转向属过度理论化——用户实测转向能正常表现。
+
+**改动**：
+- 恢复 `M12Model` 前两骨 `rotY=steer`（叠加 `rotX=spin` 自转），后两骨仅自转。
+- 恢复 `M12Vehicle` 转向数据管线（`STEER` 同步给远程、`steerAngle` 字段/计算/访问器、`STEER_SMOOTH_RATE=8/s`），`STEER_MAX` 30° → **10°**（用户选定）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏按住 A/D：前轮转到约 ±10°（不再整圈转/自转）、松手平滑回正、车辆正常转弯。角度不合适调 `STEER_MAX`。
+
+## 2026-08-22 — M12 动画根因修复：`GeoBone.setRotX/Y` 期望弧度，误传角度（57.3× 放大）
+
+**问题（用户反馈）**：停车打方向前轮也转数圈，且**圈数 ∝ STEER_MAX**（30°→更多圈，10°→更少圈）——角度确实生效但被放大。
+
+**根因（反编译 GeckoLib 4.8.1 + MC 1.21.1 确认）**：
+- MC `Axis.rotation(float)` 是抽象方法，**收弧度**（`rotationDegrees()` 内部 ×π/180 后才调它，字节码确认）。
+- GeckoLib 渲染 `rotateMatrixAroundBone` 用 `Axis.XP/Y/ZP.rotation(getRotX/Y/Z)`（非 rotationDegrees）→ 骨骼旋转字段是**弧度**。
+- 动画加载 `BakedAnimationsAdapter` 用 `Math.toRadians` 转弧度、`AnimationProcessor` 直接 `setRotX(弧度)`（字节码确认）。
+- 我的 `M12Model` 传**角度**：自转 `Math.toDegrees(wheelAngle)` 再传 → 57.3× 过快；转向 `steerAngle(度)` 直接传 → 10°→10rad≈573°、30°→30rad≈1719°。日志打印的是传进去的「角度值」所以有界正常——单位错在渲染端。
+
+**改动**（`M12Model.setCustomAnimations`）：**改传弧度**——自转直接用 `getWheelAngle`（已是弧度，去掉 `Math.toDegrees`）；转向 `Math.toRadians(getSteerAngle)`。`M12Renderer` 的 `rotationDegrees`（yaw/pitch/roll）本来就对，未动。
+
+**效果**：`WHEEL_RADIUS=0.5` 现在是真正确（之前 0.5 是在抵消 57× 放大）；转向 10° 就是 10°。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。停车打方向：前轮只转 ~10° 停住；行驶：滚动跟车速匹配。
+
+## 2026-08-22 — M12 前轮转向角度与转弯半径挂钩（δ = atan(轮距/转弯半径)）
+
+**需求（用户反馈）**：前轮满舵转向角度应与实际载具设置的转弯半径挂钩，而非固定角度。
+
+**公式（自行车模型 / Ackermann 转向几何）**：`δ = atan(轮距 L / 转弯半径 R)`。
+- `L = WHEELBASE`（模型前/后轴距 ≈ 4.632 格，MODEL_SCALE 派生）。
+- `R = TURN_RADIUS = 8.0`（物理转弯半径）。
+- `δ = atan(4.632/8) ≈ 30.1°`——正是让车以 8 格半径转弯所需的前轮角。此前「30° 太大」是 57.3× 单位 bug 的假象，弧度已修复后 30° 即正常。
+
+**改动**（`M12Vehicle`）：`STEER_MAX` 固定 10.0f → `(float) Math.toDegrees(Math.atan(WHEELBASE / TURN_RADIUS))`（编译期算出 ≈30°）。其余（平滑、度→弧度）不变。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。低速满舵前轮转 ~30° 停住、车按 8 格半径转弯；停车打方向只转 ~30° 不再转圈。
+
+## 2026-08-22 — M12 动画：修正转向/自转方向 + 减速（符号翻转）
+
+**问题（用户反馈）**：
+1. 前轮左右打方向反了。
+2. 4 个轮胎旋转速度一样且数值过大。
+3. 4 个轮胎旋转方向反了。
+
+**改动**：
+- `M12Model`：自转 `setRotX(-spinRad)`、转向 `setRotY(-steerRad)`——两个方向都翻转（模型符号与物理约定相反，已按游戏内观察修正）。
+- `M12Vehicle`：`WHEEL_RADIUS = 0.5 → 0.7`（减速 ~29%）。
+
+**说明**：弧度单位 bug 已修（部署 jar 确认 M12Model 无 toDegrees、转向走 toRadians），自转数值此时是物理正确（R=0.7 按用户反馈调大减速）。若仍偏快/慢，调 `WHEEL_RADIUS`。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏看：A=左转、D=右转时前轮方向正确；前进时 4 轮向前滚；转速匹配车速。
+
+## 2026-08-22 — M12 动画：G 力车身倾斜（10°/g）
+
+**需求（用户反馈）**：载具受到各项 G 时按 **10°/g** 相应倾斜（转向侧倾 + 加减速俯仰）。
+
+**实现**（`M12Vehicle`）：
+- 新增 G 力状态：`signedLatG = speed × yawRate / g`（带方向）、`longG = Δspeed / DT / g`（+ 加速 / − 刹车）。
+- 同步 `LAT_G`/`LONG_G` 给远程观众（驾驶者端用本地预测值）。
+- `updateVisualTilt`：总倾斜 = 地形倾斜 + **`TILT_DEG_PER_G`(10°) × G**，钳制 ±45°、指数平滑。
+- 常量：`TILT_DEG_PER_G = 6.0`（°/g，用户 10→6 调小）。
+
+**物理含义**：1g 侧向 → 侧倾 6°；刹车 −0.8g → 点头 −4.8°；全油门 +0.26g → 蹲尾 +1.6°。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏：转弯时车身向外侧倾、急刹车车头下压、全油门车尾下蹲；侧倾/俯仰方向若反，翻转对应符号。
+
+## 2026-08-22 — M12 撞墙系统：速度投影（零化垂直分量）+ 贴墙滑行
+
+**需求（用户反馈）**：重做撞墙系统。旧方案按碰撞角分段（θ>45° 清零 / 20–45° ×3/4 / <20° 不处理）阈值生硬；新方案把**垂直墙面法线的速度分量清零**、保留平行分量 → 沿墙滑行（非弹性碰撞响应）。**墙面 = 无法攀爬的高度**（`maxUpStep=2`，>2 格）。
+
+**实现**（`M12Vehicle`）：
+- `runPhysicsAndMove`：move 前记 oldX/oldZ，move 后若 `horizontalCollision` → `applyWallCollision`（比较期望/实际位移判 X/Z 被挡轴，记 `wallSide`，置 `wallSliding`，`clampVelocityToWall` 清零朝墙分量）；否则 `stillAgainstWall` 探针检测离开后清状态。
+- `updatePhysics`：贴墙时跳过抓地 `lateral=0`（防每 tick 重新对准车头造成振荡）+ 重建 velocityYaw 后 `clampVelocityToWall` 保持贴墙滑行。
+- `stillAgainstWall`：墙面侧探针（`getX()+wallSide×(WIDTH/2+0.1)`、y=getY()+1.0）查实体方块。
+
+**分析要点**：仅 move 后投影一次会被抓地逻辑撤销（振荡），需持久贴墙状态；MC 墙轴对齐 → 法线判定简化为判被挡轴；≤2 格障碍由原版踏步处理不触发墙面。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏：撞 3 格+ 墙斜向沿墙滑过/正撞停下/持续顶墙不穿墙/滑行不抖；撞 1–2 格仍正常攀爬；墙角停住。
+
+## 2026-08-22 — M12 添加倒挡（reverse gear）
+
+**需求（用户反馈）**：给载具添加倒车功能。
+
+**实现**（`M12Vehicle`）：
+- 新增 `reversing` 状态 + `REVERSING` 同步（远程观众轮子反转）。
+- 加减速逻辑：速度 < `REVERSE_ENTER_SPEED`(0.5 m/s) 时按住 S 进入倒挡；倒挡中 S 加速后退（`REVERSE_ACCEL`=2 m/s²、封顶 `REVERSE_MAX_SPEED`=10 m/s）、W 刹车（`REVERSE_BRAKE`=6 m/s²）、松手自然减速；前进分量（沿车头）为负 → 速度方向 = 车头 + 180°。速度回到 0 自动退出。
+- 倒挡中不触发甩尾（drift 进入加 `!reversing` 守卫；进入倒挡时清 drift/recover）。
+- 轮子自转方向：`isReversing()` → 倒转（本地用物理标志、远程用同步 REVERSING）；自转角改为**不取模**（配合 getWheelAngle 的去回绕插值，反转平滑）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏：S 刹车到停后继续按住 → 倒车；倒挡中 W 刹停、松手减速停；倒车时轮子反转、转向正常。
+
+## 2026-08-22 — 倒挡转向反转
+
+**需求（用户反馈）**：倒车时转向应该反转。
+
+**实现**（`M12Vehicle`）：`int turn = this.reversing ? (a ? 1 : -1) : (a ? -1 : 1)`——倒挡中转向符号翻转，使倒车轨迹方向与前进时一致（A → 倒车轨迹转向驾驶者左侧，真车倒车行为）。前轮视觉转向角不翻转（真车方向盘与轮子机械联动）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。倒车时按 A/D，倒车轨迹方向应与前进时对应键一致。
+
+## 2026-08-22 — 修复：下车后载具瞬移（Boat 式 lerp 跟随）
+
+**问题（用户反馈）**：载具移动中下车 → 载具出现在其他地方，等待一会儿后瞬移到原位置。
+
+**根因**（对照原版源码）：
+- 驾驶时客户端本地预测（`handleMoveEntity` 对 `isControlledByLocalInstance` 实体跳过位置包）。
+- 下车后变非本地控制 → 客户端开始应用服务端位置包，但 M12 用**默认 `Entity.lerpTo`（瞬间 `setPos`）** → 从「最后预测位置」瞬移到服务端位置。
+- 原版 Boat 覆写 `lerpTo` 缓冲 + `tickLerp()` 逐步插值（3 tick）；1.21.1 里 `Entity` 没有 lerp 字段，Boat 用**自己的私有 `lerpSteps/lerpX/...` 字段**。
+
+**实现**（`M12Vehicle`）：
+- 声明自己的 `lerpSteps`/`lerpX/Y/Z`/`lerpYRot/lerpXRot` 字段。
+- 覆写 `lerpTo`（缓冲服务端目标，`lerpSteps=steps`）、`lerpTargetX/Y/Z`。
+- 新增 `tickLerp()`（本地控制时清 lerp + `syncPacketPositionCodec`；`lerpSteps>0` 时 `lerpPositionAndRotationStep` 逐步插值），`tick()` 里调用。
+
+**效果**：下车后载具从预测位置**平滑过渡**到服务端位置（3 tick ≈ 0.15s），不再瞬移；远程/停放车辆也平滑跟随。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。行驶中按 Shift 下车 → 载具平滑滑到服务端位置；停下后再上车驾驶正常。
+
+## 2026-08-23 — 修复：重新上车继承上次下车速度
+
+**问题（用户反馈）**：行驶中下车，等载具滑行停止后再上车，会继承上次下车的速度。
+
+**根因**：客户端在**非本地控制**（滑行/停车）期间不跑物理（`runPhysicsAndMove` 跳过），`speed` 字段**冻结**在下车瞬间的值；重新上车（恢复本地控制）后预测从冻结速度起步。服务端物理照跑（正确减速到 0），但客户端用陈旧速度。
+
+**实现**（`M12Vehicle`）：
+- 新增 `wasLocallyControlled`（客户端记录上一次 `isControlledByLocalInstance`）。
+- `tick()` 检测 false→true 转换（上车）→ `syncPhysicsFromServer()`：`speed` 从同步 `SPEED` 重新初始化（服务端权威值，停车后为 0），并清 `velocityYaw`（对齐车头）/`yawRate`/`drifting`/`recovering`/`wallSliding`/`fallSpeed`。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。行驶中下车 → 等滑行停 → 再上车：从 0 正常起步（不再继承旧速度）。
+
+## 2026-08-23 — 功能：M12 重量变量（为 S1-3 改装做准备）
+
+**需求（用户）**：添加重量变量，重量影响——甩尾转向惯性、回打阻力、刹车距离（与甩尾侧向减速度**同值**）、加速度。M12 当前 **3t**。用户确认：① 全部力驱动项随质量缩放；② 实例字段存储。
+
+**物理**：
+- **a = F/m**：油门、刹车、自然减速、倒挡加减速常量是 **3t 参考值**（`REF_MASS = 3000`），按 `massScaled(base) = base × REF_MASS / MASS` 缩放 → 重车加速更肉、刹车更远、滑行更早停、倒车更慢。
+- **刹车距离 == 甩尾侧向减速度**：`latDecay = massScaled(BRAKE) * DT` 与刹车共用同一值（用户要求）。
+- **甩尾转向惯性 / 回打阻力**：`DRIFT_STEER_INERTIA` / `DRIFT_COUNTER_RESISTANCE` / `DRIFT_COUNTER_EASY_RESPONSE` 同因子缩放 → 重车甩尾更难回打。
+- **不随质量变**：甩尾进入阈值（侧向抓地 G 是摩擦比 μ，`μ·N` 与 `m·v²/R` 抵消）、极速、转弯半径、重力。
+
+**实现**（`M12Vehicle`）：实例字段 `private double mass = 3000.0` + `getMass()/setMass()`（钳制 ≥0.1）+ `massScaled()` 助手；`updatePhysics` 内 9 处力驱动常量用法改为 `massScaled(...)`。`MASS = REF_MASS`（3t）时 `massScale = 1.0`，手感与改动前完全一致。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。3t 基线手感不变；临时改 6000 确认缩放生效（加速更肉、刹车更远、甩尾更难回打）后改回。
+
+## 2026-08-23 — 修复：连续点按方向键无法甩尾（保持抓地）
+
+**问题（用户反馈）**：载具连续快速点击方向键时一直处于抓地状态，尽管侧向 G 应该使载具打滑。
+
+**根因（两轮）**：
+1. 甩尾进入判定用**瞬时实际 yawRate**（`lateralG = speed·|yawRate|/g > 1.0`）。点按期间 yawRate 被线性爬升限速（3 rad/s²），单次点按积累不起来、松手又衰减 → 快速点按时 yawRate 永远够不到 1.0 G 阈值，载具始终抓地。
+2. 首轮改为累积 slip 后仍「未修复」：甩尾虽能**进入**，但点按松手的间隙（`!steering && 侧滑 < 0.4`）在侧滑还没发展起来时就把甩尾**立刻结束** → 进入 `recovering`、阻塞再进入 → 表现仍是一直抓地。
+
+**修复**（`M12Vehicle`）：
+- **累积转向载荷 slip**：`slip += 满舵意图侧向 G × DT`（转向时，意图 G = `speed·ω/g`，ω = min(speed/8, 2)）——用**意图**而非实际 yawRate，因为快速转向在车头真正转起来前已给轮胎施加载荷；`slip −= 0.8/s`（松手衰减），钳制 ≤4.0；进入条件 `意图 G > 1.0 且 slip > 1.0`。
+- **最小甩尾时长 `driftTimer > 0.4s`**：新进入的甩尾前 0.4s 内不能被「松手 + 侧滑低」退出（`DRIFT_MIN_TIME`），让侧滑有时间甩出去；之后照常按侧滑消退自然结束。
+
+**效果**：连续快速点按约 0.5–1s 内打滑且能**持续甩起来**（不再进入即被松手间隙掐死）；单次轻点载荷迅速衰减不触发；按住满舵手感基本一致。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏高速连续点按 A/D → 载具打滑且持续；单次轻点不甩；低速（<32 km/h）点按不甩。
+
+## 2026-08-23 — 功能：甩尾轮胎烟雾（4 个轮胎定位点）
+
+**需求（用户）**：载具甩尾时在 4 个轮胎定位点生成篝火烟雾。
+
+**实现**（`M12Vehicle`）：
+- 抽出共享定位点 `WHEEL_LOCAL`（前左/前右/后左/后右，同地形倾斜用同一组），新增 `wheelLocatorPos(i)` 按当前 yaw 旋转到世界坐标。
+- 新增 `spawnTireSmoke()`：甩尾时每 2 tick 在 4 个定位点生成 `CAMPFIRE_SIGNAL_SMOKE`（1.21.1 里 `CAMPFIRE_SMOKE` 已改名）。
+- **服务端生成**：`runPhysicsAndMove` 服务端分支 `!isClientSide && drifting` 时调用，用 `ServerLevel.sendParticles`（1.21.1 中 `Level.sendParticles` 已移除）广播给附近玩家；驱动端预测不重复生成。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏高速打滑 → 4 个轮子位置冒灰烟；停车/抓地不冒。
+
+## 2026-08-25 — 调整：甩尾烟雾更密集（每 tick 2 个）+ 回归原版篝火烟
+
+**需求（用户）**：① 烟雾生成再密集点（最终每 tick 2 次）；② 粒子寿命改回原版——**要的就是原版篝火烟粒子**。
+
+**实现**：
+- `spawnTireSmoke`：去掉 `% 2` 节流 → **每 tick 每轮 2 个**（8/tick 总量），保持用**原版 `CAMPFIRE_SIGNAL_SMOKE`**。
+- 曾尝试自定义粒子 `haloomnimotive:drift_smoke`（`SmokeParticle` 复刻 + `particles/drift_smoke.json`，寿命 5s → 后改 `rand(50)+280`），用户确认**就要原版粒子** → 已回退并删除自定义粒子（`DriftSmokeParticle`、`drift_smoke.json`、注册代码）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏打滑 → 原版篝火烟、每 tick 每轮 2 个、更浓。
+
+## 2026-08-25 — 功能：碰撞岩浆迸发粒子
+
+**需求（用户）**：载具发生碰撞时在碰撞处产生一些岩浆迸发粒子。
+
+**实现**（`M12Vehicle`）：
+- 新增 `wasInCollision` 记录上一 tick 的 `horizontalCollision`——**碰撞上升沿**（首次撞墙那 tick）触发一次迸发，贴墙滑行不连续喷射。
+- 新增 `spawnCollisionSparks(impactSpeed)`：服务端用 `ServerLevel.sendParticles(ParticleTypes.LAVA, ...)`，位置取**车辆贴墙侧边缘**（`getX/Z + wallSide×(WIDTH/2)`），粒子数随撞击速度 `min(2 + speed×0.5, 10)`——撞得越狠迸发越多。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏高速撞墙 → 碰撞处迸发岩浆粒子（一次）；慢速轻撞 → 少量/无。
+
+## 2026-08-25 — 调整：粒子按状态缩放 + 四轮扬尘
+
+**需求（用户）**：① 甩尾烟雾数量随甩尾角度；② 撞击火花数量随撞击速度（已实现）；③ 四轮位置加**脚下方块粒子**模拟扬尘，数量与扬尘高度力度随速度。
+
+**实现**（`M12Vehicle`）：
+- `spawnTireSmoke`：烟雾数量改为随**甩尾侧滑角**——`count = round(clamp(slide/45×4, 0, 4))`，小侧滑少烟、深甩尾每轮最多 4 个。
+- `spawnCollisionSparks`：已按撞击速度 `min(2+speed×0.5, 10)`（保持）。
+- `spawnWheelDust`（新）：四轮定位点下方取**地面方块** `BlockParticleOption(ParticleTypes.BLOCK, 地面方块)`；`count = clamp(1+(speed−3)/24×2, 1, 3)`，力度 `force = 0.08+speed×0.012`（velocity 幅度 = 扬尘高度/力度），纵向散布 `ySpread = 0.05+speed×0.015`；速度越大扬尘越多、抛得越高。落地行驶每 tick 服务端生成，轮下悬空（方块为空气）跳过。
+- `sendParticles` 参数语义已核实：spread→位置高斯散布，最后 `speed` 参数→速度高斯幅度。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏高速行驶 → 四轮下扬尘（快=多且高）；甩尾越深烟越多；撞墙火花随速度。
+
+## 2026-08-25 — 功能：载具生命值（100 HP）+ 碰撞扣血 + HP HUD
+
+**需求（用户）**：载具 100 生命值；仪表盘同位置用 `hp0~hp28`（对应 0~100）显示；撞击按速度扣血；无法被击退；暂时无伤害抗性。
+
+**实现**（`M12Vehicle` + `HaloOmniMotiveClient`）：
+- `MAX_HEALTH = 100`，`health` 字段 + 同步 `HEALTH`（`getHealth/setHealth/getMaxHealth`）。
+- **碰撞伤害**：碰撞上升沿按**入墙分速度**扣血——`impactSpeed = hypot(|期望位移|−|实际位移|, X/Z) / DT`；`伤害 = max(0, impactSpeed − 4) × 2`（阈值 4 m/s、系数 2，低于不扣）。驱动端同样应用（预测 HP 同步），重上车 `syncPhysicsFromServer` 从服务端重同步。
+- **无法被击退 / 无攻击伤害**：覆写 `hurt()` 返回 false（普通 Entity 本就不可伤害，显式声明 + 挡未来击退）；`isPushable()` 已 false。
+- **HP HUD**：仪表盘同位置叠加 `hp{frame}`（`frame = round(health/100×28)` 钳 0–28）。hp 图是 **64×32**（条在右侧）→ 比 32×32 表盘宽，条落在表盘右侧。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏撞墙 → HP 下降（速度越快扣越多）、HUD 血条变化；攻击载具不伤害、不击退。
+
+## 2026-08-25 — 修正：攻击扣血（无抗性）+ 受损粒子效果
+
+**需求（用户）**：① 载具**没有伤害抗性** → 攻击（如剑）应扣血；② HP<50% 起冒篝火烟、<30% 冒黑烟、<25% 冒岩浆迸发，均随生命值越低越浓。
+
+**修正**（`M12Vehicle`）：
+- `hurt()` 改为**应用全额攻击伤害**并返回 true（原版只对 `LivingEntity` 施加击退，M12 是普通 Entity → 伤害但不被击退）；碰撞伤害仍按入墙速度。碰撞伤害与客户端 HP 改为**服务端权威**：`applyCollisionDamage` 仅服务端执行，客户端 `updateVisualState` 每 tick 采纳同步 `HEALTH`（覆盖远程玩家造成的伤害）。
+- 新增 `spawnDamageEffects()`：引擎处每 2 tick 生成——HP<50% 灰篝火烟、<30% 黑烟（`ParticleTypes.SMOKE`）、<25% 岩浆迸发；数量 `round(阈值差/阈值×上限)` 且至少 1（越低越浓）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏拿剑砍载具 → 掉血；打掉 HP 观察冒烟变化（<50 灰烟 → <30 黑烟 → <25 岩浆）。
+
+## 2026-08-25 — 修正：黑烟粒子 + HP 归零死亡 + HP HUD 居中
+
+**需求（用户）**：① 黑色烟雾没看到——要用**原版火焰燃烧烟雾粒子**；② HP 归零载具应死亡消失；③ HP 图（64×32）中心应与表盘（32×32）中心重合。
+
+**修正**：
+- 黑烟改用 **`ParticleTypes.LARGE_SMOKE`**（火焰燃烧时升起的大黑烟，比 `SMOKE` 明显得多）。
+- `setHealth`：HP ≤ 0 时服务端 `ejectPassengers()` + `discard()` —— 载具销毁消失、驾驶者被弹出。
+- HP HUD：平移 `hpOffsetX = (64−32)/2 × HUD_SCALE` → HP 图中心与表盘中心重合（原画在同一左上角，因宽度不同而偏右）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏：HP<30 能明显看到大黑烟；打空 HP → 载具消失、玩家落地；HUD 血条中心与表盘重合。
+
+## 2026-08-25 — 修复：HP HUD 不同步
+
+**问题（用户反馈）**：载具生命值 HUD 有时候不会同步变化。
+
+**根因**：驾驶者客户端在 `updatePhysics` 里也执行 `entityData.set(HEALTH, this.health)`——用**本地陈旧的 `this.health`** 覆盖了刚同步到的服务端 HP（随后又被 `updateVisualState` 重新采纳），而服务端只在 HP **变化时**才重发 → 客户端卡在错误值，直到下一次伤害才纠正。
+
+**修复**（`M12Vehicle`）：
+- HP 只在服务端同步：`setHealth` 内（服务端）`entityData.set(HEALTH, this.health)`，删除 `updatePhysics` 里那份（客户端不再覆盖同步值）。
+- `getHealth()`：客户端一律返回同步的 `entityData.get(HEALTH)`（服务端权威），服务端返回 `this.health`。
+- 删除 `updateVisualState` 里多余的采纳逻辑。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏多次撞墙/被砍 → HP HUD 每次都正确变化（不再卡在旧值）。
+
+## 2026-08-25 — 功能：禁止自伤 + 视角随速度方向 + 受伤震屏
+
+**需求（用户）**：① 修复——玩家在载具上不应能攻击自己的载具；② 玩家视角跟随速度方向；③ 载具扣血时按伤害给屏幕加震动。
+
+**实现**：
+- **禁止自伤**（`M12Vehicle.hurt`）：`source.getEntity() == getControllingPassenger()` 时返回 false（覆盖近战与间接投射物，`getEntity()` 是所有者/施害者）。
+- **视角随速度方向**（`HaloOmniMotiveClient.onClientTick`）：驾驶中（速度 > 0.5）把玩家 `yRot` 平滑（`Mth.rotLerp` 0.2/tick）转向 `getVelocityYaw()`（速度方向，甩尾时与车头不同）；停车可自由转头。新增 `getVelocityYaw()`。
+- **受伤震屏**（`M12Vehicle` + `HaloOmniMotiveClient.onComputeCameraAngles`）：
+  - `updateVisualState` 检测同步 HP 下降 → `shakeStrength = min(1, 伤害/15)`、`shakeTicks = 6 + 伤害×0.5`，逐 tick ×0.85 衰减。
+  - `ViewportEvent.ComputeCameraAngles` 给驾驶者相机 yaw/pitch/roll 加随机偏移（幅度 `shakeStrength×0.6°`），随强度衰减。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏：载具上攻击自己不扣血；行驶中镜头随速度方向转（甩尾时朝滑动方向）；被撞/被砍时屏幕震动且伤越大越抖。
+
+## 2026-08-25 — 调整：视角跟随后自由视角偏移
+
+**需求（用户）**：移动鼠标时不应锁死视角；停鼠标 1 秒后再锁定；移动视角时仍跟随速度方向——即鼠标输入是**视角偏移**。
+
+**实现**（`M12Vehicle.updateDriverCamera` + `HaloOmniMotiveClient.onClientTick`）：
+- 相机基线 = 速度方向；每 tick 按 `velocityYaw` 变化量旋转视角（`newYaw = playerYaw + velDelta`）——保持玩家偏移的同时跟着速度转。
+- **鼠标检测**：`playerYaw/Pitch` 与上次应用值的差 > 0.05° 视为移动 → `cameraIdleTicks` 归零（不锁定）；`> 20 tick`（1 秒）无输入后平滑回中（`rotLerp 0.15/tick`）。
+- 首次上车建立基线（不转/不回中）；停车（速度 ≤ 0.5）完全自由视角。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏：行驶中移动鼠标可自由转头（视角仍随速度转）；停手 1 秒后视角平滑回正到速度方向；停车可随意看。
+
+## 2026-08-25 — 调整：受伤相机「踢」+ 速度 FOV
+
+**需求（用户）**：① 受伤视角震动不明显——改为**平滑偏转到随机方向再平滑转回**；② FOV 随速度动态变化（+0 ~ +30）；③ 任何状态下车后恢复原 FOV。
+
+**实现**：
+- **相机踢（`M12Vehicle`）**：受伤时取随机 `kickTargetYaw/Pitch`（峰值 ±20°/±10° × 伤害缩放 `min(1, 伤害/15)`），20 tick 正弦曲线 `sin(πt)` 0→峰→0——`getKickOffsetYaw/Pitch` 平滑偏出再回正；`ViewportEvent.ComputeCameraAngles` 叠加到相机 yaw/pitch。
+- **速度 FOV（`HaloOmniMotiveClient.onComputeFov`）**：驾驶时 `fov += clamp(speed/maxSpeed, 0, 1) × 30`（静止 +0、极速 +30）；事件只在驾驶时修改，**下车/非驾驶自动恢复原 FOV**。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏：被撞/被砍 → 视角明显平滑甩向随机方向再回正；加速时 FOV 逐渐变宽、减速恢复；下车 FOV 回到原值。
+
+## 2026-08-25 — 修复：速度方向突变时视角不平滑（撞墙/倒车）
+
+**问题（用户反馈）**：速度方向突然变化（侧面撞墙、倒车等）时视角变化过于突然、不平滑，且因此撞墙的相机震动感受不出来。
+
+**根因**：相机直接按 `velocityYaw` 的**全量变化**每 tick 旋转（`newYaw = playerYaw + velDelta`）——撞墙把入墙速度清零时 `velocityYaw` 突变（倒车甚至翻转 180°），相机瞬间大角度跳动，把伤害「踢」的效果盖住了。
+
+**修复**（`M12Vehicle.updateDriverCamera`）：改为**低通跟随**——
+- `followYaw = rotLerp(0.3, followYaw, velocityYaw)`：相机基线平滑追赶速度方向，突变不再瞬时跳到（侧面撞墙/倒车都平滑过渡）。
+- 鼠标输入作为**自由视角偏移** `lookOffset`（叠加在 `followYaw` 上）；1 秒无输入后偏移平滑回中。
+- 相机 yaw = `followYaw + lookOffset`。
+
+**效果**：速度方向突变时视角平滑转向（不再瞬间跳变）；伤害「踢」的平滑偏转清晰可感。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏侧面撞墙/倒车 → 视角平滑转向；撞墙时相机踢明显可感。
+
+## 2026-08-25 — 调整：低速（<15 km/h）不跟随视角
+
+**需求（用户）**：低速度（15）下不应该有视角跟随。
+
+**实现**（`HaloOmniMotiveClient.onClientTick`）：
+- 跟随阈值从 0.5 m/s 改为 **15 km/h（15/3.6 m/s）**——低于此速度（及停车）完全自由视角。
+- 跟随重新开始时（低于阈值 → 超过阈值）调用 `vehicle.resetDriverCamera()` 重建基线，避免自由视角期间的陈旧基线导致跳变；下车也重置。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏：低于 15 km/h 可自由转头（无跟随）；超过后开始平滑跟随速度方向；再次低于阈值恢复自由。
+
+## 2026-08-25 — 修复：HP HUD 偶发紫方格
+
+**问题（用户反馈）**：生命值 HUD 有几率变成紫方格（MC 缺失贴图）。
+
+**排查**：全部 hud 贴图均在 jar 内且为合法 8-bit RGBA；帧号恒在 0–28 且 `hp0~hp28` 齐全——判定为**贴图首次引用时异步/渲染期加载的时序竞态**，某些帧在尚未加载完成时被 blit → 短暂渲染缺失贴图。
+
+**修复**（`HaloOmniMotiveClient`）：`preloadHudTextures()` 在首次渲染 HUD 时把所有帧（速度 0–56、HP 0–28、G -6..6、档位 r/d/n）一次性 `TextureManager.getTexture` 加载进缓存，之后任何帧都不会再触发缺失贴图。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏长时间驾驶/多次扣血 → HP HUD 不再出现紫方格。
+
+## 2026-08-25 — 调整：受伤镜头踢的幅度加大
+
+**需求（用户）**：受伤的镜头偏移太小。
+
+**调整**（`M12Vehicle`）：`kickTargetYaw` 峰值 **±20° → ±40°**、`kickTargetPitch` **±10° → ±25°**（仍按伤害缩放 `mag = min(1, 伤害/15)`，20 tick sin 曲线平滑出/回）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏被撞/被砍 → 镜头明显大幅甩向随机方向再回正。
+
+## 2026-08-25 — 功能：下车改为按住 J 3 秒（Shift 不可下车）
+
+**需求（用户）**：下车方式改为按住 J 3 秒，Shift 不再能下车。
+
+**实现**：
+- **屏蔽 Shift 下车**（`M12Vehicle.removePassenger` 覆写）：原版 `Player.rideTick` → `wantsToStopRiding()`(=Shift) → `stopRiding` → `vehicle.removePassenger`。覆写 `removePassenger`：乘客 `isShiftKeyDown()` 时直接 return（客户端与服务端同拦截，本地也下不了车）。载具销毁时 `forceDismount` 置真强制弹出。
+- **按住 J 3 秒下车**：
+  - 客户端注册按键绑定 `key.haloomnimotive.dismount`（默认 **J**），`onClientTick` 累计按住 ≥ 60 tick（3 秒）→ `PacketDistributor.sendToServer(new DismountVehiclePayload())`。
+  - 新增 `network/DismountVehiclePayload`（CustomPacketPayload，`RegisterPayloadHandlersEvent` 注册 playToServer）；服务端收到后 `player.stopRiding()`（乘客未按 Shift → removePassenger 放行）。
+- lang 增加键名。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏：按 Shift 不下车；按住 J 3 秒下车。
+
+## 2026-08-25 — 修复：J 键下车无效 + 受伤踢迁移加快
+
+**问题（用户反馈）**：① 按住 J 3 秒并不能下车；② 受伤震动迁移视角速度有点慢。
+
+**根因①**：`RegisterKeyMappingsEvent` 是 **MOD bus** 事件，而 `HaloOmniMotiveClient` 的 `@EventBusSubscriber` 默认在 **GAME bus** → 按键绑定从未注册，`dismountKey` 为 null，J 键检测不触发。**修复**：构造函数里 `modEventBus.addListener(HaloOmniMotiveClient::onRegisterKeyMappings)` 显式注册。
+
+**根因②**：受伤相机踢 20 tick（1s）偏慢。**修复**：`KICK_TOTAL_TICKS` 20 → **12**（0.6s，6 tick 出 + 6 tick 回，更干脆）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏：按住 J 3 秒下车成功；受伤视角快速甩出再回正。
+
+## 2026-08-25 — 修复：按 Shift 后无法按 J 下车
+
+**问题（用户反馈）**：按过 Shift 之后不再能按 J 下车。
+
+**根因**：Shift 下车链路 `stopRiding` → `removeVehicle` 会**先把乘客的 `vehicle` 字段置 null** 再调 `removePassenger`。我的 `removePassenger` 屏蔽了下车但没恢复该引用 → 乘客（客户端与服务端）`getVehicle()` 变 null：客户端 `onClientTick` 的 `getVehicle() instanceof M12Vehicle` 不通过（J 检测失效），服务端 J 包处理器 `player.getVehicle()` 也不通过 → J 永远下不了车。
+
+**修复**（`M12Vehicle.removePassenger` 屏蔽分支）：用 `ObfuscationReflectionHelper` 反射取 `Entity.vehicle` 字段并**恢复为 `this`**——乘客仍挂在车上（两端 `getVehicle()` 正常），之后按 J 可正常下车；载具销毁仍 `forceDismount` 强制弹出。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏：先按 Shift（不下车）→ 再按住 J 3 秒 → 正常下车。
+
+## 2026-08-25 — 调整：受伤踢迁移/恢复放慢
+
+**需求（用户）**：受伤视角迁移恢复的速度可以慢点。
+
+**调整**（`M12Vehicle`）：`KICK_TOTAL_TICKS` **12 → 16**（0.8 秒，8 tick 甩出 + 8 tick 回正）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏受伤 → 视角偏转/回正节奏稍慢更明显。
+
+## 2026-08-25 — 调整：受伤踢幅度减小
+
+**需求（用户）**：受伤视角迁移的幅度可以小点。
+
+**调整**（`M12Vehicle`）：踢峰值 **yaw 40→30、pitch 25→20、roll 20→15**（× 伤害缩放）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏受伤 → 视角偏转幅度更克制。
+
+## 2026-08-25 — 调整：受伤视角加入滚转（倾斜）
+
+**需求（用户）**：受伤时视角还应该有角度倾斜。
+
+**实现**（`M12Vehicle` + `HaloOmniMotiveClient`）：相机踢新增随机 `kickTargetRoll`（峰值 ±20° × 伤害缩放），与 yaw/pitch 一样走 sin 曲线平滑甩出/回正，`ComputeCameraAngles` 叠加到 `roll`。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏受伤 → 视角偏转的同时还带滚转倾斜。
+
+## 2026-08-25 — 功能：按住 J 下车提示（物品栏文字）
+
+**需求（用户）**：按住 J 下车时在物品栏文字提示「长按{绑定按键}离开{剩余秒数}」。
+
+**实现**（`HaloOmniMotiveClient.onClientTick`）：按住 J 期间（每 tick）用 `mc.gui.setOverlayMessage` 显示 `haloomnimotive.dismount.hint`（zh：`长按%s离开%ss`），第一个参数为按键名 `dismountKey.getTranslatedKeyMessage()`，第二个为剩余秒数 `3.0 − ticks/20`（一位小数）。到达 3 秒发包下车，提示随消息 2 秒自动消退。lang 中英文已加。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏按住 J → 物品栏上方显示「长按J离开3.0s」并倒数；3 秒后下车。
+
+## 2026-08-23 — 调整：小角度甩尾时转向惯性接近 0
+
+**需求（用户）**：小角度甩尾时的转向惯性有点大，小角度甩尾时惯性应接近 0。
+
+**根因**：甩尾转向响应率 `base` 在同向时**恒定**用 `DRIFT_STEER_INERTIA = 8.0`（反打才随侧滑角缩放）→ 刚进入的甩尾（侧滑角还很小）也带着重惯性，跟手性差。
+
+**调整**（`M12Vehicle`）：
+- 新增 `DRIFT_LOW_INERTIA_RESPONSE = 50 /s`：侧滑角 ≈0 时的响应（近乎无惯性）。
+- 同向与反打都改为随**侧滑角**插值：`base = lerp(角度因子, 50, 满值)`——侧滑角 0° → 50/s（即时跟手），≥ **30°** → 回到同向 8.0 / 反打 2.0（重惯性）。
+- 指数因子加钳制 `min(response·DT, 1.0)`：高响应（低速时 50×0.05>1）不会过冲目标 yawRate。
+
+**效果**：小角度甩尾车头立即响应转向、惯性≈0；侧滑发展起来后惯性逐步恢复（手感与之前一致）。低速推头也进一步缓解。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏进入甩尾初期打方向应立刻转；侧滑角大了惯性恢复。
+
+## 2026-08-23 — 调整：低角度甩尾方向响应 = 抓地手感
+
+**需求（用户澄清）**：让载具低角度甩尾时方向响应手感**更接近抓地**（跟手、直接、正常驾驶感），而不是变得十分笨重。之前两轮调法（近即时响应 → 目标角速度打 30% 起步）理解偏了：前者把车牵成大侧滑角，后者目标太小导致方向像「死了」。
+
+**实现**（`M12Vehicle`）——甩尾转向按**侧滑角**在「抓地手感」与「甩尾惯性」之间连续混合：
+- **侧滑角 ≈0**：完全按**抓地逻辑**转向——yawRate 线性爬升向 kinematic `omega`（3 rad/s²）、松手回正。方向响应跟手、直接，与正常驾驶一致。
+- **侧滑角 0→30°**：混合系数 `clamp(侧滑角/30°, 0, 1)` 连续过渡到甩尾模型——指数逼近 `driftOmega`（车尾甩出）、带重惯性（同向 8.0 / 反打 2.0，随质量缩放）、松手保持旋转。
+- 实现上同时算出抓地 yawRate 与甩尾 yawRate，按混合系数 lerp。
+
+**效果**：低角度甩尾方向与正常驾驶手感一致（不再笨重、不再被牵大角度）；侧滑发展起来后逐步过渡到有惯性的甩尾操控。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏低角度甩尾打方向 → 跟手如抓地；侧滑变大后惯性逐步出现。
+
+## 2026-08-25 — 功能：驾驶速度 HUD（右下角速度表）
+
+**需求（用户）**：驾驶载具时在右下角显示速度 HUD——以 `textures/hud/` 下的图片为背景，上方显示速度；图片 `0.png`~`56.png` 分别对应速度 0 ~ 极速（100 km/h）。
+
+**实现**：
+- `M12Vehicle`：新增 `getDisplaySpeed()`（本地驾驶者用预测速度、远程/停放用同步 `SPEED`）与 `getMaxSpeedKmh()`。
+- `HaloOmniMotiveClient`：`@SubscribeEvent RenderGuiEvent.Post` —— 检测本地玩家是 M12 的驾驶者后：
+  - 帧号 `frame = round(speedKmh / 100 × 56)`，钳制 0–56；`blit` 对应 `textures/hud/{frame}.png`（32px 帧放大 `HUD_SCALE=2` 倍）到右下角。
+  - **透明度修复**：`position_tex` 着色器不管 blend 状态、`RenderGuiEvent.Post` 时 blend 是关的 → 表盘半透明像素渲染成不透明。绘制前显式 `RenderSystem.enableBlend() + defaultBlendFunc()`。
+  - 速度数字居中显示在表盘图片中心（用户要求）。
+  - **高速告警**：速度 ≥ 极速 **80%**（80 km/h）时数字红白闪烁（**每 2 tick** 换色，`0xFFFF3030` ↔ 白）。
+  - **侧向 G HUD（与速度表同位叠加）**：`g-6.png`~`g6.png` 对应 **−2 ~ +2 G**（向左最大抓地 G×2 ~ 向右最大侧向 G×2）；`getDisplayLatG()`（本地预测 / 远程同步 `LAT_G`），帧号 `gFrame = round(-latG/2 × 6)` 钳制 ±6（**符号取反**：左转显示左帧，用户反馈原方向反了）。G 指示条（帧内底部一条 12px 小标记）与速度表盘画在**同一位置**（速度表盘在下、G 指示在上、数字最上）。整体锚点移到原 G 表盘位置（比原来贴右缘的速度表靠左，用户：原本速度表太靠右）。
+  - **档位指示 R/D/N**：与速度表同位叠加——`isReversing()` → `r.png`（倒车）；移动中 → `d.png`（前进）；停住（speed<0.5）→ `n.png`（不动）。
+- 资源：57 张 32×32 PNG（`textures/hud/0.png`~`56.png`），含 alpha，颜色随速度白→蓝→红。
+
+**可调**：`HaloOmniMotiveClient.HUD_SCALE`（表盘缩放，当前 2）、`margin`（右下边距，12）、帧映射（`getMaxSpeedKmh`）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏上车驾驶 → 右下角显示速度表（随速度换帧 + 上方数字）；下车/非驾驶不显示。
+
+## 2026-08-25 — 功能：转弯损失速度
+
+**需求（用户）**：让载具转弯时损失速度。
+
+**实现**（`M12Vehicle`）：新增 `TURN_DRAG_COEFF = 0.06`——转弯减速 `a_turn = 系数 × speed × |yawRate|`（逆运动方向，抓地与甩尾均生效）。转弯越急 / 车速越高损失越大；满舵高速（v=20, ω=2）约 **2.4 m/s²**。**不随质量缩放**（转弯减速是轮胎抓地减速 a=μ·g，与质量无关）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**，jar 已覆盖。进游戏高速急转弯 → 车速下降；直线巡航不变。系数可调（大→转弯掉速更明显）。
+
+## 2026-08-26 — 重构：轮胎分离为独立模型（wheel_offroad）+ 移除隐藏骨骼代码
+
+**需求（用户）**：
+1. 去掉之前「隐藏 M12 某些骨骼」的代码（`M12Model.setCustomAnimations` 里的 `hideBone("turret_gau"/"turret_hmg"/"turret_roc"/"extra_seats")`——这些骨骼在 geo 里根本不存在，调用全是空操作）。
+2. 用户把轮胎等配件**分离成独立模型**（`geo/appearance/wheel_offroad.json` + `textures/appearance/wheel_offroad.png`，为 S1-3 改装系统做准备），要求把该轮胎模型**套用到 M12 上**——M12 已预留 4 个轮位骨骼（`wheelR0Turn`/`wheelL0Turn`/`wheelR1`/`wheelL1`），只需把 4 个轮胎实例放上去。
+
+**实现**：
+- **`M12Model`**：删除 `hideBone` 调用与辅助方法。
+- **`m12.geo.json`**：删除 `wheel` 骨内 8 个旧占位轮子方块（保留了 4 个预留轮位骨骼作为空父骨的子节点）。
+- **新增 `M12WheelLayer`**（`GeoRenderLayer<M12Vehicle>`）：
+  - 在 `renderForBone` 里匹配 4 个轮位骨骼；此时 PoseStack 已位于轮骨 pivot（车轴）并叠加了 `setCustomAnimations` 的自转/转向旋转。
+  - 先按轮模车轴偏移平移（轮模在 Blockbench 车轴 ≈(2.88, 8.84, -2.2)，GeckoLib 烘培镜像 X 轴 → 渲染空间平移 `(+2.88, -8.84, +2.2)/16` 格），再用 `GeoRenderer.reRender` 渲染独立轮模（独立贴图 `wheel_offroad.png`）。
+  - 轮模是独立 `GeoModel` 实例（无动画文件，靠 M12 轮骨的旋转继承动画）。
+- **`M12Renderer`**：构造时 `addRenderLayer(new M12WheelLayer(this))`。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**；jar 已覆盖实例（md5 `e3054133…` 一致）。进游戏确认：4 个新越野轮胎显示在 M12 四轮位、随速度自转、前轮随转向。
+
+**待进游戏校准**（若位置/朝向不对，改 `M12WheelLayer.AXLE_X/Y/Z` 三常量）：轮子是否贴合轮拱、辐条朝向、双侧是否对称。
+
+## 2026-08-26 — 修复：启动崩溃（options.txt 重复按键行）
+
+**现象**：游戏一启动就在 FML 早期显示窗口崩溃：
+```
+java.lang.IllegalStateException: Duplicate key key_key.haloomnimotive.dismount
+    at DisplayWindow.initialize(DisplayWindow.java:139)
+```
+
+**根因（非模组代码逻辑）**：FML 早期窗口 `DisplayWindow.initialize` 读 `options.txt` 时用 `Collectors.toMap` 解析按键行；游戏实例 `options.txt` 第 124/125 行是**两行完全相同的** `key_key.haloomnimotive.dismount:key.keyboard.j` → `toMap` 遇到重复 key 直接抛异常，游戏在加载任何 mod 前崩溃。
+
+**重复行的由来**：早前某个会话把 `key.haloomnimotive.dismount` 注册了两次（两个同名 `KeyMapping`），MC 保存 options.txt 时同名按键写了两遍。当前代码只注册一次（`RegisterKeyMappingsEvent` 是 `IModBusEvent`，走 mod bus 的 `modEventBus.addListener`，`@EventBusSubscriber` 的 GAME bus 路径是死路径），但历史脏数据一直在 → 每次启动都崩。
+
+**修复**：
+1. **数据修复**：备份 `options.txt` 后删除第 125 行重复行（全文件已确认仅此一处重复 key）。→ 立即解除崩溃。
+2. **代码防复发**：`HaloOmniMotiveClient.onRegisterKeyMappings` 加 `if (dismountKey != null) return;` 护栏——无论事件触发几次/走哪个总线，都只创建一个 `KeyMapping`，options.txt 不会再出现重复行。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**；jar 已覆盖（md5 `46bb08ed…` 一致）；options.txt 该行只剩一条。进游戏应正常通过早期显示窗口进入主菜单/世界。
+
+### 修正（同一天）：轮胎不显示 → `reRender` 空 buffer 不绘制 + 双重旋转
+
+**现象**：进游戏后 M12 四轮不显示（车身正常）。
+
+**根因（`GeoEntityRenderer`/`GeoRenderer` 源码确认）**：`M12WheelLayer` 用的 `GeoRenderer.reRender` 有两个坑：
+1. `GeoEntityRenderer.actuallyRender` 有 `if (buffer != null) GeoRenderer.super.actuallyRender(...)` 守卫——`reRender` 传 `null` buffer → **整个轮模压根不画**（静默）。
+2. `reRender` 会重新跑完整实体渲染管线（`applyRotations` 再次施加车身 yaw/pitch/roll）——即使画出来也是**双重旋转**错位。
+
+**修复**：`renderForBone` 不再用 `reRender`，改为**直接遍历轮模 top-level 骨骼调 `renderRecursively`**（`isReRender=true`，自带 `bufferSource.getBuffer(wheelRenderType)` 轮模缓冲）——绕开 `applyRotations`（不重复旋转），且明确传入非空缓冲（能画出来）。旋转只继承轮骨（`renderForBone` 时 PoseStack 已带自转/转向）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**；jar 已覆盖（md5 `336cd82a…`）。进游戏应看到 4 轮显示、随速度自转、前轮转向。
+
+### 修正（同一天）：轮模对齐改为「驱轴点 ↔ 预留骨骼驱轴点」
+
+**需求（用户）**：轮胎模型的**驱轴点（根骨 pivot）应该对应 M12 预留轮位骨的驱轴点**，而不是靠写死的偏移把轮胎相对「载具原点」摆放。
+
+**改动**（`M12WheelLayer`）：删掉写死的 `AXLE_X/Y/Z` 常量；渲染前取轮模 top-level 根骨的 baked pivot，平移其负值 `(-pivotX, -pivotY, -pivotZ)/16` 格 → 轮模驱轴点正好落在预留轮位骨 pivot 上（pose 已在该 pivot）。轮模文件后续怎么改（根骨位置变了）都会自动跟随，无需改代码。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**；jar 已覆盖（md5 `a9b7ed04…`）。进游戏确认 4 轮在预留位置显示、自转/转向正常。
+
+### 修正（同一天）：轮子错位根因 = `renderForBone` 的 pose 不在骨骼 pivot 上
+
+**现象**：轮胎渲染了但错位（静止时甚至堆在载具原点）。
+
+**根因（源码推导）**：`GeoRenderer.renderRecursively` 对骨骼做的是 **pivot-rotation 变换**：`translateToPivot → rotate → translateAway`，即 pose 局部点 q 映射到模型点 `P + R(q−P)`（P=轮骨 baked pivot，R=自转/转向）。因此 `renderForBone` 时的 **pose 原点在模型里是 `P − R(P)`，不是 P**——骨骼无旋转时 `P − P = 0` = 载具模型原点。之前代码只平移了 `-轮模根骨pivot`，等于把轮子画到了模型原点附近，且随自转/转向乱动。
+
+**修复**（`M12WheelLayer.renderForBone`）：平移改为 `(轮骨baked pivot − 轮模根骨baked pivot)/16` 格。推导：轮轴 pose 局部点 = `T + axlePivot`，要等于轮骨 pivot P → `T = P − axlePivot`。这样轮轴**恰好落在预留骨骼 pivot 上**，且与自转/转向 R 无关。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**；jar 已覆盖（md5 `4643247a…`）。进游戏应看到 4 轮分居四轮位、随速度自转、前轮转向。
+
+### 修正（同一天）：左侧轮胎内外反 + 偏内 → 左轮模型绕驱轴点旋转 180°
+
+**需求（用户）**：左侧两个轮胎**内外反了**（轮毂朝外、胎面偏向车体 → 左侧轮胎比右侧更靠内）。用户明确：把**左侧两个轮胎**（`wheelR0Turn` / `wheelR1`）**沿驱轴点旋转 180°**——旋转的是**模型轮胎**（轮模自身），不是载具模型里预留的骨骼。只有绕驱轴点转 180° 能同时解决错位 + 内外反。
+
+**实现**（`M12WheelLayer.renderForBone`）：左轮渲染前把**轮模根骨**（`wheel_offroad`）`setRotY(π)`（右轮 `0`）——绕其 pivot（驱轴点）旋转 180°，即把轮模镜像到左侧：轮毂转朝内、胎面朝外；旋转中心是驱轴点，轮子仍精确落在预留骨骼 pivot 上。载具模型的轮骨自转/转向不受影响（它们仍由 `M12Model.setCustomAnimations` 驱动，旋转加在轮模实例上）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**；jar 已覆盖（md5 `64404358…`）。进游戏确认：左右 4 轮内外朝向一致（轮毂都朝车体、胎面朝外）、不再偏内。

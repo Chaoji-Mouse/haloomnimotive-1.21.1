@@ -10,6 +10,7 @@ import com.cmhh.haloomnimotive.block.LatheBlock;
 import com.cmhh.haloomnimotive.block.entity.DesignDeskBlockEntity;
 import com.cmhh.haloomnimotive.block.entity.LatheBlockEntity;
 import com.cmhh.haloomnimotive.entity.M12Vehicle;
+import com.cmhh.haloomnimotive.network.DismountVehiclePayload;
 
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
@@ -28,6 +29,7 @@ import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.server.ServerStartingEvent;
+import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
 import net.neoforged.neoforge.registries.DeferredBlock;
 import net.neoforged.neoforge.registries.DeferredHolder;
 import net.neoforged.neoforge.registries.DeferredItem;
@@ -91,6 +93,7 @@ public class HaloOmniMotive {
     public HaloOmniMotive(IEventBus modEventBus, ModContainer modContainer) {
         // Register the commonSetup method for modloading
         modEventBus.addListener(this::commonSetup);
+        modEventBus.addListener(HaloOmniMotive::registerPayloads);
 
         // Register the Deferred Registers to the mod event bus so items/blocks/block entity types/entity types get registered
         ITEMS.register(modEventBus);
@@ -105,6 +108,14 @@ public class HaloOmniMotive {
 
         // Register our mod's ModConfigSpec so that FML can create and load the config file for us
         modContainer.registerConfig(ModConfig.Type.COMMON, Config.SPEC);
+    }
+
+    // Register custom payloads (hold-J to dismount the M12).
+    private static void registerPayloads(RegisterPayloadHandlersEvent event) {
+        event.registrar("1").playToServer(
+                DismountVehiclePayload.TYPE,
+                DismountVehiclePayload.STREAM_CODEC,
+                DismountVehiclePayload::handle);
     }
 
     private void commonSetup(FMLCommonSetupEvent event) {
