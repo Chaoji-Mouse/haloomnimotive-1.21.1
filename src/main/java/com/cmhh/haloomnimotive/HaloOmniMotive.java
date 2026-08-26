@@ -12,6 +12,7 @@ import com.cmhh.haloomnimotive.block.entity.LatheBlockEntity;
 import com.cmhh.haloomnimotive.command.VehicleCommands;
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
 import com.cmhh.haloomnimotive.network.DismountVehiclePayload;
+import com.cmhh.haloomnimotive.pack.PackManager;
 
 import net.minecraft.core.registries.Registries;
 import net.minecraft.world.entity.EntityType;
@@ -122,8 +123,11 @@ public class HaloOmniMotive {
     }
 
     private void commonSetup(FMLCommonSetupEvent event) {
-        // Content packs are loaded lazily by PackManager on first resolve (server and client both
-        // run it), so there is nothing to pre-load here yet. Keep the hook for future pack work.
+        // Copy bundled packs (default_vehicle) to config/haloomnimotive/packs/ on first run, so they
+        // exist on disk before the client resource pack repository is built (their assets/ then load
+        // as a normal disk resource pack). Pack definitions themselves are loaded lazily by
+        // PackManager on first resolve (server and client both run it).
+        PackManager.ensureBundledPacksOnDisk();
         LOGGER.info("Halo OmniMotive common setup");
     }
 

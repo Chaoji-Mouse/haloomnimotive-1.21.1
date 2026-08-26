@@ -65,11 +65,10 @@
 解析链：实体 NBT `vehicle` → `PackManager` 注册表 → 载具定义 → 部件外观 → ResourceLocation。
 `base` 部件决定主模型（GeckoLib GeoModel）与**物理门控**（`physics:"wheel"` 才跑轮胎物理）；其余部件由 `VehiclePartLayer` 在其 `bones` 上渲染独立 geo 模型。无 base 部件 → 静态占位符（占位模型、无物理）。
 
-资源路径用标准 ResourceLocation（如 `haloomnimotive:geo/m12.geo.json`）。`default_vehicle` 引用内置 `haloomnimotive:` 资源；玩家包 `assets/` 目录的资源加载（文件夹资源包）**待实现**（下一步增量）。
+资源路径用标准 ResourceLocation（如 `default_vehicle:geo/m12.geo.json`）。**内置 default_vehicle 的模型/贴图资产位于 mod 内置 `assets/default_vehicle/` 命名空间**（mod 自带资源包恒定加载，保证可用，与 HUD 贴图同机制）；包文件夹只保留 `info` + `data` 定义。首次启动 `PackManager.ensureBundledPacksOnDisk` 把 `info`+`data` 拷贝到 `config/haloomnimotive/packs/<name>/`（定义可编辑、与玩家包一致）。**第三方玩家包**若自带资产，用 `<pack>/assets/` 文件夹（`HaloOmniMotiveClient.onAddPackFinders` 的 `RepositorySource` + `PathPackResources` 注册为客户端资源包，需 `pack.mcmeta`）。GeckoLib 在资源重载时按命名空间烘焙 `geo/` 资源。
 
 ### 4.3 待设计 / 待决策项
 
 - [ ] 载具定义 JSON Schema 的数值属性（质量、速度、可靠度等——S1-3 改装系统）
-- [ ] 玩家包 `assets/` 文件夹资源加载（`AddPackFindersEvent` + `PathPackResources`，需 pack.mcmeta）
 - [ ] 缺失资源 / 格式错误时的降级与报错策略（当前缺失外观会 warn + 占位）
 - [ ] 是否支持运行时热加载（TACZ 相关机制参考）

@@ -37,10 +37,17 @@ public final class PackManager {
     private static final String BUNDLED_ROOT = "/packs/";                        // classpath root for bundled packs
     private static final Path DISK_ROOT = Paths.get("config", "haloomnimotive", "packs");
 
-    // The bundled default_vehicle pack's data files (the only bundled pack this step). Classpath
-    // directories cannot be enumerated, so the bundled file set is explicit; player packs (disk) are
-    // enumerated generically.
-    private static final String[] BUNDLED_DATA_FILES = {
+    // Packs bundled in the mod jar. On first run they are COPIED to config/haloomnimotive/packs/<name>/
+    // (ensureBundledPacksOnDisk), so a bundled pack behaves like a player pack - its definitions are
+    // read from disk by PackManager and remain editable. The bundled pack's MODEL/TEXTURE assets ship
+    // in the mod jar's built-in assets under the pack's own namespace (assets/default_vehicle/...,
+    // served by the mod's built-in resource pack, so they always load); only THIRD-PARTY packs use the
+    // <pack>/assets/ resource-pack registration (HaloOmniMotiveClient.onAddPackFinders). Classpath
+    // dirs cannot be enumerated, so the bundled file set is explicit.
+    private static final List<String> BUNDLED_PACK_NAMES = List.of("default_vehicle");
+
+    private static final String[] BUNDLED_PACK_FILES = {
+            "info",
             "data/vehicle/m12.json",
             "data/appearance/base/m12.json",
             "data/appearance/wheel/offroad.json",
@@ -60,6 +67,7 @@ public final class PackManager {
             return;
         }
         loaded = true;
+        ensureBundledPacksOnDisk();
         vehicles = new LinkedHashMap<>();
         appearances = new LinkedHashMap<>();
         for (String packName : Config.CUSTOM_PACKS.get()) {
@@ -67,6 +75,41 @@ public final class PackManager {
         }
         HaloOmniMotive.LOGGER.info("Content packs loaded: {} vehicles, {} appearance files",
                 vehicles.size(), appearances.values().stream().mapToInt(Map::size).sum());
+    }
+
+    // Copy every bundled pack (default_vehicle) from the mod jar into config/haloomnimotive/packs/<name>/
+    // on first run, so it behaves exactly like a player pack: its data is read from disk by the
+    // loader and its assets/ folder is registered as a client resource pack via PathPackResources
+    // (HaloOmniMotiveClient.onAddPackFinders). Idempotent; also called from commonSetup so the disk
+    // copy exists before the client resource pack repository is built.
+    public static void ensureBundledPacksOnDisk() {
+        for (String packName : BUNDLED_PACK_NAMES) {
+            Path dest = DISK_ROOT.resolve(packName);
+            if (Files.exists(dest.resolve("info"))) {
+                continue; // already copied
+            }
+            try {
+                Files.createDirectories(dest);
+            } catch (IOException e) {
+                HaloOmniMotive.LOGGER.error("Failed to create pack directory {}", dest, e);
+                continue;
+            }
+            for (String file : BUNDLED_PACK_FILES) {
+                byte[] bytes = readClasspath(BUNDLED_ROOT + packName + "/" + file);
+                if (bytes == null) {
+                    HaloOmniMotive.LOGGER.warn("Bundled pack '{}' missing file {}", packName, file);
+                    continue;
+                }
+                Path out = dest.resolve(file);
+                try {
+                    Files.createDirectories(out.getParent());
+                    Files.write(out, bytes);
+                } catch (IOException e) {
+                    HaloOmniMotive.LOGGER.error("Failed to copy bundled pack file {} from pack {}", file, packName, e);
+                }
+            }
+            HaloOmniMotive.LOGGER.info("Copied bundled pack '{}' to {}", packName, dest);
+        }
     }
 
     private static void loadPack(String packName) {
@@ -126,7 +169,10 @@ public final class PackManager {
                     packName, DISK_ROOT.resolve(packName), BUNDLED_ROOT + packName);
             return;
         }
-        for (String file : BUNDLED_DATA_FILES) {
+        for (String file : BUNDLED_PACK_FILES) {
+            if (!file.startsWith("data/")) {
+                continue; // only definitions are loaded from classpath here; assets load via disk pack
+            }
             byte[] bytes = readClasspath(BUNDLED_ROOT + packName + "/" + file);
             if (bytes == null) {
                 HaloOmniMotive.LOGGER.warn("Bundled pack '{}' missing {}", packName, file);

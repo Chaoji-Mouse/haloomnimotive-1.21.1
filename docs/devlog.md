@@ -1503,3 +1503,41 @@ java.lang.IllegalStateException: Duplicate key key_key.haloomnimotive.dismount
 **验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**；jar 含 `packs/default_vehicle/...` 五文件、占位动画、改名类。进游戏：占位 vehicle_wheel 落地不可上车；`/haloomi test` / `{vehicle:"m12"}` 生成完整 m12（模型+越野胎+驾驶/甩尾/倒车/HUD 一致）。
 
 **说明**：实体 id 由 `m12` 改为 `vehicle_wheel`，旧存档的 m12 实体不再加载（开发期可接受）。玩家包 `assets/` 资源加载与载具数值属性 Schema 留待后续。
+
+## 2026-08-26 — 补充：载具/配件模型材质移入包内 + 包资产资源加载
+
+**需求（用户）**：载具与配件的模型材质并没有移动到包内——之前外观 JSON 只引用 mod 内置 `haloomnimotive:` 资源。
+
+**改动**：
+- **资产搬迁**：m12（`geo/m12.geo.json`、`textures/entity/m12.png`、`animations/m12.animation.json`）与全部配件外观（`wheel_offroad`、`turret_gau/hmg/roc`、`ext_seats` 的 geo+png）从 `assets/haloomnimotive/` **git mv 到 `packs/default_vehicle/assets/default_vehicle/`**；新增 `assets/pack.mcmeta`。占位符 `vehicle_wheel` 与方块/HUD 资源仍属框架，留在 mod。
+- **外观 JSON 改引用包命名空间**：`default_vehicle:geo/m12.geo.json`、`default_vehicle:geo/appearance/wheel_offroad.json` 等。
+- **包资产资源加载**（`HaloOmniMotiveClient.onAddPackFinders`，`AddPackFindersEvent`，仅客户端 CLIENT_RESOURCES）：内置包经 `addPackFinders` 从 mod jar `packs/<name>/assets/` 注册为资源包；玩家包经自定义 `RepositorySource` + `PathPackResources` 读 `config/haloomnimotive/packs/<name>/assets/`（需 `pack.mcmeta`）。GeckoLib 资源重载时按命名空间烘焙 `geo/` → 包内模型贴图正常解析。
+- `PackManager` 暴露 `bundledPackNames()` / `isBundledPack()`（磁盘源跳过内置包，避免重复注册）。
+
+**效果**：载具内容（模型/贴图/定义）真正随包走——移除 `default_vehicle` 或改外观 JSON 即可换车，无需动 mod 本体；第三方包可用自己的 `assets/` 目录提供模型。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**；jar 内 `packs/default_vehicle/assets/default_vehicle/` 含全部载具模型贴图，`assets/haloomnimotive/` 无 m12/wheel 残留。进游戏：`/haloomi test` 应正常显示 m12（模型+越野胎）——若模型未加载，检查 `packs/default_vehicle/assets/pack.mcmeta` 与 `addPackFinders` 路径。
+
+## 2026-08-26 — 修复：包资产未加载（m12 显示占位+丢材质）→ 内置包改为拷贝到磁盘
+
+**问题（用户）**：`/haloomi test` 生成的 m12 显示为**占位模型 + 丢失材质**——数据解析成功（解析到 `default_vehicle:` 外观），但包 `assets/` 资源包没注册上：`default_vehicle:geo/m12.geo.json` 未烘焙 → 回退占位；`default_vehicle:textures/entity/m12.png` 找不到 → 紫黑贴图。
+
+**根因**：内置包资产此前用 `AddPackFindersEvent.addPackFinders`（mod jar 内 `packs/<name>/assets/` 子路径）注册资源包——嵌套路径 + `Pack.readMetaAndCreate` 校验 `pack.mcmeta` 的链路在当前环境不可靠。
+
+**改动**：
+- **内置包首次启动拷贝到磁盘**（`PackManager.ensureBundledPacksOnDisk`，`commonSetup` 提前调用）：把 mod jar 的 `packs/default_vehicle/`（18 个文件：info + data + assets）拷贝到 `config/haloomnimotive/packs/default_vehicle/`，default_vehicle 变成**真正的磁盘包**（可编辑，更贴合「与玩家包一致」）。
+- **统一磁盘资源加载**（`HaloOmniMotiveClient.onAddPackFinders`）：移除 `addPackFinders` 内置注册；所有已登记包（含已落盘的 default_vehicle）统一走 `RepositorySource` + `PathPackResources` 注册 `config/haloomnimotive/packs/<name>/assets/`。
+- 移除不再使用的 `bundledPackNames()` / `isBundledPack()`。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。首次启动后 `config/haloomnimotive/packs/default_vehicle/` 应有完整包内容；进游戏 `/haloomi test` → m12 模型+越野胎正常显示（不再占位+紫黑）。
+
+## 2026-08-26 — 最终修复：内置包资产改放 mod 内置命名空间（保证加载）
+
+**问题（用户）**：拷贝到磁盘方案仍无法加载（日志刷纹理错误）。资源包注册链路（`AddPackFindersEvent` → 磁盘 `RepositorySource` → GeckoLib 烘焙）在玩家环境连续两次失败。
+
+**改动**：
+- **default_vehicle 的模型/贴图资产改放 mod 内置 `assets/default_vehicle/`**（mod 自带资源包恒定加载，与 `haloomnimotive:` HUD 贴图同一机制，**保证可用**）；外观 JSON 仍引用 `default_vehicle:geo/m12.geo.json`（命名空间不变，现在由 mod 内置提供）。
+- **包文件夹只保留 `info`+`data`**（`ensureBundledPacksOnDisk` 只拷贝这 4 个定义文件；删除 `assets/pack.mcmeta`）。
+- **第三方玩家包**的 `<pack>/assets/` 加载（`RepositorySource` + `PathPackResources`）保留，供未来第三方包自带模型。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**；jar 内 `assets/default_vehicle/geo/m12.geo.json` 等（内置命名空间）+ `packs/default_vehicle/{info,data}`。进游戏 `/haloomi test` → m12 模型+越野胎应正常显示（mod 内置命名空间的资源与占位符 `haloomnimotive:` 一样必能加载）。**测试前删除旧 `config/haloomnimotive/packs/`**（上一版可能残留带 assets 的旧目录）。

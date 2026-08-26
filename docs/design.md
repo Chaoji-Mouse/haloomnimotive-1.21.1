@@ -61,7 +61,8 @@ com.cmhh.haloomnimotive
     `bones` = 渲染到的主模型骨；`mirrorBones` = 需绕自身 pivot 翻转 180° 的骨（左轮镜像）。
 - **解析链**：实体 NBT `vehicle` → `PackManager` 注册表 → 载具定义 → 部件外观 → ResourceLocation。
 - **命名空间冲突**：`custom_pack` 后列包覆盖前列（`default_vehicle` 默认在前）。
-- **待设计项**：载具数值属性 JSON Schema（质量 / 速度 / 可靠度等，S1-3 改装系统）、玩家包 `assets/` 文件夹资源加载、错误降级细化。
+- **包资产加载**：`<pack>/assets/` 注册为客户端资源包（`AddPackFindersEvent`，见 [architecture.md](architecture.md) §4.2）；外观的 model/texture 用包命名空间（如 `default_vehicle:geo/m12.geo.json`）。玩家包 assets 需 `pack.mcmeta`。
+- **待设计项**：载具数值属性 JSON Schema（质量 / 速度 / 可靠度等，S1-3 改装系统）、错误降级细化。
 
 ## 5. 配置与翻译键规范
 

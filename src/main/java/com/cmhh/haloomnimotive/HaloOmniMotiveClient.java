@@ -15,9 +15,20 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.packs.PackLocationInfo;
+import net.minecraft.server.packs.PackSelectionConfig;
+import net.minecraft.server.packs.PackType;
+import net.minecraft.server.packs.PathPackResources;
+import net.minecraft.server.packs.repository.BuiltInPackSource;
+import net.minecraft.server.packs.repository.Pack;
+import net.minecraft.server.packs.repository.PackSource;
 import net.minecraft.util.Mth;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Locale;
+import java.util.Optional;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -30,6 +41,7 @@ import net.neoforged.neoforge.client.event.EntityRenderersEvent;
 import net.neoforged.neoforge.client.event.RegisterKeyMappingsEvent;
 import net.neoforged.neoforge.client.event.RenderGuiEvent;
 import net.neoforged.neoforge.client.event.ViewportEvent;
+import net.neoforged.neoforge.event.AddPackFindersEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
 
 import org.lwjgl.glfw.GLFW;
@@ -52,12 +64,43 @@ public class HaloOmniMotiveClient {
         // Register the hold-J dismount key (RegisterKeyMappingsEvent is a MOD-bus event; the class's
         // @EventBusSubscriber is on the GAME bus, so register it explicitly here).
         modEventBus.addListener(HaloOmniMotiveClient::onRegisterKeyMappings);
+        // Register content-pack asset folders as client resource packs (AddPackFindersEvent is a
+        // MOD-bus event, so register it explicitly here too).
+        modEventBus.addListener(HaloOmniMotiveClient::onAddPackFinders);
     }
 
     private static void registerRenderers(EntityRenderersEvent.RegisterRenderers event) {
         event.registerBlockEntityRenderer(HaloOmniMotive.DESIGN_DESK_BE.get(), DesignDeskRenderer::new);
         event.registerBlockEntityRenderer(HaloOmniMotive.LATHE_BE.get(), LatheRenderer::new);
         event.registerEntityRenderer(HaloOmniMotive.VEHICLE_WHEEL.get(), VehicleWheelRenderer::new);
+    }
+
+    // Register content-pack asset folders (<pack>/assets) as client resource packs, so the pack's
+    // <namespace>:geo/... and <namespace>:textures/... resolve for GeckoLib (which lists "geo"
+    // resources at reload). Every registered pack lives on disk here - bundled packs (default_vehicle)
+    // are copied to config/haloomnimotive/packs/ by PackManager.ensureBundledPacksOnDisk at common
+    // setup, and player packs are read from the same dir - so one RepositorySource + PathPackResources
+    // covers both. Each folder needs a pack.mcmeta.
+    private static void onAddPackFinders(AddPackFindersEvent event) {
+        if (event.getPackType() != PackType.CLIENT_RESOURCES) {
+            return; // geo/texture loading is client-side
+        }
+        event.addRepositorySource(onLoad -> {
+            for (String packName : Config.CUSTOM_PACKS.get()) {
+                Path assets = Paths.get("config", "haloomnimotive", "packs", packName, "assets");
+                if (!Files.isDirectory(assets) || !Files.exists(assets.resolve("pack.mcmeta"))) {
+                    continue; // a resource-pack folder needs a pack.mcmeta
+                }
+                PackLocationInfo loc = new PackLocationInfo("haloomnimotive:" + packName,
+                        Component.literal(packName), PackSource.BUILT_IN, Optional.empty());
+                Pack.ResourcesSupplier supplier = BuiltInPackSource.fromName(l -> new PathPackResources(l, assets));
+                Pack pack = Pack.readMetaAndCreate(loc, supplier,
+                        PackType.CLIENT_RESOURCES, new PackSelectionConfig(true, Pack.Position.TOP, true));
+                if (pack != null) {
+                    onLoad.accept(pack);
+                }
+            }
+        });
     }
 
     @SubscribeEvent
