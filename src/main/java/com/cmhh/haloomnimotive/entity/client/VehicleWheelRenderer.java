@@ -1,6 +1,6 @@
 package com.cmhh.haloomnimotive.entity.client;
 
-import com.cmhh.haloomnimotive.entity.M12Vehicle;
+import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
@@ -11,17 +11,19 @@ import net.minecraft.world.entity.Pose;
 
 import software.bernie.geckolib.renderer.GeoEntityRenderer;
 
-// GeckoLib entity renderer for the M12 warthog vehicle.
-public class M12Renderer extends GeoEntityRenderer<M12Vehicle> {
-    public M12Renderer(EntityRendererProvider.Context context) {
-        super(context, new M12Model());
-        // Render the standalone wheel_offroad model at the body's four reserved wheel bones (see
-        // M12WheelLayer). Keep it swappable so the S1-3 modification system can change the equipped wheel.
-        addRenderLayer(new M12WheelLayer(this));
+// GeckoLib entity renderer for the generic vehicle_wheel. The base model is selected per-entity by
+// the resolved content-pack base appearance (VehicleWheelModel); layered parts (wheel, engine, ...)
+// render on the base's bones via VehiclePartLayer.
+public class VehicleWheelRenderer extends GeoEntityRenderer<VehicleWheelEntity> {
+    public VehicleWheelRenderer(EntityRendererProvider.Context context) {
+        super(context, new VehicleWheelModel());
+        // Render the vehicle's resolved layered part appearances (content-pack driven). Swappable so
+        // the modification system can change the equipped parts per vehicle.
+        addRenderLayer(new VehiclePartLayer(this));
     }
 
     @Override
-    protected void applyRotations(M12Vehicle animatable, PoseStack poseStack, float ageInTicks,
+    protected void applyRotations(VehicleWheelEntity animatable, PoseStack poseStack, float ageInTicks,
                                   float rotationYaw, float partialTick, float nativeScale) {
         // GeckoLib's default derives the render yaw from the entity's body rotation (yBodyRot),
         // which is 0 for a plain Entity - so the model would never turn. Rotate by the vehicle's

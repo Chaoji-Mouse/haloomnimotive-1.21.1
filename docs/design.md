@@ -27,7 +27,7 @@ com.cmhh.haloomnimotive
 └── （根包）       # 主类 HaloOmniMotive、客户端类、Config
 ```
 
-> 现状注记（S1-1）：当前方块 / 方块实体 / 客户端渲染位于根包 `block/`、`block/entity/`、`block/entity/client/` 下；`core / content / pack` 分层待 S1-2 载具框架落地时引入。
+> 现状注记（S1-2）：方块 / 方块实体 / 客户端渲染位于根包 `block/`、`block/entity/`、`block/entity/client/` 下；`pack` 分层已引入（`pack/PackManager` + `pack/model/` 数据模型），`core` / `content` 分层随后续物理类型扩展引入。
 
 ## 3. 注册约定
 
@@ -36,10 +36,32 @@ com.cmhh.haloomnimotive
 
 ## 4. 内容包格式约定
 
-> 具体格式**待设计**。架构与加载机制思路见 [architecture.md](architecture.md)。
+> 已落地 S1-2 框架（结构见 [architecture.md](architecture.md) §4）。载具**数值属性** Schema 与玩家包 `assets/` 资源加载仍**待设计**。
 
-- 载具以内容包形式提供，定义与实现分离；
-- 待设计项：载具定义 JSON Schema、加载时机、命名空间冲突处理、错误降级策略。
+- **载具定义** `data/vehicle/<id>.json`：
+  ```json
+  { "id": "m12", "physics": "wheel",
+    "parts": { "base": "m12", "wheel": "offroad" } }
+  ```
+  `parts` 的 value 是部件外观 id（`<part>/<id>`）；`physics` 决定物理门控（当前仅 `wheel`）。
+- **部件外观** `data/appearance/<part>/<id>.json`：
+  - **base 类**（底盘，驱动主模型）：
+    ```json
+    { "id": "m12", "model": "haloomnimotive:geo/m12.geo.json",
+      "texture": "haloomnimotive:textures/entity/m12.png",
+      "animation": "haloomnimotive:animations/m12.animation.json" }
+    ```
+  - **分层类**（在 base 骨上渲染，如 wheel）：
+    ```json
+    { "id": "offroad", "model": "haloomnimotive:geo/appearance/wheel_offroad.json",
+      "texture": "haloomnimotive:textures/appearance/wheel_offroad.png",
+      "bones": ["wheelR0Turn", "wheelL0Turn", "wheelR1", "wheelL1"],
+      "mirrorBones": ["wheelL0Turn", "wheelL1"] }
+    ```
+    `bones` = 渲染到的主模型骨；`mirrorBones` = 需绕自身 pivot 翻转 180° 的骨（左轮镜像）。
+- **解析链**：实体 NBT `vehicle` → `PackManager` 注册表 → 载具定义 → 部件外观 → ResourceLocation。
+- **命名空间冲突**：`custom_pack` 后列包覆盖前列（`default_vehicle` 默认在前）。
+- **待设计项**：载具数值属性 JSON Schema（质量 / 速度 / 可靠度等，S1-3 改装系统）、玩家包 `assets/` 文件夹资源加载、错误降级细化。
 
 ## 5. 配置与翻译键规范
 

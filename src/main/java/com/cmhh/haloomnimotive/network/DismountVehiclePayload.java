@@ -1,7 +1,7 @@
 package com.cmhh.haloomnimotive.network;
 
 import com.cmhh.haloomnimotive.HaloOmniMotive;
-import com.cmhh.haloomnimotive.entity.M12Vehicle;
+import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
 
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.codec.StreamCodec;
@@ -28,7 +28,7 @@ public record DismountVehiclePayload() implements CustomPacketPayload {
     public static void handle(DismountVehiclePayload payload, IPayloadContext context) {
         context.enqueueWork(() -> {
             if (context.flow().isServerbound() && context.player() instanceof ServerPlayer player) {
-                if (player.getVehicle() instanceof M12Vehicle) {
+                if (player.getVehicle() instanceof VehicleWheelEntity) {
                     player.stopRiding();
                 }
             }

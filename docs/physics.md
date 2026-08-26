@@ -151,11 +151,12 @@ driftG = slide / 50          （50° 侧滑 = 1.0 G）
 
 ## 8. 驾驶、进入与渲染
 
-- 进入：`/summon haloomnimotive:m12` + 右键上车（`startRiding`），WASD 驾驶；单驾驶位。
+- 进入：`/summon haloomnimotive:vehicle_wheel {vehicle:"m12"}` + 右键上车（`startRiding`），WASD 驾驶；单驾驶位。调试命令 **`/haloomi test`** 会在玩家面前生成一辆 m12 配置的 vehicle_wheel。
+- **内容包驱动**：vehicle_wheel 的外观与物理由内容包决定（见 architecture.md §4）——NBT `vehicle` 字段解析出 base 部件（m12 底盘 → 本物理 + m12 模型）与分层部件（wheel=offroad 越野胎等）。**无 base 部件的 vehicle_wheel 是静态占位符**（占位模型、无驾驶物理、不可上车，仅重力落地）。
 - **驾驶者端本地预测 + 服务端权威**：驾驶者客户端（`isControlledByLocalInstance()` 对本地驾驶者为 true）自己运行同一套物理预测、每 tick 发 `ServerboundMoveVehiclePacket` 新位置；服务端位置包对本地控制实体不生效 → 平滑无抽搐、零输入延迟。服务端仍权威：物理照跑，`handleMoveVehicle` 每 tick 把服务端载具锚定到客户端预测位置。远程/停放车辆不本地控制，走服务端位置流（`updateInterval(1)` 每 tick 一个包 + 渲染插值）。
 - **下车/远程平滑跟随（Boat 式 lerp）**：覆写 `lerpTo`/`lerpTargetX/Y/Z` + `tickLerp()`，把服务端位置包缓冲成 3 tick 逐步插值（默认 `Entity.lerpTo` 是瞬间 `setPos`）——下车瞬间载具从「最后预测位置」平滑过渡到服务端位置，不再瞬移。
 - **重新上车状态同步**：非本地控制期间客户端的 `speed`/`yawRate` 等物理状态**冻结**（不再预测），重新上车会继承下车前的旧速度。`tick()` 检测 `isControlledByLocalInstance` false→true 时调用 `syncPhysicsFromServer()`——从同步 `SPEED` 重新初始化 `speed`（并清 yawRate / drift / recover / wall / fall），从 0 正常起步。
-- **模型旋转**：`M12Renderer` 覆盖 `applyRotations` 用载具 `yRot` 旋转模型（GeckoLib 默认对纯 `Entity` 只转 180°），并叠加地形倾斜 pitch/roll（纯视觉）。
+- **模型旋转**：`VehicleWheelRenderer` 覆盖 `applyRotations` 用载具 `yRot` 旋转模型（GeckoLib 默认对纯 `Entity` 只转 180°），并叠加地形倾斜 pitch/roll（纯视觉）。
 - **模型动画**：轮子随速度自转、前轮转向、车身随地形倾斜——详见 [m12-animation.md](m12-animation.md)。
 - 车钥匙（放出 / 收回 / 绑定）属 S1-3。
 
@@ -203,8 +204,8 @@ driftG = slide / 50          （50° 侧滑 = 1.0 G）
 
 ## 10. 实现要点
 
-- 实体 `entity/M12Vehicle.java`（`Entity` + GeckoLib `GeoEntity`），物理仅服务端驱动 + 本地驾驶时客户端预测。
+- 实体 `entity/VehicleWheelEntity.java`（`Entity` + GeckoLib `GeoEntity`），通用载具：外观/物理由 `pack/PackManager` 按 NBT `vehicle` 解析；有 base 部件（physics=wheel）才跑物理，否则静态占位（仅重力落地）。物理仅服务端驱动 + 本地驾驶时客户端预测。
 - 撞墙（§6）：`runPhysicsAndMove` 里 `move()` 后检测 `horizontalCollision` → `applyWallCollision`（速度投影）+ `clampVelocityToWall`（贴墙滑行）+ `stillAgainstWall` 探针清除贴墙状态。
-- 渲染 `entity/client/M12Model.java`（`setCustomAnimations` 程序化转 4 个轮胎骨）+ `M12Renderer.java`（`applyRotations` 按 yaw/pitch/roll 旋转模型，见 [m12-animation.md](m12-animation.md)）。
-- 资源：`geo/m12.geo.json`、`textures/entity/m12.png`、`animations/m12.animation.json`。
+- 渲染 `entity/client/VehicleWheelModel.java`（`setCustomAnimations` 程序化转 4 个轮胎骨）+ `VehicleWheelRenderer.java`（`applyRotations` 按 yaw/pitch/roll 旋转模型）+ `VehiclePartLayer.java`（泛化分层部件渲染，按部件外观的 `bones`/`mirrorBones` 在 base 骨上渲染，见 [m12-animation.md](m12-animation.md)）。
+- 资源：`geo/m12.geo.json`（base 外观，经 `packs/default_vehicle/data/appearance/base/m12.json` 引用）、`textures/entity/m12.png`、`animations/m12.animation.json`；占位 `geo/vehicle_wheel.json` + `textures/entity/vehicle_wheel.png` + `animations/vehicle_wheel.animation.json`。
 - 实体尺寸：碰撞箱方形 **2×2×2.2**（`WIDTH=2.0`，底部贴 `getY()`），约 6 格长模型前后外露。

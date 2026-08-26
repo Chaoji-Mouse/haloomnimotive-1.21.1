@@ -40,29 +40,36 @@
 
 ## 4. 内容包加载机制
 
-> 本节为**设计思路**，具体格式**待设计**。
+> 已落地 S1-2 框架（通用载具实体 `vehicle_wheel` + 包加载）。载具数值属性（质量/速度/可靠度等）与第三方包 `assets/` 资源加载仍**待设计**。
 
 ### 4.1 设计目标
 
 - 载具以"内容包"形式提供，玩家/第三方可添加，无需修改模组代码；
 - 框架提供加载、注册与资源定位能力，内容包提供定义与资源。
 
-### 4.2 内容包结构（占位）
+### 4.2 内容包结构（已实现）
+
+包加载由配置 `custom_pack` 登记包名（默认 `["default_vehicle"]`，内置包）。玩家包放在固定目录 `config/haloomnimotive/packs/<包名>/`；`default_vehicle` 内置在模组 jar 的 `packs/default_vehicle/`（同格式，默认已登记）。**后列包覆盖前列**的同 id 定义。
 
 ```
-（待设计）建议目录结构：
-pack/ 或 data/<命名空间>/
-├── pack.json          # 包元信息（名称、版本、作者、包含的载具列表）
-├── vehicles/          # 载具定义（JSON，格式待定）
-│   └── <vehicle>.json
-├── models/            # 载具模型
-├── textures/          # 贴图
-└── sounds/            # 音效（可选）
+<pack>/
+├── info                        # 包元信息：{name, version, author, description}
+└── data/
+    ├── vehicle/<id>.json       # 载具定义：{id, physics, parts:{部件类型:外观id}}
+    └── appearance/<part>/<id>.json  # 部件外观：
+        # base 类（底盘，驱动主模型）：{id, model, texture, animation}
+        # 分层类（在 base 骨上渲染）：{id, model, texture, bones[], mirrorBones[]}
+        #   bones = 渲染到的主模型骨；mirrorBones = 绕自身 pivot 翻转 180°（左轮镜像）
 ```
+
+解析链：实体 NBT `vehicle` → `PackManager` 注册表 → 载具定义 → 部件外观 → ResourceLocation。
+`base` 部件决定主模型（GeckoLib GeoModel）与**物理门控**（`physics:"wheel"` 才跑轮胎物理）；其余部件由 `VehiclePartLayer` 在其 `bones` 上渲染独立 geo 模型。无 base 部件 → 静态占位符（占位模型、无物理）。
+
+资源路径用标准 ResourceLocation（如 `haloomnimotive:geo/m12.geo.json`）。`default_vehicle` 引用内置 `haloomnimotive:` 资源；玩家包 `assets/` 目录的资源加载（文件夹资源包）**待实现**（下一步增量）。
 
 ### 4.3 待设计 / 待决策项
 
-- [ ] 载具定义的 JSON Schema（属性：物理类型、尺寸、质量、速度、座位数等）
-- [ ] 内容包加载时机与命名空间冲突处理
-- [ ] 缺失资源 / 格式错误时的降级与报错策略
+- [ ] 载具定义 JSON Schema 的数值属性（质量、速度、可靠度等——S1-3 改装系统）
+- [ ] 玩家包 `assets/` 文件夹资源加载（`AddPackFindersEvent` + `PathPackResources`，需 pack.mcmeta）
+- [ ] 缺失资源 / 格式错误时的降级与报错策略（当前缺失外观会 warn + 占位）
 - [ ] 是否支持运行时热加载（TACZ 相关机制参考）

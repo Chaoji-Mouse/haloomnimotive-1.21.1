@@ -1,6 +1,9 @@
 package com.cmhh.haloomnimotive.entity;
 
 import com.cmhh.haloomnimotive.HaloOmniMotive;
+import com.cmhh.haloomnimotive.pack.PackManager;
+import com.cmhh.haloomnimotive.pack.model.PartAppearance;
+import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.particles.BlockParticleOption;
@@ -9,6 +12,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.EntityDataSerializers;
 import net.minecraft.network.syncher.SynchedEntityData;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
@@ -30,17 +34,22 @@ import net.minecraft.world.phys.Vec3;
 import net.neoforged.fml.util.ObfuscationReflectionHelper;
 
 import java.lang.reflect.Field;
+import java.util.List;
 
 import software.bernie.geckolib.animatable.GeoEntity;
 import software.bernie.geckolib.animatable.instance.AnimatableInstanceCache;
 import software.bernie.geckolib.animation.AnimatableManager;
 import software.bernie.geckolib.util.GeckoLibUtil;
 
-// M12 Warthog vehicle entity (S1-2 early driving physics, see docs/physics.md).
-// Custom driving physics: W/S accelerate & brake, A/D steer with a fixed turn
-// radius, lateral-G drift, and gravity + vanilla maxUpStep 2-block climbing.
-// Physics run server-side only; the client follows synced position/yaw.
-public class M12Vehicle extends Entity implements GeoEntity {
+// Generic wheel-physics vehicle entity (haloomnimotive:vehicle_wheel). Its appearance and physics
+// are driven by the content-pack registry (see docs/architecture.md §4): the synced `vehicle` id
+// resolves to a base part (drives the main GeoModel and gates the wheel physics) plus layered parts
+// (wheel/engine/turret/... rendered on the base's bones). A bare/unknown vehicle is a static
+// placeholder (placeholder model, no physics, not drivable). The wheel physics itself is the early
+// S1-2 driving physics (see docs/physics.md): W/S accelerate & brake, A/D steer with a fixed turn
+// radius, lateral-G drift, gravity + vanilla maxUpStep 2-block climbing. Physics run server-side
+// only; the driver's client predicts, others follow synced position/yaw.
+public class VehicleWheelEntity extends Entity implements GeoEntity {
     // --- Physics constants (docs/physics.md) ---
     private static final double DT = 1.0 / 20.0;           // seconds per tick
     private static final double MAX_SPEED = 100.0 / 3.6;   // 100 km/h = 27.78 m/s
@@ -112,7 +121,7 @@ public class M12Vehicle extends Entity implements GeoEntity {
     // grip limit in G does NOT scale (mu*N cancels m*v^2/R), so the drift-entry threshold stays
     // mass-independent. S1-3 wires per-vehicle mass via NBT + synced data.
     private static final double REF_MASS = 3000.0;  // kg, reference mass the accel constants were tuned for
-    private double mass = REF_MASS;                 // kg (3 t), the M12's curb weight
+    private double mass = REF_MASS;                 // kg (3 t), the wheel vehicle's curb weight
 
     public double getMass() {
         return this.mass;
@@ -178,13 +187,23 @@ public class M12Vehicle extends Entity implements GeoEntity {
     private int wallSideZ;
     private boolean wasInCollision; // previous tick's horizontalCollision (rising edge = impact burst)
 
+    // --- Placeholder appearance (no base part / unresolvable vehicle id) ---
+    public static final ResourceLocation PLACEHOLDER_MODEL =
+            ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "geo/vehicle_wheel.json");
+    public static final ResourceLocation PLACEHOLDER_TEXTURE =
+            ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/entity/vehicle_wheel.png");
+    public static final ResourceLocation PLACEHOLDER_ANIMATION =
+            ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "animations/vehicle_wheel.animation.json");
+
     // --- Synced data (server -> remote clients, for wheel animation without physics) ---
-    private static final EntityDataAccessor<Float> SPEED = SynchedEntityData.defineId(M12Vehicle.class, EntityDataSerializers.FLOAT);
-    private static final EntityDataAccessor<Float> STEER = SynchedEntityData.defineId(M12Vehicle.class, EntityDataSerializers.FLOAT);
-    private static final EntityDataAccessor<Float> LAT_G = SynchedEntityData.defineId(M12Vehicle.class, EntityDataSerializers.FLOAT);
-    private static final EntityDataAccessor<Float> LONG_G = SynchedEntityData.defineId(M12Vehicle.class, EntityDataSerializers.FLOAT);
-    private static final EntityDataAccessor<Boolean> REVERSING = SynchedEntityData.defineId(M12Vehicle.class, EntityDataSerializers.BOOLEAN);
-    private static final EntityDataAccessor<Float> HEALTH = SynchedEntityData.defineId(M12Vehicle.class, EntityDataSerializers.FLOAT);
+    // VEHICLE: the content-pack vehicle id that drives appearance + physics ("" = bare placeholder).
+    private static final EntityDataAccessor<String> VEHICLE = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.STRING);
+    private static final EntityDataAccessor<Float> SPEED = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
+    private static final EntityDataAccessor<Float> STEER = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
+    private static final EntityDataAccessor<Float> LAT_G = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
+    private static final EntityDataAccessor<Float> LONG_G = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
+    private static final EntityDataAccessor<Boolean> REVERSING = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.BOOLEAN);
+    private static final EntityDataAccessor<Float> HEALTH = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
 
     // --- Animation state (client-side visuals; see docs/m12-animation.md) ---
     private float wheelAngle;        // rad, accumulated wheel spin (from speed)
@@ -220,11 +239,11 @@ public class M12Vehicle extends Entity implements GeoEntity {
 
     private final AnimatableInstanceCache cache = GeckoLibUtil.createInstanceCache(this);
 
-    public M12Vehicle(EntityType<? extends M12Vehicle> type, Level level) {
+    public VehicleWheelEntity(EntityType<? extends VehicleWheelEntity> type, Level level) {
         super(type, level);
     }
 
-    // --- GeckoLib (no animations yet) ---
+    // --- GeckoLib (no animation controllers; wheel spin is procedural in VehicleWheelModel) ---
     @Override
     public void registerControllers(AnimatableManager.ControllerRegistrar controllers) {
     }
@@ -234,11 +253,12 @@ public class M12Vehicle extends Entity implements GeoEntity {
         return this.cache;
     }
 
-    // --- Synced data / save (nothing custom for S1-2; base data is registered in the Entity constructor) ---
+    // --- Synced data / save ---
     @Override
     protected void defineSynchedData(SynchedEntityData.Builder builder) {
         // speed / steer are set server-side every tick so remote clients can animate the wheel
         // spin and front-wheel steering without running the physics locally (see docs/m12-animation.md).
+        builder.define(VEHICLE, "");
         builder.define(SPEED, 0.0F);
         builder.define(STEER, 0.0F);
         builder.define(LAT_G, 0.0F);
@@ -249,10 +269,61 @@ public class M12Vehicle extends Entity implements GeoEntity {
 
     @Override
     protected void readAdditionalSaveData(CompoundTag tag) {
+        // Server-side, before the first tick; synced to clients on spawn.
+        this.entityData.set(VEHICLE, tag.getString("vehicle"));
     }
 
     @Override
     protected void addAdditionalSaveData(CompoundTag tag) {
+        tag.putString("vehicle", this.entityData.get(VEHICLE));
+    }
+
+    // --- Vehicle resolution (synced id -> content-pack registry -> appearance + physics gate) ---
+    private String resolvedVehicleId = "";
+    private ResolvedVehicle resolvedVehicle;
+
+    public void setVehicleId(String id) {
+        this.entityData.set(VEHICLE, id == null ? "" : id);
+    }
+
+    // Lazy per-id resolution (identical on server and client - PackManager reads the same packs).
+    private ResolvedVehicle resolveVehicle() {
+        String id = this.entityData.get(VEHICLE);
+        if (this.resolvedVehicle == null || !id.equals(this.resolvedVehicleId)) {
+            this.resolvedVehicle = PackManager.resolve(id);
+            this.resolvedVehicleId = id;
+        }
+        return this.resolvedVehicle;
+    }
+
+    // True when the vehicle resolves to a base part with the "wheel" physics - only then do the
+    // driving physics run. A bare/unknown vehicle is a static placeholder.
+    public boolean hasPhysics() {
+        ResolvedVehicle v = this.resolveVehicle();
+        return v != null && v.hasPhysics();
+    }
+
+    // Resolved base appearance -> drives the entity's main GeoModel (VehicleWheelModel).
+    public ResourceLocation getModelLocation() {
+        ResolvedVehicle v = this.resolveVehicle();
+        return v != null && v.base() != null ? v.base().model() : PLACEHOLDER_MODEL;
+    }
+
+    public ResourceLocation getTextureLocation() {
+        ResolvedVehicle v = this.resolveVehicle();
+        return v != null && v.base() != null ? v.base().texture() : PLACEHOLDER_TEXTURE;
+    }
+
+    public ResourceLocation getAnimationLocation() {
+        ResolvedVehicle v = this.resolveVehicle();
+        return v != null && v.base() != null && v.base().animation() != null
+                ? v.base().animation() : PLACEHOLDER_ANIMATION;
+    }
+
+    // Resolved non-base part appearances (wheel, engine, turret, ...) rendered by VehiclePartLayer.
+    public List<PartAppearance> getLayeredParts() {
+        ResolvedVehicle v = this.resolveVehicle();
+        return v == null || v.base() == null ? List.of() : List.copyOf(v.layeredParts().values());
     }
 
     // --- Riding (single driver seat for S1-2) ---
@@ -260,7 +331,8 @@ public class M12Vehicle extends Entity implements GeoEntity {
 
     @Override
     protected boolean canAddPassenger(Entity passenger) {
-        return this.getPassengers().isEmpty() && passenger instanceof Player;
+        // Only a vehicle with driving physics can be ridden; a bare placeholder is a static prop.
+        return this.hasPhysics() && this.getPassengers().isEmpty() && passenger instanceof Player;
     }
 
     // Dismounting: the vanilla Shift-to-dismount (Player.rideTick -> wantsToStopRiding -> stopRiding
@@ -278,7 +350,7 @@ public class M12Vehicle extends Entity implements GeoEntity {
             try {
                 VEHICLE_FIELD.set(passenger, this);
             } catch (IllegalAccessException e) {
-                HaloOmniMotive.LOGGER.error("Failed to restore M12 passenger vehicle reference", e);
+                HaloOmniMotive.LOGGER.error("Failed to restore vehicle_wheel passenger vehicle reference", e);
             }
             return; // Shift pressed while riding: don't dismount
         }
@@ -293,7 +365,8 @@ public class M12Vehicle extends Entity implements GeoEntity {
 
     @Override
     public InteractionResult interact(Player player, InteractionHand hand) {
-        if (!this.level().isClientSide && this.getPassengers().isEmpty() && !player.isShiftKeyDown()) {
+        if (!this.level().isClientSide && this.hasPhysics()
+                && this.getPassengers().isEmpty() && !player.isShiftKeyDown()) {
             return player.startRiding(this) ? InteractionResult.CONSUME : InteractionResult.PASS;
         }
         return super.interact(player, hand);
@@ -360,7 +433,9 @@ public class M12Vehicle extends Entity implements GeoEntity {
             // controlling passenger is the local player), so it renders smoothly with zero input lag;
             // server position packets are skipped for it, so prediction is the only mover. Remote and
             // parked vehicles are not locally controlled and just follow the server's synced stream.
-            boolean controlled = this.isControlledByLocalInstance();
+            // A placeholder (no resolvable vehicle / base part) is never mounted and has no physics,
+            // so it only draws - no prediction, no visual-tilt raycasts.
+            boolean controlled = this.hasPhysics() && this.isControlledByLocalInstance();
             if (controlled && !this.wasLocallyControlled) {
                 // Re-entering control (player just mounted): while not locally controlled the physics
                 // state was frozen, so re-sync from the synced authoritative values before resuming
@@ -371,12 +446,29 @@ public class M12Vehicle extends Entity implements GeoEntity {
             if (controlled) {
                 this.runPhysicsAndMove();
             }
-            // Wheel spin / steering / terrain tilt are visuals: computed on every client instance
-            // (driver from its predicted speed, remote from the synced speed/steer).
-            this.updateVisualState();
+            if (this.hasPhysics()) {
+                // Wheel spin / steering / terrain tilt are visuals: computed on every client instance
+                // (driver from its predicted speed, remote from the synced speed/steer).
+                this.updateVisualState();
+            }
             return;
         }
-        this.runPhysicsAndMove();
+        if (this.hasPhysics()) {
+            this.runPhysicsAndMove();
+        } else {
+            this.placeholderTick();
+        }
+    }
+
+    // Static-prop tick for a placeholder (no vehicle / no base part): only gravity + move() so the
+    // prop falls and rests on the terrain. No driving physics and it can't be ridden.
+    private void placeholderTick() {
+        this.updateGravity();
+        this.setDeltaMovement(0.0, -this.fallSpeed * DT, 0.0);
+        this.move(MoverType.SELF, this.getDeltaMovement());
+        if (this.verticalCollisionBelow) {
+            this.fallSpeed = 0.0;
+        }
     }
 
     // Re-initialize the client's physics state from the synced (server-authoritative) values when
@@ -445,7 +537,7 @@ public class M12Vehicle extends Entity implements GeoEntity {
     private void runPhysicsAndMove() {
         boolean debugLog = !this.level().isClientSide && this.tickCount % 20 == 0;
         if (debugLog) {
-            HaloOmniMotive.LOGGER.info("M12 tick={} pos={} yaw={} speed={} driver={}",
+            HaloOmniMotive.LOGGER.info("vehicle_wheel tick={} pos={} yaw={} speed={} driver={}",
                     this.tickCount, this.blockPosition(), this.getYRot(), (float) this.speed,
                     this.getControllingPassenger() instanceof Player d ? d.getName().getString() : "-");
         }
@@ -459,14 +551,14 @@ public class M12Vehicle extends Entity implements GeoEntity {
         Vec3 disp = new Vec3(h.x, -this.fallSpeed * DT, h.z);
         this.setDeltaMovement(disp);
         if (debugLog) {
-            HaloOmniMotive.LOGGER.info("M12 move pre  pos={} disp=({},{},{}) speed={} fall={}",
+            HaloOmniMotive.LOGGER.info("vehicle_wheel move pre  pos={} disp=({},{},{}) speed={} fall={}",
                     this.position(), (float) disp.x, (float) disp.y, (float) disp.z, (float) this.speed, (float) this.fallSpeed);
         }
         double oldX = this.getX();
         double oldZ = this.getZ();
         this.move(MoverType.SELF, this.getDeltaMovement());
         if (debugLog) {
-            HaloOmniMotive.LOGGER.info("M12 move post pos={} hColl={}",
+            HaloOmniMotive.LOGGER.info("vehicle_wheel move post pos={} hColl={}",
                     this.position(), this.horizontalCollision);
         }
         // Wall collision (obstacles taller than maxUpStep = 2, which the vehicle cannot climb):
@@ -528,7 +620,7 @@ public class M12Vehicle extends Entity implements GeoEntity {
 
         // DEBUG: throttled diagnostics (server only, remove after tuning)
         if (driver != null && !this.level().isClientSide && this.tickCount % 20 == 0) {
-            HaloOmniMotive.LOGGER.info("M12 input zza={} xxa={} w={} s={} a={} d={} speed={} drifting={}",
+            HaloOmniMotive.LOGGER.info("vehicle_wheel input zza={} xxa={} w={} s={} a={} d={} speed={} drifting={}",
                     driver.zza, driver.xxa, w, s, a, d, (float) this.speed, this.drifting);
         }
 
@@ -956,7 +1048,7 @@ public class M12Vehicle extends Entity implements GeoEntity {
         ((ServerLevel) this.level()).sendParticles(ParticleTypes.LAVA, px, this.getY() + 0.4, pz, count, 0.3, 0.3, 0.3, 0.12);
     }
 
-    // Collision damage: HP lost scales with the impact speed (none below the threshold). The M12
+    // Collision damage: HP lost scales with the impact speed (none below the threshold). The vehicle
     // has no damage resistance (full damage), and hurt() returning false blocks knockback.
     private void applyCollisionDamage(double impactSpeed) {
         if (impactSpeed < COLLISION_DAMAGE_THRESHOLD) {
@@ -1189,7 +1281,7 @@ public class M12Vehicle extends Entity implements GeoEntity {
         return MAX_HEALTH;
     }
 
-    // Attacks damage the M12 with NO damage resistance (full amount), but it is never knocked back
+    // Attacks damage the vehicle with NO damage resistance (full amount), but it is never knocked back
     // (vanilla only applies knockback to LivingEntity targets, so returning true here damages
     // without pushing). HP is also reduced by collisions (applyCollisionDamage).
     @Override

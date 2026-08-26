@@ -9,16 +9,15 @@ import com.cmhh.haloomnimotive.block.DesignDeskBlock;
 import com.cmhh.haloomnimotive.block.LatheBlock;
 import com.cmhh.haloomnimotive.block.entity.DesignDeskBlockEntity;
 import com.cmhh.haloomnimotive.block.entity.LatheBlockEntity;
-import com.cmhh.haloomnimotive.entity.M12Vehicle;
+import com.cmhh.haloomnimotive.command.VehicleCommands;
+import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
 import com.cmhh.haloomnimotive.network.DismountVehiclePayload;
 
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
-import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.neoforged.bus.api.IEventBus;
@@ -79,14 +78,16 @@ public class HaloOmniMotive {
     // Deferred Register to hold EntityTypes, registered under the "haloomnimotive" namespace
     public static final DeferredRegister<EntityType<?>> ENTITY_TYPES = DeferredRegister.create(Registries.ENTITY_TYPE, MODID);
 
-    // M12 warthog vehicle entity (early driving physics, see docs/physics.md).
-    // Vanilla-style square collision box (width x width x height), bottom at the entity position.
-    public static final DeferredHolder<EntityType<?>, EntityType<M12Vehicle>> M12 = ENTITY_TYPES.register("m12",
-            () -> EntityType.Builder.<M12Vehicle>of(M12Vehicle::new, MobCategory.MISC)
-                    .sized(M12Vehicle.WIDTH, M12Vehicle.HEIGHT)
-                    .clientTrackingRange(16)
-                    .updateInterval(1)
-                    .build("m12"));
+    // Generic wheel-physics vehicle entity; appearance + physics are content-pack driven (the synced
+    // `vehicle` id resolves through the pack registry, see docs/architecture.md §4). Vanilla-style
+    // square collision box (width x width x height), bottom at the entity position.
+    public static final DeferredHolder<EntityType<?>, EntityType<VehicleWheelEntity>> VEHICLE_WHEEL =
+            ENTITY_TYPES.register("vehicle_wheel",
+                    () -> EntityType.Builder.<VehicleWheelEntity>of(VehicleWheelEntity::new, MobCategory.MISC)
+                            .sized(VehicleWheelEntity.WIDTH, VehicleWheelEntity.HEIGHT)
+                            .clientTrackingRange(16)
+                            .updateInterval(1)
+                            .build("vehicle_wheel"));
 
     // The constructor for the mod class is the first code that is run when your mod is loaded.
     // FML will recognize some parameter types like IEventBus or ModContainer and pass them in automatically.
@@ -105,12 +106,14 @@ public class HaloOmniMotive {
         // Note that this is necessary if and only if we want *this* class (HaloOmniMotive) to respond directly to events.
         // Do not add this line if there are no @SubscribeEvent-annotated functions in this class, like onServerStarting() below.
         NeoForge.EVENT_BUS.register(this);
+        // Debug/test commands (RegisterCommandsEvent is a game-bus event).
+        NeoForge.EVENT_BUS.addListener(VehicleCommands::register);
 
         // Register our mod's ModConfigSpec so that FML can create and load the config file for us
         modContainer.registerConfig(ModConfig.Type.COMMON, Config.SPEC);
     }
 
-    // Register custom payloads (hold-J to dismount the M12).
+    // Register custom payloads (hold-J to dismount the vehicle_wheel).
     private static void registerPayloads(RegisterPayloadHandlersEvent event) {
         event.registrar("1").playToServer(
                 DismountVehiclePayload.TYPE,
@@ -119,16 +122,9 @@ public class HaloOmniMotive {
     }
 
     private void commonSetup(FMLCommonSetupEvent event) {
-        // Some common setup code
-        LOGGER.info("HELLO FROM COMMON SETUP");
-
-        if (Config.LOG_DIRT_BLOCK.getAsBoolean()) {
-            LOGGER.info("DIRT BLOCK >> {}", BuiltInRegistries.BLOCK.getKey(Blocks.DIRT));
-        }
-
-        LOGGER.info("{}{}", Config.MAGIC_NUMBER_INTRODUCTION.get(), Config.MAGIC_NUMBER.getAsInt());
-
-        Config.ITEM_STRINGS.get().forEach((item) -> LOGGER.info("ITEM >> {}", item));
+        // Content packs are loaded lazily by PackManager on first resolve (server and client both
+        // run it), so there is nothing to pre-load here yet. Keep the hook for future pack work.
+        LOGGER.info("Halo OmniMotive common setup");
     }
 
     // You can use SubscribeEvent and let the Event Bus discover methods to call

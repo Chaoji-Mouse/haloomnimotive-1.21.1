@@ -2,8 +2,8 @@ package com.cmhh.haloomnimotive;
 
 import com.cmhh.haloomnimotive.block.entity.client.DesignDeskRenderer;
 import com.cmhh.haloomnimotive.block.entity.client.LatheRenderer;
-import com.cmhh.haloomnimotive.entity.M12Vehicle;
-import com.cmhh.haloomnimotive.entity.client.M12Renderer;
+import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
+import com.cmhh.haloomnimotive.entity.client.VehicleWheelRenderer;
 import com.cmhh.haloomnimotive.network.DismountVehiclePayload;
 
 import com.mojang.blaze3d.platform.InputConstants;
@@ -57,7 +57,7 @@ public class HaloOmniMotiveClient {
     private static void registerRenderers(EntityRenderersEvent.RegisterRenderers event) {
         event.registerBlockEntityRenderer(HaloOmniMotive.DESIGN_DESK_BE.get(), DesignDeskRenderer::new);
         event.registerBlockEntityRenderer(HaloOmniMotive.LATHE_BE.get(), LatheRenderer::new);
-        event.registerEntityRenderer(HaloOmniMotive.M12.get(), M12Renderer::new);
+        event.registerEntityRenderer(HaloOmniMotive.VEHICLE_WHEEL.get(), VehicleWheelRenderer::new);
     }
 
     @SubscribeEvent
@@ -67,7 +67,7 @@ public class HaloOmniMotiveClient {
         HaloOmniMotive.LOGGER.info("MINECRAFT NAME >> {}", Minecraft.getInstance().getUser().getName());
     }
 
-    // Speed HUD while driving the M12: bottom-right gauge (32px frame per speed step, frame 0-56
+    // Speed HUD while driving a vehicle_wheel: bottom-right gauge (32px frame per speed step, frame 0-56
     // map to 0-max speed) with the numeric speed shown above it. See assets/haloomnimotive/textures/hud.
     private static final int HUD_SCALE = 2; // 32px gauge frame -> HUD_SCALE*32 px on screen
     private static boolean hudTexturesPreloaded;
@@ -101,7 +101,7 @@ public class HaloOmniMotiveClient {
         if (mc.player == null || mc.level == null) {
             return;
         }
-        if (!(mc.player.getVehicle() instanceof M12Vehicle vehicle)) {
+        if (!(mc.player.getVehicle() instanceof VehicleWheelEntity vehicle)) {
             return;
         }
         if (vehicle.getControllingPassenger() != mc.player) {
@@ -109,7 +109,7 @@ public class HaloOmniMotiveClient {
         }
 
         double speedKmh = vehicle.getDisplaySpeed() * 3.6;
-        int frame = (int) Math.round(Mth.clamp(speedKmh / M12Vehicle.getMaxSpeedKmh() * 56.0, 0, 56));
+        int frame = (int) Math.round(Mth.clamp(speedKmh / VehicleWheelEntity.getMaxSpeedKmh() * 56.0, 0, 56));
         ResourceLocation tex = ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/" + frame + ".png");
         int gFrame = (int) Math.round(Mth.clamp(-vehicle.getDisplayLatG() / 2.0 * 6.0, -6, 6));
         ResourceLocation gTex = ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/g" + gFrame + ".png");
@@ -138,7 +138,7 @@ public class HaloOmniMotiveClient {
         // Health gauge: hp0..hp28 map to 0..100 HP. The hp frames are 64x32 vs the 32x32 dial, so
         // offset it left so its CENTER coincides with the dial's center (64/2 - 32/2 = 16 px of the
         // 32px frame, at HUD_SCALE -> 32 screen px).
-        int hpFrame = (int) Math.round(Mth.clamp(vehicle.getHealth() / M12Vehicle.getMaxHealth() * 28.0, 0, 28));
+        int hpFrame = (int) Math.round(Mth.clamp(vehicle.getHealth() / VehicleWheelEntity.getMaxHealth() * 28.0, 0, 28));
         ResourceLocation hpTex = ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/hp" + hpFrame + ".png");
         int hpOffsetX = (64 - 32) / 2 * HUD_SCALE;
         gui.pose().pushPose();
@@ -172,7 +172,7 @@ public class HaloOmniMotiveClient {
 
         // Speed number centered on the dial; above 80% of max speed it flashes red/white every 2 ticks.
         int color = 0xFFFFFFFF;
-        if (speedKmh >= M12Vehicle.getMaxSpeedKmh() * 0.8 && (mc.level.getGameTime() / 2 & 1) == 0) {
+        if (speedKmh >= VehicleWheelEntity.getMaxSpeedKmh() * 0.8 && (mc.level.getGameTime() / 2 & 1) == 0) {
             color = 0xFFFF3030;
         }
         String text = String.valueOf((int) Math.round(speedKmh));
@@ -208,7 +208,7 @@ public class HaloOmniMotiveClient {
         if (mc.player == null) {
             return;
         }
-        if (!(mc.player.getVehicle() instanceof M12Vehicle vehicle)) {
+        if (!(mc.player.getVehicle() instanceof VehicleWheelEntity vehicle)) {
             cameraWasFollowing = false; // dismounted: reset so the next mount re-baselines
             dismountHoldTicks = 0;
             return;
@@ -217,7 +217,7 @@ public class HaloOmniMotiveClient {
             dismountHoldTicks = 0;
             return;
         }
-        // Hold J for 3 seconds to dismount (Shift is blocked by M12Vehicle.removePassenger).
+        // Hold J for 3 seconds to dismount (Shift is blocked by VehicleWheelEntity.removePassenger).
         if (dismountKey != null && dismountKey.isDown()) {
             dismountHoldTicks++;
             if (dismountHoldTicks >= 60) {
@@ -246,14 +246,14 @@ public class HaloOmniMotiveClient {
     }
 
     // Damage camera kick while driving: when the vehicle takes damage the view smoothly rotates to
-    // a random offset and back (sin-curve, see M12Vehicle.getKickOffsetYaw/Pitch).
+    // a random offset and back (sin-curve, see VehicleWheelEntity.getKickOffsetYaw/Pitch).
     @SubscribeEvent
     static void onComputeCameraAngles(ViewportEvent.ComputeCameraAngles event) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player == null) {
             return;
         }
-        if (!(mc.player.getVehicle() instanceof M12Vehicle vehicle)) {
+        if (!(mc.player.getVehicle() instanceof VehicleWheelEntity vehicle)) {
             return;
         }
         if (vehicle.getControllingPassenger() != mc.player) {
@@ -278,13 +278,13 @@ public class HaloOmniMotiveClient {
         if (mc.player == null) {
             return;
         }
-        if (!(mc.player.getVehicle() instanceof M12Vehicle vehicle)) {
+        if (!(mc.player.getVehicle() instanceof VehicleWheelEntity vehicle)) {
             return;
         }
         if (vehicle.getControllingPassenger() != mc.player) {
             return;
         }
-        double ratio = Mth.clamp(vehicle.getDisplaySpeed() / (M12Vehicle.getMaxSpeedKmh() / 3.6), 0.0, 1.0);
+        double ratio = Mth.clamp(vehicle.getDisplaySpeed() / (VehicleWheelEntity.getMaxSpeedKmh() / 3.6), 0.0, 1.0);
         event.setFOV(event.getFOV() + ratio * 30.0);
     }
 }

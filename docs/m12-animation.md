@@ -13,17 +13,17 @@
 
 ## 2. 实现要点（对照 GeckoLib 4.8.1）
 
-- **`M12Model.setCustomAnimations`**：每渲染帧调用（`handleAnimations` → `setCustomAnimations`，bytecode 确认）。用 `getBone(name)` → `GeoBone.setRotX/setRotY`——**注意：GeckoLib 期望弧度**（渲染走 `Axis.rotation()` 收弧度，动画加载用 `Math.toRadians` 转弧度；传角度会放大 57.3×，这是「转速过快 + 转向转圈」的根因，已修）。
+- **`VehicleWheelModel.setCustomAnimations`**：每渲染帧调用（`handleAnimations` → `setCustomAnimations`，bytecode 确认）。用 `getBone(name)` → `GeoBone.setRotX/setRotY`——**注意：GeckoLib 期望弧度**（渲染走 `Axis.rotation()` 收弧度，动画加载用 `Math.toRadians` 转弧度；传角度会放大 57.3×，这是「转速过快 + 转向转圈」的根因，已修）。
   - **自转**：4 个轮毂骨 `wheelR0Turn` / `wheelL0Turn` / `wheelR1` / `wheelL1` 绕 **X**（车轴）滚动，传弧度（`getWheelAngle` 直接是弧度）。
   - **转向**：前两骨 `wheelR0Turn`/`wheelL0Turn` 绕 **Y**（左右同向 = 平行），满舵角 **`STEER_MAX = atan(WHEELBASE / TURN_RADIUS)` ≈ 30°**（自行车模型/Ackermann：前轮角 = atan(轮距/转弯半径)，与物理 8 格转弯半径一致），度→弧度（`Math.toRadians`）。
-- **`M12Renderer.applyRotations`**：yaw 之后叠加 pitch / roll（PoseStack 旋转）。
-- **`M12Vehicle`**：提供插值后的动画值（`getWheelAngle` / `getPitch` / `getRoll`，partialTick 插值）；同步 `SPEED` 给远程观众做轮子自转。
+- **`VehicleWheelRenderer.applyRotations`**：yaw 之后叠加 pitch / roll（PoseStack 旋转）。
+- **`VehicleWheelEntity`**：提供插值后的动画值（`getWheelAngle` / `getPitch` / `getRoll`，partialTick 插值）；同步 `SPEED` 给远程观众做轮子自转。
 
 ### 2.1 独立轮胎模型（wheel_offroad，S1-3 改装系统预留）
 
 M12 车身模型（`m12.geo.json`）**不再包含轮胎方块**——`wheel` 骨只作为空父骨，下面挂着 4 个预留轮位骨 `wheelR0Turn` / `wheelL0Turn` / `wheelR1` / `wheelL1`（pivot 即车轴位置）。轮胎是**独立 geo 模型** `geo/appearance/wheel_offroad.json`（单轮，贴图 `textures/appearance/wheel_offroad.png`），方便后续改装系统按车换装不同轮胎而不改车身。
 
-- **`M12WheelLayer`**（`GeoRenderLayer<M12Vehicle>`，注册在 `M12Renderer`）：在 `renderForBone` 匹配 4 个轮位骨——此时 PoseStack 已位于该骨 pivot（车轴）并叠加了 §2 的自转/转向旋转，直接在此渲染独立轮模即自动继承旋转：
+- **`VehiclePartLayer`**（`GeoRenderLayer<VehicleWheelEntity>`，注册在 `VehicleWheelRenderer`）：在 `renderForBone` 匹配 4 个轮位骨——此时 PoseStack 已位于该骨 pivot（车轴）并叠加了 §2 的自转/转向旋转，直接在此渲染独立轮模即自动继承旋转：
   - **对齐方式 = 轮模自身驱轴点 ↔ 预留骨骼驱轴点**：渲染前取轮模 top-level 根骨（`wheel_offroad`）的 baked pivot（`axlePivot`，GeckoLib 已镜像 X 轴）。**关键**：`renderForBone` 时 PoseStack 并不是停在骨骼 pivot 上——它处于该骨的「pivot-rotation」变换（pose 局部点 q → 模型点 `P + R(q−P)`，P=轮骨 baked pivot，R=自转/转向），pose 原点实际在 `P − R(P)`（无旋转时 = 模型原点）。要让轮模驱轴点落在轮骨 pivot P 上，需平移 `T = (P − axlePivot)/16` 格（即 **轮骨 baked pivot 减去轮模根骨 baked pivot**）。不写死任何「相对载具原点」的偏移，轮模文件怎么改都自动跟随。若进游戏位置/朝向不对，改的是轮模文件里的根骨 pivot（或预留骨骼位置）。
   - **渲染**：直接用 `renderRecursively` 遍历轮模 top-level 骨骼 + 自带 `bufferSource.getBuffer(wheelRenderType)`（轮模独立贴图 `getRenderType(animatable, WHEEL_TEXTURE, …)`）。**不用** `GeoRenderer.reRender`：它会重跑完整实体管线（再次施加车身 yaw/pitch/roll = 双重旋转）且传 `null` buffer 时 `GeoEntityRenderer.actuallyRender` 的 `if (buffer != null)` 守卫让整个模型不绘制。轮模自带独立 `GeoModel` 实例（无动画文件，动画全靠父骨旋转继承）。
   - 偏移未做左右镜像：轮模 X 方向本就不对称（胎面偏 +X、轮毂/辐条偏 −X），若双侧朝向需镜像，后续按用户实测加每侧处理。
@@ -48,7 +48,7 @@ M12 车身模型（`m12.geo.json`）**不再包含轮胎方块**——`wheel` �
 ### 3.3 渲染
 
 ```java
-// M12Model.setCustomAnimations（每帧）——setRotX/Y 传弧度！
+// VehicleWheelModel.setCustomAnimations（每帧）——setRotX/Y 传弧度！
 float spinRad = animatable.getWheelAngle(partialTick);                                  // 弧度
 float steerRad = (float) Math.toRadians(animatable.getSteerAngle(partialTick));         // 度→弧度
 setWheelRotation("wheelR0Turn", spinRad, steerRad);  // 前右：自转 + 转向
@@ -56,7 +56,7 @@ setWheelRotation("wheelL0Turn", spinRad, steerRad);  // 前左：自转 + 转向
 setWheelRotation("wheelR1", spinRad, 0f);            // 后右：仅自转
 setWheelRotation("wheelL1", spinRad, 0f);            // 后左：仅自转
 
-// M12Renderer.applyRotations —— rotationDegrees 收角度（正确）
+// VehicleWheelRenderer.applyRotations —— rotationDegrees 收角度（正确）
 poseStack.mulPose(Axis.YP.rotationDegrees(180f - yaw));
 poseStack.mulPose(Axis.XP.rotationDegrees(pitch));   // 上坡车头上扬（符号已按游戏内修正）
 poseStack.mulPose(Axis.ZP.rotationDegrees(roll));    // 符号进游戏核对

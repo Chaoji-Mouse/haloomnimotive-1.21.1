@@ -1486,3 +1486,20 @@ java.lang.IllegalStateException: Duplicate key key_key.haloomnimotive.dismount
 **可调**：`steerSpeedDamp` 里的 `0.3`（阻尼比例）与 `0.5`（起始速度）集中在一处。
 
 **验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。进游戏高速满舵 → 既慢又转不到原来最大角度（急弯需提前减速）；低速不变；极速半径明显变大。
+
+## 2026-08-26 — S1-2 框架：m12 泛化为 vehicle_wheel + 内容包加载
+
+**需求（用户）**：把载具内容做成「包」形式并预留改装能力（对标 TACZ）。本步骤落地框架：`m12` 实体泛化为通用轮胎物理载具 **`vehicle_wheel`**；载具由**内容包**提供，玩家把包加入配置 `custom_pack`；自带 **`default_vehicle`** 包承载现有 m12 内容。
+
+**实现**：
+
+- **实体泛化**（`entity/M12Vehicle` → `entity/VehicleWheelEntity`）：新增同步 `vehicle` NBT 字段；`PackManager` 按 id 解析出 base 部件（驱动主模型 + 物理门控）与分层部件。**无 base 部件 = 静态占位符**（`geo/vehicle_wheel.json` 占位模型、无驾驶物理、不可上车、仅重力落地）；有 base 且 `physics:"wheel"` → 跑现有完整轮胎物理（甩尾/碰撞/粒子/HUD 全保留）。
+- **内容包**（新 `pack/` 包）：`PackManager` 读 `custom_pack` 配置（默认 `["default_vehicle"]`），内置包从 jar classpath `/packs/<name>/` 读，玩家包从 `config/haloomnimotive/packs/<name>/` 读；解析 `info` / `data/vehicle/*.json` / `data/appearance/<part>/*.json`；后列包覆盖前列。`default_vehicle` 内置五个文件（info + vehicle/m12 + appearance/base/m12 + appearance/wheel/offroad）。
+- **渲染泛化**（`M12Model/Renderer/WheelLayer` → `VehicleWheelModel/Renderer/PartLayer`）：主模型/贴图/动画按 base 外观动态返回（GeckoLib 按 location 缓存、缺失回退占位）；`VehiclePartLayer` 泛化原 `M12WheelLayer`——按部件外观的 `bones`/`mirrorBones` 在 base 骨上渲染任意部件模型（wheel=offroad 越野胎等）。
+- **配置**：`Config.java` 重写为 `custom_pack` 列表。
+- **命令**：`/haloomi test` 在玩家面前生成一辆 m12 的 vehicle_wheel。
+- **测试路径**：`/summon haloomnimotive:vehicle_wheel`（占位符）与 `/summon haloomnimotive:vehicle_wheel {vehicle:"m12"}`（完整 m12）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**；jar 含 `packs/default_vehicle/...` 五文件、占位动画、改名类。进游戏：占位 vehicle_wheel 落地不可上车；`/haloomi test` / `{vehicle:"m12"}` 生成完整 m12（模型+越野胎+驾驶/甩尾/倒车/HUD 一致）。
+
+**说明**：实体 id 由 `m12` 改为 `vehicle_wheel`，旧存档的 m12 实体不再加载（开发期可接受）。玩家包 `assets/` 资源加载与载具数值属性 Schema 留待后续。
