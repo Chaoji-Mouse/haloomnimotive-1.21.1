@@ -1,6 +1,6 @@
 {
   "id": "m12",
-  "model": "haloomnimotive:geo/m12.geo.json",
-  "texture": "haloomnimotive:textures/entity/m12.png",
-  "animation": "haloomnimotive:animations/m12.animation.json"
+  "model": "default_vehicle:geo/m12.geo.json",
+  "texture": "default_vehicle:textures/entity/m12.png",
+  "animation": "default_vehicle:animations/m12.animation.json"
 }
