@@ -4,7 +4,6 @@ import com.cmhh.haloomnimotive.HaloOmniMotive;
 import com.cmhh.haloomnimotive.entity.M12Vehicle;
 
 import net.minecraft.resources.ResourceLocation;
-
 import software.bernie.geckolib.animation.AnimationState;
 import software.bernie.geckolib.model.GeoModel;
 
@@ -42,8 +41,8 @@ public class M12Model extends GeoModel<M12Vehicle> {
         // steered the opposite way), so both are negated here. Verify after the change.
         this.setWheelRotation("wheelR0Turn", -spinRad, -steerRad);
         this.setWheelRotation("wheelL0Turn", -spinRad, -steerRad);
-        this.setWheelRotation("wheelR1", -spinRad, 0.0f);
-        this.setWheelRotation("wheelL1", -spinRad, 0.0f);
+        this.setWheelRotation("wheelR1", -spinRad, steerRad);
+        this.setWheelRotation("wheelL1", -spinRad, steerRad);
     }
 
     // Rotate one wheel bone: spin around X (axle) + optional steering around Y (front wheels only).

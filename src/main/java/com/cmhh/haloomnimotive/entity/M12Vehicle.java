@@ -57,9 +57,11 @@ public class M12Vehicle extends Entity implements GeoEntity {
     private static final double DRIFT_FLOOR_START = 4.0;   // m/s: the drift min-omega floor starts ramping in at this speed
     private static final double DRIFT_FLOOR_FULL = 9.0;    // m/s: the drift min-omega floor is fully active at this speed (~drift entry)
     private static final double STOP_DRIFT_SPEED = 0.5;    // m/s: below this the drift ends (vehicle effectively stopped)
-    private static final double DRIFT_STEER_INERTIA = 8.0;   // 1/s, yaw rate follows input during a drift at FULL slide (with-turn fine-tune)
+    private static final double DRIFT_STEER_INERTIA = 6.5;   // 1/s, yaw rate follows input during a drift at FULL slide (with-turn fine-tune); lower = inward steering at big slide is less eager (over-rotate less)
     private static final double DRIFT_COUNTER_RESISTANCE = 2.0; // 1/s, counter-steer resistance at full slide angle (unchanged feel)
-    private static final double DRIFT_LOW_INERTIA_RESPONSE = 50.0; // 1/s, drift-model response at ~0 slide angle (eases the gripped->drift transition)
+    private static final double DRIFT_LOW_INERTIA_RESPONSE = 30.0; // 1/s, drift-model response at ~0 slide angle (eases the gripped->drift transition; lower = less eager to swing into a big slide)
+    private static final double DRIFT_SMALL_RAMP_RATE = 2.0;    // rad/s^2, small-angle drift WITH-TURN steering ramp (duller than gripped 3.0 so a drift can't whip into a big slide)
+    private static final double DRIFT_SMALL_COUNTER_RAMP = 2.0; // rad/s^2, small-angle drift COUNTER-steer ramp (duller in both directions)
     private static final double DRIFT_COUNTER_FULL_ANGLE = 30.0; // degrees of slide at which the drift inertia reaches its full DRIFT_STEER_INERTIA / DRIFT_COUNTER_RESISTANCE
     private static final double INERTIA_SPEED_SCALE = 0.12;  // per m/s: drift inertia grows with speed
     private static final double TURN_DRAG_COEFF = 0.06;      // turning bleeds speed: decel = coeff × speed × |yawRate| (gripped + drift; not massScaled, grip decel is mass-independent)
@@ -72,7 +74,7 @@ public class M12Vehicle extends Entity implements GeoEntity {
     private static final double DRIFT_MIN_TIME = 0.4;      // s, a fresh drift cannot exit until the slide has had time to develop
     private static final double DRIFT_G_EXIT = 0.4;        // slide-based G below which a drift ends
     private static final double DRIFT_SLIDE_FULL_G_DEG = 50.0; // slide angle that counts as 1.0 slide-G
-    private static final double GRIP_RECOVERY = 2.0;       // rad/s, smooth realign after a drift
+    private static final double GRIP_RECOVERY = 3.0;       // 1/s, exponential ease rate for realigning the velocity direction to the heading after a drift
     private static final double STEP_HEIGHT = 2.0;         // max obstacle height auto-stepped (vanilla maxUpStep)
 
     // --- Model animation (client-side visuals, see docs/m12-animation.md) ---
@@ -123,6 +125,21 @@ public class M12Vehicle extends Entity implements GeoEntity {
     // a = F/m: effective acceleration for the current mass (tuned constants are at REF_MASS).
     private double massScaled(double baseAccel) {
         return baseAccel * REF_MASS / this.mass;
+    }
+
+    // Speed damping factor for the steering: 1.0 below 50% of max speed, linearly down to 0.7
+    // (the "max 70%" the user chose) at 100% of max speed. Applied to the steering INPUT ramp AND
+    // to the max steering rate (omega cap), so a faster car both steers to lock more slowly and
+    // reaches a smaller max lock - high-speed stability.
+    private double steerSpeedDamp() {
+        double t = Mth.clamp((this.speed - MAX_SPEED * 0.5) / (MAX_SPEED * 0.5), 0.0, 1.0);
+        return 1.0 - 0.3 * t;
+    }
+
+    // Steering ramp damping: the faster the car, the slower it reaches full lock (see steerSpeedDamp).
+    // Applied to the steering INPUT ramps only; releasing returns at the base rate.
+    private double speedScaledSteerRamp(double baseRamp) {
+        return baseRamp * this.steerSpeedDamp();
     }
 
     // --- Health (S1-2: collision damage only; no attack damage, no knockback, no damage resistance) ---
@@ -518,18 +535,23 @@ public class M12Vehicle extends Entity implements GeoEntity {
         // Steering. Gripped steering ramps up linearly (no instant full lock); during a drift the
         // heading carries inertia that scales with speed (higher speed -> stronger resistance).
         boolean steering = a != d;
-        double omega = steering ? Math.min(this.speed / TURN_RADIUS, OMEGA_CAP) : 0.0;
+        // Max steering rate is also speed-damped (see steerSpeedDamp): below 50% of max speed the
+        // car reaches the full OMEGA_CAP, at 100% of max speed only 70% of it - a fast car can't
+        // turn as sharply (larger high-speed radius). The drift-entry intended-G check below uses
+        // this damped omega, so high-speed drifts load up slightly slower too.
+        double omega = steering ? Math.min(this.speed / TURN_RADIUS, OMEGA_CAP * this.steerSpeedDamp()) : 0.0;
         // During a drift the rear slides out, so the target yaw rate may exceed the kinematic
         // (gripped) turn rate. Floor it so a low-speed drift actually rotates instead of pushing
         // wide (understeer): at low speed speed/8 is tiny, which keeps the drift radius pinned to
         // TURN_RADIUS. The floor is ramped in with speed so a car slowing toward a stop loses its
         // drift rotation instead of spinning in place (the raw floor would force 1.5 rad/s even at
         // 0 speed); it is fully active by the drift-entry speed and phases out once speed/8 exceeds
-        // DRIFT_MIN_OMEGA (>12 m/s), with OMEGA_CAP bounding it above. Gripped steering keeps using
-        // the kinematic omega; the drift-entry lateral-G check below uses the ACTUAL yaw rate.
+        // DRIFT_MIN_OMEGA (>12 m/s), with the (speed-damped) cap bounding it above. Gripped steering
+        // keeps using the kinematic omega; the drift-entry lateral-G check below uses the ACTUAL
+        // yaw rate.
         double floorRamp = Mth.clamp((this.speed - DRIFT_FLOOR_START) / (DRIFT_FLOOR_FULL - DRIFT_FLOOR_START), 0.0, 1.0);
         double driftOmega = steering
-                ? Math.min(Math.max(this.speed / TURN_RADIUS, DRIFT_MIN_OMEGA * floorRamp), OMEGA_CAP)
+                ? Math.min(Math.max(this.speed / TURN_RADIUS, DRIFT_MIN_OMEGA * floorRamp), OMEGA_CAP * this.steerSpeedDamp())
                 : 0.0;
         // A = left = decreasing yaw (sign to verify in-game). In reverse the steering effect on the
         // backward path is mirrored (real-car behavior), so flip the turn sign while reversing.
@@ -552,9 +574,13 @@ public class M12Vehicle extends Entity implements GeoEntity {
             double slide = Math.abs(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
             double angleFactor = Mth.clamp(slide / DRIFT_COUNTER_FULL_ANGLE, 0.0, 1.0);
 
-            // Gripped-feel yaw update (mirrors the gripped branch below).
+            // Gripped-feel yaw update (mirrors the gripped branch below). The steering INPUT uses a
+            // dedicated, slightly slower ramp than normal gripped driving so a small-angle drift
+            // doesn't whip into a big slide; releasing returns at the normal gripped rate.
             double grippedTarget = steering ? turn * omega : 0.0;
-            double grippedRamp = (steering && (turn * this.yawRate) < 0.0) ? STEER_COUNTER_RAMP_RATE : STEER_RAMP_RATE;
+            double grippedRamp = !steering
+                    ? STEER_RAMP_RATE
+                    : this.speedScaledSteerRamp((turn * this.yawRate) < 0.0 ? DRIFT_SMALL_COUNTER_RAMP : DRIFT_SMALL_RAMP_RATE);
             double grippedYaw = this.yawRate < grippedTarget
                     ? Math.min(grippedTarget, this.yawRate + grippedRamp * DT)
                     : Math.max(grippedTarget, this.yawRate - grippedRamp * DT);
@@ -577,10 +603,16 @@ public class M12Vehicle extends Entity implements GeoEntity {
             // does not instantly snap to full lock, and releasing linearly returns to center.
             // Counter-steering (input opposite the current rotation, the wheel hasn't returned to
             // center yet) uses its own ramp rate; once the yaw rate matches the input side it
-            // falls back to the base rate.
+            // falls back to the base rate. The steering INPUT ramp is damped by speed (faster car =
+            // slower to full lock); releasing returns at the base rate.
             double targetYawRate = steering ? turn * omega : 0.0;
-            double rampRate = (steering && (turn * this.yawRate) < 0.0)
-                    ? STEER_COUNTER_RAMP_RATE : STEER_RAMP_RATE;
+            double rampRate;
+            if (steering) {
+                double base = (turn * this.yawRate) < 0.0 ? STEER_COUNTER_RAMP_RATE : STEER_RAMP_RATE;
+                rampRate = this.speedScaledSteerRamp(base);
+            } else {
+                rampRate = STEER_RAMP_RATE;
+            }
             if (this.yawRate < targetYawRate) {
                 this.yawRate = Math.min(targetYawRate, this.yawRate + rampRate * DT);
             } else if (this.yawRate > targetYawRate) {
@@ -609,7 +641,9 @@ public class M12Vehicle extends Entity implements GeoEntity {
         // the ~32 km/h trigger speed). While steering input is held it never exits, so the slide
         // has time to develop (otherwise the slide is still ~0 right after entry and the exit
         // check would end the drift instantly). It resolves when the player releases the turn and
-        // the slide (angle between velocity and heading) drops below the exit threshold.
+        // the slide (angle between velocity and heading) drops below the exit threshold. The exit
+        // always goes into `recovering` (smooth velocity realign, see below); re-entry during that
+        // realign is allowed, so rapid re-taps re-slip the car instead of leaving it gripped.
         if (this.drifting) {
             this.driftTimer += DT;
             float slide = Math.abs(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
@@ -623,8 +657,14 @@ public class M12Vehicle extends Entity implements GeoEntity {
                 this.drifting = false;
                 this.recovering = true;
                 this.driftTimer = 0.0;
+                this.slip = 0.0;  // grip re-engages: clear the spent load so a re-drift has to re-accumulate it
             }
-        } else if (!this.recovering && !this.reversing && intendedLatG > DRIFT_G_ENTER && this.slip > DRIFT_G_ENTER) {
+        } else if (!this.reversing && intendedLatG > DRIFT_G_ENTER && this.slip > DRIFT_G_ENTER) {
+            // The entry is intentionally NOT blocked while recovering: re-steering hard enough during
+            // the (now longer) velocity realign re-slips the car, which is what makes rapid re-taps
+            // keep it sliding (the old `!recovering` guard left it gripped for the whole realign).
+            // Because slip was reset on recovery entry, re-entry needs a genuine fresh load build-up,
+            // so a casual steer during the settle does not instantly re-slip.
             this.drifting = true;
             this.recovering = false;
             this.slip = 0.0;        // the accumulated load was spent breaking grip
@@ -711,15 +751,20 @@ public class M12Vehicle extends Entity implements GeoEntity {
             this.velocityYaw = this.getYRot() + (float) Math.toDegrees(Math.atan2(lateral, forward));
         }
 
-        // Recovering: realign the velocity toward the heading smoothly at the grip rate.
+        // Recovering: realign the velocity toward the heading. This is an exponential ease-out -
+        // the closing rate is proportional to the remaining slide angle, not a fixed angular speed -
+        // so the drift->grip transition is continuous with the drift's lateral-decay rotation at
+        // handoff (the fixed 2 rad/s realign was ~4x faster than the drift tail and read as a snap)
+        // and eases out instead of stopping dead when the slide is gone. GRIP_RECOVERY is the
+        // exponential rate (1/s): higher closes faster, lower gives a longer, floatier transition.
         if (this.recovering) {
             float diff = Mth.wrapDegrees(this.velocityYaw - this.getYRot());
-            float step = (float) (GRIP_RECOVERY * DT * 180.0 / Math.PI);
-            if (Math.abs(diff) <= step) {
+            double remaining = diff * (1.0 - Mth.clamp(GRIP_RECOVERY * DT, 0.0, 1.0));
+            if (Math.abs(remaining) < 0.5) { // within ~0.5 deg of the heading: grip is fully re-established
                 this.velocityYaw = this.getYRot();
                 this.recovering = false;
             } else {
-                this.velocityYaw -= Math.copySign(step, diff);
+                this.velocityYaw = this.getYRot() + (float) remaining;
             }
         }
 
