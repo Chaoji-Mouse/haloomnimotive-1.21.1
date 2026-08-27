@@ -36,33 +36,36 @@ com.cmhh.haloomnimotive
 
 ## 4. 内容包格式约定
 
-> 已落地 S1-2 框架（结构见 [architecture.md](architecture.md) §4）。载具**数值属性** Schema 与玩家包 `assets/` 资源加载仍**待设计**。
+> 已落地 S1-2 框架（结构见 [architecture.md](architecture.md) §4）。完整格式见 [m12datasample.md](m12datasample.md)。玩家包 `assets/` 资源加载、调教/数值曲线仍待设计。
 
-- **载具定义** `data/vehicle/<id>.json`：
+- **底盘规格** `data/base/<id>.json`（驱动主模型 + 底盘属性 + 配件目录 + 配方）：
   ```json
-  { "id": "m12", "physics": "wheel",
-    "parts": { "base": "m12", "wheel": "offroad" } }
+  { "id": "m12", "model": "default_vehicle:geo/m12.geo.json",
+    "texture": "default_vehicle:textures/entity/m12.png",
+    "animation": "default_vehicle:animations/m12.animation.json",
+    "mass":3000, "health":100, "reliability":0.5, "physics":"vehicle_wheel",
+    "turning radius":8,
+    "high-speed steering lock":{"trigger speed ratio":0.5,"max lock ratio":0.7},
+    "attachments":{ "<标签>": {"bone":"骨"或{6轮骨}, "appearance cover":"骨", "visibility":bool, "incompatible":["标签"]} },
+    "recipe":["minecraft:iron_block 3"] }
   ```
-  `parts` 的 value 是部件外观 id（`<part>/<id>`）；`physics` 决定物理门控（当前仅 `wheel`）。
-- **部件外观** `data/appearance/<part>/<id>.json`：
-  - **base 类**（底盘，驱动主模型）：
-    ```json
-    { "id": "m12", "model": "haloomnimotive:geo/m12.geo.json",
-      "texture": "haloomnimotive:textures/entity/m12.png",
-      "animation": "haloomnimotive:animations/m12.animation.json" }
-    ```
-  - **分层类**（在 base 骨上渲染，如 wheel）：
-    ```json
-    { "id": "offroad", "model": "haloomnimotive:geo/appearance/wheel_offroad.json",
-      "texture": "haloomnimotive:textures/appearance/wheel_offroad.png",
-      "bones": ["wheelR0Turn", "wheelL0Turn", "wheelR1", "wheelL1"],
-      "mirrorBones": ["wheelL0Turn", "wheelL1"] }
-    ```
-    `bones` = 渲染到的主模型骨；`mirrorBones` = 需绕自身 pivot 翻转 180° 的骨（左轮镜像）。
-- **解析链**：实体 NBT `vehicle` → `PackManager` 注册表 → 载具定义 → 部件外观 → ResourceLocation。
+  - `mass/health/reliability` 是**底盘基础值**，最终 = 底盘 + 已装配配件之和（reliability 钳 ≤100%）。
+  - `reliability` 伤害减免率（比例，可为负），按伤害类型 × 系数：远程/未知 ×1、近战 ×0.8、爆炸 ×0.2。
+  - `attachments` 是此底盘**允许的配件标签目录**：`bone`（字符串=单骨；对象=轮子 6 骨：`left/right front/rear steering wheel` + `left/right wheel`）、`appearance cover`（恒显示的外观覆盖骨，配 `visibility:false` 隐藏配件模型）、`incompatible`（不兼容的**标签**列表）。无 `bone` 的标签默认 `visibility:false`。
+- **配件** `data/attachments/<part>/<id>.json`：
+  ```json
+  { "id":"offroad", "tag":"medium wheel",
+    "model":"default_vehicle:geo/appearance/wheel_offroad.json",
+    "texture":"default_vehicle:textures/appearance/wheel_offroad.png",
+    "bones":["wheelR0Turn","wheelL0Turn","wheelR1","wheelL1"],
+    "mirrorBones":["wheelL0Turn","wheelL1"],
+    "mass":120, "health":0, "reliability":0 }
+  ```
+  `tag` = 底盘 `attachments` 里的标签（决定骨绑定/可见性/不兼容）；`bones`/`mirrorBones` 为**通用回退绑定**（底盘目录无该标签 bone 时用）；`mass/health/reliability` 累加到最终值。
+- **解析链**：实体 NBT `vehicle` + `parts`（`{partType: id}`）→ `PackManager.resolve(vehicleId, parts)` → 底盘 + 已装配配件 → 最终属性与渲染绑定。
 - **命名空间冲突**：`custom_pack` 后列包覆盖前列（`default_vehicle` 默认在前）。
-- **包资产加载**：`<pack>/assets/` 注册为客户端资源包（`AddPackFindersEvent`，见 [architecture.md](architecture.md) §4.2）；外观的 model/texture 用包命名空间（如 `default_vehicle:geo/m12.geo.json`）。玩家包 assets 需 `pack.mcmeta`。
-- **待设计项**：载具数值属性 JSON Schema（质量 / 速度 / 可靠度等，S1-3 改装系统）、错误降级细化。
+- **包资产加载**：`<pack>/assets/` 注册为客户端资源包（`AddPackFindersEvent`，见 [architecture.md](architecture.md) §4.2）；model/texture 用包命名空间。玩家包 assets 需 `pack.mcmeta`。
+- **待设计项**：调教/数值曲线、玩家包 `assets/` 资源加载、错误降级细化。
 
 ## 5. 配置与翻译键规范
 

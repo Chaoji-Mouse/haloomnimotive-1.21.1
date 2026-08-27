@@ -1,7 +1,11 @@
 {
   "id": "offroad",
+  "tag": "medium wheel",
   "model": "default_vehicle:geo/appearance/wheel_offroad.json",
   "texture": "default_vehicle:textures/appearance/wheel_offroad.png",
   "bones": ["wheelR0Turn", "wheelL0Turn", "wheelR1", "wheelL1"],
-  "mirrorBones": ["wheelL0Turn", "wheelL1"]
+  "mirrorBones": ["wheelL0Turn", "wheelL1"],
+  "mass": 120,
+  "health": 0,
+  "reliability": 0
 }

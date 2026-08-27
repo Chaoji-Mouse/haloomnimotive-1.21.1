@@ -2,13 +2,14 @@ package com.cmhh.haloomnimotive.pack.model;
 
 import java.util.Map;
 
-import javax.annotation.Nullable;
-
-// The fully-resolved result of looking up a vehicle id: its definition, the resolved base appearance
-// (drives the main model + physics gate) and the resolved layered (non-base) part appearances.
+// The fully-resolved vehicle for a vehicle_wheel instance: the chassis (base) + the equipped
+// attachments (with their per-chassis render bindings) + the aggregated final attributes.
 public record ResolvedVehicle(
-        VehicleDefinition definition,
-        @Nullable PartAppearance base,
-        Map<String, PartAppearance> layeredParts,
+        BaseVehicleData base,
+        Map<String, PartAppearance> equippedParts,  // partType -> appearance
+        Map<String, AttachmentBinding> bindings,    // partType -> render binding
+        double mass,
+        double health,
+        double reliability,
         boolean hasPhysics) {
 }

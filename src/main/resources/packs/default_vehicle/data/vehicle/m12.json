@@ -1,8 +1,0 @@
-{
-  "id": "m12",
-  "physics": "wheel",
-  "parts": {
-    "base": "m12",
-    "wheel": "offroad"
-  }
-}

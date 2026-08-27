@@ -1541,3 +1541,17 @@ java.lang.IllegalStateException: Duplicate key key_key.haloomnimotive.dismount
 - **第三方玩家包**的 `<pack>/assets/` 加载（`RepositorySource` + `PathPackResources`）保留，供未来第三方包自带模型。
 
 **验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**；jar 内 `assets/default_vehicle/geo/m12.geo.json` 等（内置命名空间）+ `packs/default_vehicle/{info,data}`。进游戏 `/haloomi test` → m12 模型+越野胎应正常显示（mod 内置命名空间的资源与占位符 `haloomnimotive:` 一样必能加载）。**测试前删除旧 `config/haloomnimotive/packs/`**（上一版可能残留带 assets 的旧目录）。
+
+## 2026-08-26 — 数据驱动载具系统：m12datasample 全功能实现
+
+**需求（用户）**：按 [m12datasample.md](m12datasample.md) 实现全部功能。包数据已重构为 `data/base/m12.json`（底盘全量规格）+ `data/attachments/wheel/offroad.json`（配件），删除 `data/vehicle`/`data/appearance`。
+
+**实现**：
+
+- **数据模型**（`pack/model/`）：新增 `BaseVehicleData`（外观 + mass/health/reliability/physics/`turning radius`/`high-speed steering lock`/`attachments` 目录/`recipe`）、`AttachmentDef`（标签的骨/6 轮骨/外观覆盖/可见性/不兼容）、`AttachmentBinding`（已装配配件的解析渲染绑定）；`PartAppearance` 扩展 `tag`/mass/health/reliability；`ResolvedVehicle` 重构为 base + equippedParts + bindings + 最终属性；删除旧 `VehicleDefinition`。
+- **PackManager**：改解析 `data/base/*.json` + `data/attachments/*/*.json`；`resolve(vehicleId, parts)`——底盘 + 已装配配件（NBT parts），**不兼容标签检查**（冲突配件跳过+warn），最终 mass/health/reliability = 底盘 + 配件之和（reliability 钳 ≤100%），`physics:"vehicle_wheel"` 门控。
+- **实体数据驱动**：`PARTS` 同步 CompoundTag + NBT 读写；解析后 `applyResolvedAttributes` 写入实例 `mass`/`maxHealth`/`turnRadius`/`lockTriggerRatio`/`lockMaxRatio`/`reliability`（替代硬编码）；`getMaxHealth()` 改实例；**`hurt()` 可靠度减免**按伤害类型（爆炸 ×0.2 / 近战 ×0.8 / 远程未知 ×1）。
+- **渲染**：`VehicleWheelModel` 按轮子 6 骨绑定转向（前转向随输入、后转向反向、普通轮仅自转，左轮镜像由 layer 翻转）；`VehiclePartLayer` 用 `AttachmentBinding`（visibility:false 不渲染配件模型，外观覆盖由底盘骨自然显示）。
+- **命令**：`/haloomi test` 生成时带 `parts:{wheel:"offroad"}`。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**；jar 含 `data/base/m12.json` + `data/attachments/wheel/offroad.json`。进游戏 `/haloomi test` → m12 完整（模型+越野胎，质量 3120 略肉、HP 100、可靠度 0.5）；`/summon ... {vehicle:"m12"}`（无 parts）→ 只有底盘、无轮胎但可驾驶；撞墙/被攻击按可靠度减免。

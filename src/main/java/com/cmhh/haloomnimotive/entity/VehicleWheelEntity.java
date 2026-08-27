@@ -2,6 +2,7 @@ package com.cmhh.haloomnimotive.entity;
 
 import com.cmhh.haloomnimotive.HaloOmniMotive;
 import com.cmhh.haloomnimotive.pack.PackManager;
+import com.cmhh.haloomnimotive.pack.model.AttachmentBinding;
 import com.cmhh.haloomnimotive.pack.model.PartAppearance;
 import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
 
@@ -18,7 +19,9 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.damagesource.DamageTypes;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.entity.EntityDimensions;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
@@ -34,7 +37,8 @@ import net.minecraft.world.phys.Vec3;
 import net.neoforged.fml.util.ObfuscationReflectionHelper;
 
 import java.lang.reflect.Field;
-import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 import software.bernie.geckolib.animatable.GeoEntity;
 import software.bernie.geckolib.animatable.instance.AnimatableInstanceCache;
@@ -102,7 +106,6 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             {+WHEEL_HALF_X, -WHEELBASE / 2.0},
     };
     private static final double WHEEL_RADIUS = 0.7;                   // blocks, effective rolling radius for the spin (larger = slower spin; user found 0.5 too fast, tune visually)
-    private static final float STEER_MAX = (float) Math.toDegrees(Math.atan(WHEELBASE / TURN_RADIUS)); // degrees, full-lock front-wheel angle = atan(wheelbase / turn radius) ~= 30
     private static final float STEER_SMOOTH_RATE = 8.0f;              // 1/s, front-wheel visual steer follow rate
     private static final double TILT_RATE = 4.0;                      // 1/s, visual pitch/roll smoothing
     private static final double MAX_TILT = 45.0;                      // degrees, clamp for visual pitch/roll
@@ -114,14 +117,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     public static final float HEIGHT = 2.2f;  // collision height
     private static final double MAX_FALL_SPEED = 15.0; // m/s, terminal fall velocity (off ledges)
 
-    // --- Mass & weight scaling (S1-2; prepares for the S1-3 modification system) ---
+    // --- Mass & weight scaling (data-driven from the resolved chassis, see docs/m12datasample.md) ---
     // All force-driven accelerations scale as a = F/m with the vehicle's mass: the accel constants
     // above are the reference values at REF_MASS. Heavier -> weaker accel/brake/reverse, shorter
     // coast, and more yaw inertia + counter-steer resistance (harder to throw around). The lateral
     // grip limit in G does NOT scale (mu*N cancels m*v^2/R), so the drift-entry threshold stays
-    // mass-independent. S1-3 wires per-vehicle mass via NBT + synced data.
+    // mass-independent.
     private static final double REF_MASS = 3000.0;  // kg, reference mass the accel constants were tuned for
-    private double mass = REF_MASS;                 // kg (3 t), the wheel vehicle's curb weight
+    private double mass = REF_MASS;                 // kg, final = base + attachments
 
     public double getMass() {
         return this.mass;
@@ -136,13 +139,26 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return baseAccel * REF_MASS / this.mass;
     }
 
-    // Speed damping factor for the steering: 1.0 below 50% of max speed, linearly down to 0.7
-    // (the "max 70%" the user chose) at 100% of max speed. Applied to the steering INPUT ramp AND
-    // to the max steering rate (omega cap), so a faster car both steers to lock more slowly and
-    // reaches a smaller max lock - high-speed stability.
+    // --- Data-driven chassis attributes (set on resolve, defaults = the m12-tuned constants) ---
+    private double turnRadius = TURN_RADIUS;   // m, from the chassis "turning radius"
+    private float maxHealth = MAX_HEALTH;      // HP, base + attachments
+    private double lockTriggerRatio = 0.5;     // "high-speed steering lock" trigger (fraction of max speed)
+    private double lockMaxRatio = 0.7;         // lock retained at max speed
+    private double reliability = 0.0;          // damage reduction (fraction, can be negative)
+
+    // Full-lock front-wheel visual angle, from the chassis turning radius (bicycle model).
+    private float steerMaxDeg() {
+        return (float) Math.toDegrees(Math.atan(WHEELBASE / this.turnRadius));
+    }
+
+    // Speed damping factor for the steering: 1.0 below the lock trigger speed, linearly down to
+    // `lockMaxRatio` at max speed (chassis "high-speed steering lock"). Applied to the steering INPUT
+    // ramp AND the max steering rate (omega cap), so a fast car both steers to lock more slowly and
+    // reaches a smaller max lock.
     private double steerSpeedDamp() {
-        double t = Mth.clamp((this.speed - MAX_SPEED * 0.5) / (MAX_SPEED * 0.5), 0.0, 1.0);
-        return 1.0 - 0.3 * t;
+        double t = Mth.clamp((this.speed - MAX_SPEED * this.lockTriggerRatio)
+                / (MAX_SPEED * this.lockTriggerRatio), 0.0, 1.0);
+        return 1.0 - (1.0 - this.lockMaxRatio) * t;
     }
 
     // Steering ramp damping: the faster the car, the slower it reaches full lock (see steerSpeedDamp).
@@ -196,8 +212,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "animations/vehicle_wheel.animation.json");
 
     // --- Synced data (server -> remote clients, for wheel animation without physics) ---
-    // VEHICLE: the content-pack vehicle id that drives appearance + physics ("" = bare placeholder).
+    // VEHICLE: the content-pack chassis id that drives appearance + physics ("" = bare placeholder).
+    // PARTS: equipped attachments ({partType: appearanceId}), e.g. {wheel: "offroad"}.
     private static final EntityDataAccessor<String> VEHICLE = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.STRING);
+    private static final EntityDataAccessor<CompoundTag> PARTS = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.COMPOUND_TAG);
     private static final EntityDataAccessor<Float> SPEED = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
     private static final EntityDataAccessor<Float> STEER = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
     private static final EntityDataAccessor<Float> LAT_G = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
@@ -259,6 +277,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // speed / steer are set server-side every tick so remote clients can animate the wheel
         // spin and front-wheel steering without running the physics locally (see docs/m12-animation.md).
         builder.define(VEHICLE, "");
+        builder.define(PARTS, new CompoundTag());
         builder.define(SPEED, 0.0F);
         builder.define(STEER, 0.0F);
         builder.define(LAT_G, 0.0F);
@@ -271,59 +290,130 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     protected void readAdditionalSaveData(CompoundTag tag) {
         // Server-side, before the first tick; synced to clients on spawn.
         this.entityData.set(VEHICLE, tag.getString("vehicle"));
+        if (tag.contains("parts")) {
+            this.entityData.set(PARTS, tag.getCompound("parts"));
+        }
     }
 
     @Override
     protected void addAdditionalSaveData(CompoundTag tag) {
         tag.putString("vehicle", this.entityData.get(VEHICLE));
+        if (!this.entityData.get(PARTS).isEmpty()) {
+            tag.put("parts", this.entityData.get(PARTS));
+        }
     }
 
-    // --- Vehicle resolution (synced id -> content-pack registry -> appearance + physics gate) ---
+    // --- Vehicle resolution (synced id + parts -> content-pack registry -> appearance + physics) ---
     private String resolvedVehicleId = "";
+    private Map<String, String> resolvedParts = Map.of();
     private ResolvedVehicle resolvedVehicle;
 
     public void setVehicleId(String id) {
         this.entityData.set(VEHICLE, id == null ? "" : id);
     }
 
-    // Lazy per-id resolution (identical on server and client - PackManager reads the same packs).
+    // Set the equipped attachments ({partType: appearanceId}); syncs to clients.
+    public void setParts(Map<String, String> parts) {
+        CompoundTag tag = new CompoundTag();
+        if (parts != null) {
+            for (Map.Entry<String, String> e : parts.entrySet()) {
+                tag.putString(e.getKey(), e.getValue());
+            }
+        }
+        this.entityData.set(PARTS, tag);
+    }
+
+    private static Map<String, String> readPartsFromTag(CompoundTag tag) {
+        if (tag == null || tag.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> parts = new LinkedHashMap<>();
+        for (String key : tag.getAllKeys()) {
+            parts.put(key, tag.getString(key));
+        }
+        return parts;
+    }
+
+    // Lazy resolution (identical on server and client - PackManager reads the same packs). Also
+    // applies the resolved attributes (mass/health/turn radius/lock/reliability) to this instance.
     private ResolvedVehicle resolveVehicle() {
         String id = this.entityData.get(VEHICLE);
-        if (this.resolvedVehicle == null || !id.equals(this.resolvedVehicleId)) {
-            this.resolvedVehicle = PackManager.resolve(id);
+        Map<String, String> parts = readPartsFromTag(this.entityData.get(PARTS));
+        if (this.resolvedVehicle == null || !id.equals(this.resolvedVehicleId) || !parts.equals(this.resolvedParts)) {
+            boolean firstResolve = this.resolvedVehicle == null;
+            this.resolvedVehicle = PackManager.resolve(id, parts);
             this.resolvedVehicleId = id;
+            this.resolvedParts = parts;
+            if (this.resolvedVehicle != null) {
+                this.applyResolvedAttributes(this.resolvedVehicle);
+                if (firstResolve) {
+                    this.health = this.maxHealth; // a fresh vehicle starts at full HP
+                    if (!this.level().isClientSide) {
+                        this.entityData.set(HEALTH, this.health);
+                    }
+                }
+            }
         }
         return this.resolvedVehicle;
     }
 
-    // True when the vehicle resolves to a base part with the "wheel" physics - only then do the
+    // Copy the chassis + attachment aggregated attributes onto the instance fields used by physics
+    // and rendering (both sides resolve, so the local driver's prediction uses them too).
+    private void applyResolvedAttributes(ResolvedVehicle v) {
+        this.mass = Math.max(0.1, v.mass());
+        this.maxHealth = (float) Math.max(1.0, v.health());
+        this.turnRadius = Math.max(0.5, v.base().turningRadius());
+        this.lockTriggerRatio = v.base().lockTriggerRatio();
+        this.lockMaxRatio = v.base().lockMaxRatio();
+        this.reliability = v.reliability();
+    }
+
+    // True when the vehicle resolves to a chassis with the "vehicle_wheel" physics - only then do the
     // driving physics run. A bare/unknown vehicle is a static placeholder.
     public boolean hasPhysics() {
         ResolvedVehicle v = this.resolveVehicle();
         return v != null && v.hasPhysics();
     }
 
-    // Resolved base appearance -> drives the entity's main GeoModel (VehicleWheelModel).
+    // Resolved chassis appearance -> drives the entity's main GeoModel (VehicleWheelModel).
     public ResourceLocation getModelLocation() {
         ResolvedVehicle v = this.resolveVehicle();
-        return v != null && v.base() != null ? v.base().model() : PLACEHOLDER_MODEL;
+        return v != null ? v.base().model() : PLACEHOLDER_MODEL;
     }
 
     public ResourceLocation getTextureLocation() {
         ResolvedVehicle v = this.resolveVehicle();
-        return v != null && v.base() != null ? v.base().texture() : PLACEHOLDER_TEXTURE;
+        return v != null ? v.base().texture() : PLACEHOLDER_TEXTURE;
     }
 
     public ResourceLocation getAnimationLocation() {
         ResolvedVehicle v = this.resolveVehicle();
-        return v != null && v.base() != null && v.base().animation() != null
-                ? v.base().animation() : PLACEHOLDER_ANIMATION;
+        return v != null && v.base().animation() != null ? v.base().animation() : PLACEHOLDER_ANIMATION;
     }
 
-    // Resolved non-base part appearances (wheel, engine, turret, ...) rendered by VehiclePartLayer.
-    public List<PartAppearance> getLayeredParts() {
+    // Equipped attachment appearances (wheel, engine, turret, ...) rendered by VehiclePartLayer.
+    public Map<String, PartAppearance> getEquippedParts() {
         ResolvedVehicle v = this.resolveVehicle();
-        return v == null || v.base() == null ? List.of() : List.copyOf(v.layeredParts().values());
+        return v == null ? Map.of() : v.equippedParts();
+    }
+
+    public Map<String, AttachmentBinding> getBindings() {
+        ResolvedVehicle v = this.resolveVehicle();
+        return v == null ? Map.of() : v.bindings();
+    }
+
+    // The wheel 6-slot bone mapping (from the wheel attachment's binding), for the steering animation.
+    public Map<String, String> getWheelBones() {
+        ResolvedVehicle v = this.resolveVehicle();
+        if (v == null) {
+            return null;
+        }
+        for (AttachmentBinding b : v.bindings().values()) {
+            if (b.wheelBones() != null) {
+                return b.wheelBones();
+            }
+        }
+        return null;
     }
 
     // --- Riding (single driver seat for S1-2) ---
@@ -631,7 +721,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // car reaches the full OMEGA_CAP, at 100% of max speed only 70% of it - a fast car can't
         // turn as sharply (larger high-speed radius). The drift-entry intended-G check below uses
         // this damped omega, so high-speed drifts load up slightly slower too.
-        double omega = steering ? Math.min(this.speed / TURN_RADIUS, OMEGA_CAP * this.steerSpeedDamp()) : 0.0;
+        double omega = steering ? Math.min(this.speed / this.turnRadius, OMEGA_CAP * this.steerSpeedDamp()) : 0.0;
         // During a drift the rear slides out, so the target yaw rate may exceed the kinematic
         // (gripped) turn rate. Floor it so a low-speed drift actually rotates instead of pushing
         // wide (understeer): at low speed speed/8 is tiny, which keeps the drift radius pinned to
@@ -643,7 +733,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // yaw rate.
         double floorRamp = Mth.clamp((this.speed - DRIFT_FLOOR_START) / (DRIFT_FLOOR_FULL - DRIFT_FLOOR_START), 0.0, 1.0);
         double driftOmega = steering
-                ? Math.min(Math.max(this.speed / TURN_RADIUS, DRIFT_MIN_OMEGA * floorRamp), OMEGA_CAP * this.steerSpeedDamp())
+                ? Math.min(Math.max(this.speed / this.turnRadius, DRIFT_MIN_OMEGA * floorRamp), OMEGA_CAP * this.steerSpeedDamp())
                 : 0.0;
         // A = left = decreasing yaw (sign to verify in-game). In reverse the steering effect on the
         // backward path is mirrored (real-car behavior), so flip the turn sign while reversing.
@@ -653,7 +743,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // smoothing back to 0 when released. Server-side this is broadcast so remote clients
         // can show it without running physics. (Sign flipped in-game if needed.)
         this.prevSteerAngle = this.steerAngle;
-        float targetSteer = (driver != null && driver.xxa != 0.0f) ? -driver.xxa * STEER_MAX : 0.0f;
+        float targetSteer = (driver != null && driver.xxa != 0.0f) ? -driver.xxa * this.steerMaxDeg() : 0.0f;
         this.steerAngle += (targetSteer - this.steerAngle) * Mth.clamp(STEER_SMOOTH_RATE * DT, 0.0f, 1.0f);
 
         if (this.drifting) {
@@ -1265,7 +1355,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     }
 
     public void setHealth(float health) {
-        this.health = Mth.clamp(health, 0.0f, MAX_HEALTH);
+        this.health = Mth.clamp(health, 0.0f, this.maxHealth);
         if (!this.level().isClientSide) {
             this.entityData.set(HEALTH, this.health); // sync HP changes (collision + attack) immediately
         }
@@ -1277,13 +1367,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
     }
 
-    public static float getMaxHealth() {
-        return MAX_HEALTH;
+    // Max HP for this vehicle (base + attachments).
+    public float getMaxHealth() {
+        return this.maxHealth;
     }
 
-    // Attacks damage the vehicle with NO damage resistance (full amount), but it is never knocked back
-    // (vanilla only applies knockback to LivingEntity targets, so returning true here damages
-    // without pushing). HP is also reduced by collisions (applyCollisionDamage).
+    // Attacks damage the vehicle, reduced by the chassis reliability (damage-type dependent). It is
+    // never knocked back (vanilla only applies knockback to LivingEntity targets). HP is also reduced
+    // by collisions (applyCollisionDamage).
     @Override
     public boolean hurt(DamageSource source, float amount) {
         if (this.level().isClientSide || this.isRemoved()) {
@@ -1294,7 +1385,16 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         if (source.getEntity() == this.getControllingPassenger()) {
             return false;
         }
-        this.setHealth(this.health - amount); // no damage resistance
+        // Reliability damage reduction, per damage type: explosion x0.2, melee (direct, non-projectile
+        // attacker) x0.8, ranged/unknown x1. Negative reliability amplifies the damage.
+        double typeMult = 1.0;
+        if (source.is(DamageTypes.EXPLOSION)) {
+            typeMult = 0.2;
+        } else if (source.getDirectEntity() instanceof Entity direct && !(direct instanceof Projectile)) {
+            typeMult = 0.8;
+        }
+        double reduction = Math.min(1.0, this.reliability * typeMult);
+        this.setHealth(this.health - (float) (amount * (1.0 - reduction)));
         return true;
     }
 

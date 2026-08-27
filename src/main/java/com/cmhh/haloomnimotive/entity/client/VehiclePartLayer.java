@@ -1,6 +1,7 @@
 package com.cmhh.haloomnimotive.entity.client;
 
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
+import com.cmhh.haloomnimotive.pack.model.AttachmentBinding;
 import com.cmhh.haloomnimotive.pack.model.PartAppearance;
 
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -19,13 +20,13 @@ import software.bernie.geckolib.renderer.layer.GeoRenderLayer;
 import java.util.HashMap;
 import java.util.Map;
 
-// Renders the vehicle's resolved layered part appearances (wheel, engine, turret, ...) at the base
-// model's named bones. Each part's appearance defines which bones its standalone geo model renders on
-// and which of those need the 180° mirror (e.g. the left wheels). Parts live in separate geo files so
-// the content-pack modification system can swap the equipped part per vehicle without touching the
-// base body model. The base model's bones already carry the procedural spin/steer
-// (VehicleWheelModel.setCustomAnimations), and this layer renders inside each bone's transform, so
-// the part inherits them automatically.
+// Renders the vehicle's EQUIPPED attachment appearances (wheel, turret, ...) at the base model's
+// binding bones (from the chassis attachment catalog, see AttachmentBinding). Parts live in separate
+// geo files so the modification system can swap them without touching the base body model. The base
+// model's bones already carry the procedural spin/steer (VehicleWheelModel.setCustomAnimations), and
+// this layer renders inside each bone's transform, so the part inherits them automatically. Parts
+// with visibility=false (e.g. appearance covers) are not drawn - the base model's own bone geometry
+// shows instead.
 public class VehiclePartLayer extends GeoRenderLayer<VehicleWheelEntity> {
     private final Map<PartAppearance, GeoModel<VehicleWheelEntity>> modelCache = new HashMap<>();
 
@@ -40,13 +41,17 @@ public class VehiclePartLayer extends GeoRenderLayer<VehicleWheelEntity> {
         if (buffer == null) {
             return;
         }
-        for (PartAppearance part : animatable.getLayeredParts()) {
-            String boneName = bone.getName();
-            boolean mirror = part.mirrorBones().contains(boneName);
-            if (!mirror && !part.bones().contains(boneName)) {
+        String boneName = bone.getName();
+        for (Map.Entry<String, PartAppearance> e : animatable.getEquippedParts().entrySet()) {
+            AttachmentBinding binding = animatable.getBindings().get(e.getKey());
+            if (binding == null || !binding.visibility()) {
+                continue; // hidden part (appearance cover / no visible model)
+            }
+            boolean mirror = binding.mirrorBones().contains(boneName);
+            if (!mirror && !binding.bones().contains(boneName)) {
                 continue;
             }
-            this.renderPart(poseStack, animatable, bone, part, mirror, bufferSource, partialTick, packedLight, packedOverlay);
+            this.renderPart(poseStack, animatable, bone, e.getValue(), mirror, bufferSource, partialTick, packedLight, packedOverlay);
         }
     }
 
@@ -69,9 +74,9 @@ public class VehiclePartLayer extends GeoRenderLayer<VehicleWheelEntity> {
         // to land the part pivot on P its pose-local position (T + partPivot) must equal P, giving
         // T = P - partPivot. (Derivation carried over from the original M12WheelLayer.)
         GeoBone partRoot = baked.topLevelBones().get(0);
-        // Mirror: rotate the PART model's own root bone 180° about its pivot (e.g. left wheels: hub
-        // faces inboard, tread outboard). The baked model is shared/global, so the rotation is reset
-        // on every matching render.
+        // Mirror: rotate the PART model's own root bone 180° about its pivot (left wheels: hub faces
+        // inboard, tread outboard). The baked model is shared/global, so the rotation is reset on
+        // every matching render.
         partRoot.setRotY(mirror ? (float) Math.PI : 0.0f);
 
         poseStack.pushPose();
@@ -83,8 +88,7 @@ public class VehiclePartLayer extends GeoRenderLayer<VehicleWheelEntity> {
         if (partRenderType != null) {
             // Render the part's top-level bones directly with renderRecursively instead of reRender:
             // reRender runs the full entity pipeline again (re-applying the vehicle's yaw/pitch/roll)
-            // and skips drawing entirely when handed a null buffer (GeoEntityRenderer.actuallyRender
-            // guards with `if (buffer != null)`).
+            // and skips drawing entirely when handed a null buffer.
             VertexConsumer partBuffer = bufferSource.getBuffer(partRenderType);
             for (GeoBone group : baked.topLevelBones()) {
                 getRenderer().renderRecursively(poseStack, animatable, group, partRenderType, bufferSource,

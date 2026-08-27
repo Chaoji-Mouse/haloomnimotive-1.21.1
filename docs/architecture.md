@@ -55,15 +55,14 @@
 <pack>/
 ├── info                        # 包元信息：{name, version, author, description}
 └── data/
-    ├── vehicle/<id>.json       # 载具定义：{id, physics, parts:{部件类型:外观id}}
-    └── appearance/<part>/<id>.json  # 部件外观：
-        # base 类（底盘，驱动主模型）：{id, model, texture, animation}
-        # 分层类（在 base 骨上渲染）：{id, model, texture, bones[], mirrorBones[]}
-        #   bones = 渲染到的主模型骨；mirrorBones = 绕自身 pivot 翻转 180°（左轮镜像）
+    ├── base/<id>.json          # 底盘规格：外观 + 属性(mass/health/reliability/turning radius/
+    │                           #   high-speed steering lock/physics) + 配件目录(attachments) + 配方(recipe)
+    └── attachments/<part>/<id>.json  # 配件：{id, tag, model, texture, bones[], mirrorBones[], mass, health}
 ```
 
-解析链：实体 NBT `vehicle` → `PackManager` 注册表 → 载具定义 → 部件外观 → ResourceLocation。
-`base` 部件决定主模型（GeckoLib GeoModel）与**物理门控**（`physics:"wheel"` 才跑轮胎物理）；其余部件由 `VehiclePartLayer` 在其 `bones` 上渲染独立 geo 模型。无 base 部件 → 静态占位符（占位模型、无物理）。
+解析链：实体 NBT `vehicle` + `parts`（`{partType: id}`）→ `PackManager.resolve(vehicleId, parts)` → 底盘 + 已装配配件 → 最终属性（质量/生命/可靠度）与渲染绑定。完整格式见 [m12datasample.md](m12datasample.md)。
+
+底盘 `data/base/<id>.json` 决定主模型（GeckoLib GeoModel）与**物理门控**（`physics:"vehicle_wheel"` 才跑轮胎物理）；`attachments` 目录定义各配件标签的骨绑定（含轮子 6 骨转向）、外观覆盖、可见性与不兼容。已装配配件由 `VehiclePartLayer` 按其绑定骨渲染独立 geo 模型；`visibility:false` 不渲染配件模型（底盘骨作外观覆盖）。无底盘的 vehicle_wheel → 静态占位符（占位模型、无物理）。
 
 资源路径用标准 ResourceLocation（如 `default_vehicle:geo/m12.geo.json`）。**内置 default_vehicle 的模型/贴图资产位于 mod 内置 `assets/default_vehicle/` 命名空间**（mod 自带资源包恒定加载，保证可用，与 HUD 贴图同机制）；包文件夹只保留 `info` + `data` 定义。首次启动 `PackManager.ensureBundledPacksOnDisk` 把 `info`+`data` 拷贝到 `config/haloomnimotive/packs/<name>/`（定义可编辑、与玩家包一致）。**第三方玩家包**若自带资产，用 `<pack>/assets/` 文件夹（`HaloOmniMotiveClient.onAddPackFinders` 的 `RepositorySource` + `PathPackResources` 注册为客户端资源包，需 `pack.mcmeta`）。GeckoLib 在资源重载时按命名空间烘焙 `geo/` 资源。
 

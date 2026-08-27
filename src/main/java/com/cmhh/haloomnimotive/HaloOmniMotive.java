@@ -11,12 +11,15 @@ import com.cmhh.haloomnimotive.block.entity.DesignDeskBlockEntity;
 import com.cmhh.haloomnimotive.block.entity.LatheBlockEntity;
 import com.cmhh.haloomnimotive.command.VehicleCommands;
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
+import com.cmhh.haloomnimotive.menu.DesignDeskMenu;
 import com.cmhh.haloomnimotive.network.DismountVehiclePayload;
 import com.cmhh.haloomnimotive.pack.PackManager;
 
 import net.minecraft.core.registries.Registries;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.MobCategory;
+import net.minecraft.world.flag.FeatureFlags;
+import net.minecraft.world.inventory.MenuType;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.level.block.state.BlockBehaviour;
@@ -76,6 +79,13 @@ public class HaloOmniMotive {
                     .isViewBlocking((state, level, pos) -> false)
                     .isValidSpawn((state, level, pos, entityType) -> false)));
 
+    // Deferred Register to hold MenuTypes, registered under the "haloomnimotive" namespace
+    public static final DeferredRegister<MenuType<?>> MENUS = DeferredRegister.create(Registries.MENU, MODID);
+
+    // Design desk GUI menu - opened by right-clicking the block (see DesignDeskScreen).
+    public static final DeferredHolder<MenuType<?>, MenuType<DesignDeskMenu>> DESIGN_DESK_MENU =
+            MENUS.register("design_desk", () -> new MenuType<>((id, inv) -> new DesignDeskMenu(id, inv), FeatureFlags.DEFAULT_FLAGS));
+
     // Deferred Register to hold EntityTypes, registered under the "haloomnimotive" namespace
     public static final DeferredRegister<EntityType<?>> ENTITY_TYPES = DeferredRegister.create(Registries.ENTITY_TYPE, MODID);
 
@@ -97,11 +107,12 @@ public class HaloOmniMotive {
         modEventBus.addListener(this::commonSetup);
         modEventBus.addListener(HaloOmniMotive::registerPayloads);
 
-        // Register the Deferred Registers to the mod event bus so items/blocks/block entity types/entity types get registered
+        // Register the Deferred Registers to the mod event bus so items/blocks/block entity types/entity types/menus get registered
         ITEMS.register(modEventBus);
         BLOCKS.register(modEventBus);
         BLOCK_ENTITY_TYPES.register(modEventBus);
         ENTITY_TYPES.register(modEventBus);
+        MENUS.register(modEventBus);
 
         // Register ourselves for server and other game events we are interested in.
         // Note that this is necessary if and only if we want *this* class (HaloOmniMotive) to respond directly to events.

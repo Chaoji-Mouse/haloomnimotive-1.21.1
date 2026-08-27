@@ -6,10 +6,10 @@ import javax.annotation.Nullable;
 
 import net.minecraft.resources.ResourceLocation;
 
-// A part appearance from <pack>/data/appearance/<partType>/<id>.json.
-// - Base parts (the chassis) drive the entity's main GeoModel: model + texture + optional animation.
-// - Layered parts (wheel, turret, ...) render their own model at the base model's named bones
-//   (`bones`), with `mirrorBones` flipped 180° around the part's own root-bone pivot (left wheels).
+// An attachment part from <pack>/data/attachments/<partType>/<id>.json. The part model renders on
+// the chassis's base bones (see AttachmentDef / AttachmentBinding); `tag` links it to the chassis
+// attachment catalog. mass/health/reliability contribute to the vehicle's final values (base + sum
+// of equipped attachments).
 public record PartAppearance(
         String partType,
         String id,
@@ -17,9 +17,9 @@ public record PartAppearance(
         ResourceLocation texture,
         @Nullable ResourceLocation animation,
         List<String> bones,
-        List<String> mirrorBones) {
-
-    public boolean isBase() {
-        return "base".equals(this.partType);
-    }
+        List<String> mirrorBones,
+        @Nullable String tag,
+        double mass,
+        double health,
+        double reliability) {
 }

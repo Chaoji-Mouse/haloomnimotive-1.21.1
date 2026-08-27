@@ -4,6 +4,7 @@ import com.cmhh.haloomnimotive.block.entity.client.DesignDeskRenderer;
 import com.cmhh.haloomnimotive.block.entity.client.LatheRenderer;
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
 import com.cmhh.haloomnimotive.entity.client.VehicleWheelRenderer;
+import com.cmhh.haloomnimotive.menu.client.DesignDeskScreen;
 import com.cmhh.haloomnimotive.network.DismountVehiclePayload;
 
 import com.mojang.blaze3d.platform.InputConstants;
@@ -40,6 +41,7 @@ import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.EntityRenderersEvent;
 import net.neoforged.neoforge.client.event.RegisterKeyMappingsEvent;
 import net.neoforged.neoforge.client.event.RenderGuiEvent;
+import net.neoforged.neoforge.client.event.RegisterMenuScreensEvent;
 import net.neoforged.neoforge.client.event.ViewportEvent;
 import net.neoforged.neoforge.event.AddPackFindersEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
@@ -67,6 +69,8 @@ public class HaloOmniMotiveClient {
         // Register content-pack asset folders as client resource packs (AddPackFindersEvent is a
         // MOD-bus event, so register it explicitly here too).
         modEventBus.addListener(HaloOmniMotiveClient::onAddPackFinders);
+        // Register the design desk GUI screen (RegisterMenuScreensEvent is a MOD-bus event).
+        modEventBus.addListener(HaloOmniMotiveClient::onRegisterMenuScreens);
     }
 
     private static void registerRenderers(EntityRenderersEvent.RegisterRenderers event) {
@@ -108,6 +112,11 @@ public class HaloOmniMotiveClient {
         // Some client setup code
         HaloOmniMotive.LOGGER.info("HELLO FROM CLIENT SETUP");
         HaloOmniMotive.LOGGER.info("MINECRAFT NAME >> {}", Minecraft.getInstance().getUser().getName());
+    }
+
+    // Register the design desk GUI screen (RegisterMenuScreensEvent is a MOD-bus event).
+    private static void onRegisterMenuScreens(RegisterMenuScreensEvent event) {
+        event.register(HaloOmniMotive.DESIGN_DESK_MENU.get(), DesignDeskScreen::new);
     }
 
     // Speed HUD while driving a vehicle_wheel: bottom-right gauge (32px frame per speed step, frame 0-56
@@ -181,7 +190,7 @@ public class HaloOmniMotiveClient {
         // Health gauge: hp0..hp28 map to 0..100 HP. The hp frames are 64x32 vs the 32x32 dial, so
         // offset it left so its CENTER coincides with the dial's center (64/2 - 32/2 = 16 px of the
         // 32px frame, at HUD_SCALE -> 32 screen px).
-        int hpFrame = (int) Math.round(Mth.clamp(vehicle.getHealth() / VehicleWheelEntity.getMaxHealth() * 28.0, 0, 28));
+        int hpFrame = (int) Math.round(Mth.clamp(vehicle.getHealth() / vehicle.getMaxHealth() * 28.0, 0, 28));
         ResourceLocation hpTex = ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/hp" + hpFrame + ".png");
         int hpOffsetX = (64 - 32) / 2 * HUD_SCALE;
         gui.pose().pushPose();

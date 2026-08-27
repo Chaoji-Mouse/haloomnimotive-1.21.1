@@ -1,0 +1,81 @@
+{
+  "id": "m12",
+  "model": "default_vehicle:geo/m12.geo.json",
+  "texture": "default_vehicle:textures/entity/m12.png",
+  "animation": "default_vehicle:animations/m12.animation.json",
+  "mass":3000,
+  "health":100,
+  "reliability":0.5,
+  "physics": "vehicle_wheel",
+  "turning radius": 8,
+  "high-speed steering lock":{
+    "trigger speed ratio":0.5,
+    "max lock ratio":0.7
+  },
+  "attachments": {
+    "medium wheel":{
+      "bone":{
+        "left front steering wheel":"wheelL0Turn",
+        "right front steering wheel":"wheelR0Turn",
+        "left rear steering wheel":"wheelL1",
+        "right rear steering wheel":"wheelR1",
+        "left wheel":"",
+        "right wheel":""
+      },
+      "appearance cover":"wheel",
+      "visibility":true
+    },
+    "vertical turret":{
+      "bone":"turret",
+      "visibility":true,
+      "incompatible":[
+        "extra seats"
+      ]
+    },
+    "extra seats":{
+      "bone":"turret",
+      "appearance cover":"",
+      "visibility":true,
+      "incompatible":[
+        "vertical turret",
+        "electronic devices"
+      ]
+    },
+    "car engine":{
+      "visibility":false
+    },
+    "electronic devices":{
+      "bone":"electronic_devices",
+      "appearance cover":"electronic_devices",
+      "visibility":false,
+      "incompatible":[
+        "extra seats"
+      ]
+    },
+    "extra fuel tank":{
+      "bone":"extra_gas",
+      "appearance cover":"extra_gas",
+      "visibility":false
+    },
+    "front bumper":{
+      "bone":"front_bumper",
+      "appearance cover":"front_bumper",
+      "visibility":true
+    },
+    "rear bumper":{
+      "bone":"rear_bumper",
+      "appearance cover":"rear_bumper",
+      "visibility":true
+    },
+    "tail wing":{
+    },
+    "suspension": {
+    }
+  },
+  "recipe":[
+    "minecraft:iron_block 3",
+    "minecraft:leather 4",
+    "minecraft:redstone 18"
+  ]
+  
+}

@@ -8,6 +8,8 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.Map;
+
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 
 // Debug/test commands for the content-pack vehicle system (see docs/architecture.md §4).
@@ -26,6 +28,7 @@ public final class VehicleCommands {
                                     VehicleWheelEntity vehicle = new VehicleWheelEntity(
                                             HaloOmniMotive.VEHICLE_WHEEL.get(), player.serverLevel());
                                     vehicle.setVehicleId("m12"); // synced before the entity spawns
+                                    vehicle.setParts(Map.of("wheel", "offroad")); // equip the default wheel
                                     Vec3 pos = player.position()
                                             .add(player.getLookAngle().scale(2.0))
                                             .add(0.0, 0.5, 0.0); // 2 blocks ahead, slightly up
