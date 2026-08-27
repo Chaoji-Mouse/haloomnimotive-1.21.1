@@ -1,0 +1,12 @@
+{
+  "id": "stable_suspension",
+  "tag": "suspension",
+  "mass": 250,
+  "health": 0,
+  "reliability": 0.05,
+  "turning radius multiplier":1.5,
+  "high-speed steering lock":{
+    "trigger speed ratio":0.7,
+    "max lock ratio":0.9
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "id": "sensitive_suspension",
+  "tag": "suspension",
+  "mass": 150,
+  "health": 0,
+  "reliability": -0.1,
+  "turning radius multiplier":0.5,
+  "high-speed steering lock":{
+    "trigger speed ratio":0.4,
+    "max lock ratio":0.6
+  }
+}

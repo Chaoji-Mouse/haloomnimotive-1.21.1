@@ -6,7 +6,7 @@
   "texture": "default_vehicle:textures/entity/m12.png",
   "animation": "default_vehicle:animations/m12.animation.json",
   # "mass"为载具底盘物理数值，并不是载具最终数值，"mass"将影响载具加速、减速/甩尾时速度衰减、甩尾时转向的惯性与阻力
-  "mass":3000,
+  "mass":2345,
   # "health"数值同上，并不是最终数值，而是底盘基础数据，最终数据以最终所有配件之和，以下数据同理
   "health":100,
   # "realiability"数值为载具的伤害减免率，最终伤害减免率数值按照"realiability"远程或未知x1、近战x0.8、爆炸x0.2计算，数值可以为负，为负时载具将获得更大的伤害，但数值不能大于正100
@@ -15,11 +15,8 @@
   "physics": "vehicle_wheel",
   # "turning radius"是指载具在不锁舵且不考虑甩尾的理想情况下的转向半径，并不是最终值，后续可以通过配件与调教更改
   "turning radius": 8,
-  # "high-speed steering lock"是对驾驶手感的优化他会在速度达到极速的"trigger speed ratio"后启用，启用后将会随速度逐渐限制最大转向，在速度达到极速时将最大舵向锁定到最大锁舵值——原来最大舵的"max lock ratio"
-  "high-speed steering lock":{
-    "trigger speed ratio":0.5,
-    "max lock ratio":0.7
-  },
+  # "tank size"为底盘油箱容量（基础值），供燃料系统使用；最终值同样为底盘 + 配件之和,对于液体燃料来说单位是mb，对于电力燃料来说单位是 ---这个还没想好---
+  "tank size": 1000,
   # "attachments"中填入此底盘允许的配件与在此底盘上配件的属性
   "attachments": {
    # 轮胎类计划拥有3种标签"small wheel""medium wheel""large wheel"
@@ -35,7 +32,9 @@
       },
    # 一般来说配件对底盘应该拥有"bone""appearance cover""visibility"属性，其中"bone"属性为配件模型应该绑定的位置，"appearance cover"为外观覆盖，填入的骨骼将不论配件模型进行显示，一般作为链接模型如轮胎底盘之间的链接或某些情况下炮台的底座，搭配将"visibility"设置为false将配件模型隐藏可以做到外观覆盖功能，在下面的"electronic devices"中使用了这个技巧
       "appearance cover":"wheel",
-      "visibility":true
+      "visibility":true,
+   # "number"是指轮胎数量用于计算轮胎质量与配方花费
+      "number":4
     },
 # "vertical turret"为通用立式炮台标签，任何配件都可以使用"override"覆写其属性，这里没示例，但是通常会在炮塔用到
     "vertical turret":{
@@ -44,7 +43,9 @@
    # "incompatible"是指不兼容的配件标签，而不是不兼容的单个配件，请与"black list"进行区分，"incompatible"是指装载此配件后无法兼容以下标签的配件
       "incompatible":[
         "extra seats"
-      ]
+      ],
+   # "nonessential"标记该配件是否非必需（true = 非必需，缺少不影响载具正常装配/出场）
+      "nonessential":true
     },
     "extra seats":{
    # 允许多个配件绑定同一个骨骼
@@ -54,7 +55,8 @@
       "incompatible":[
         "vertical turret",
         "electronic devices"
-      ]
+      ],
+      "nonessential":true
     },
     "car engine":{
       "visibility":false
@@ -66,20 +68,30 @@
       "visibility":false,
       "incompatible":[
         "extra seats"
-      ]
+      ],
+      "nonessential":true
+    },
+    "extra fuel tank":{
+      "bone":"extra_gas",
+      "appearance cover":"extra_gas",
+      "visibility":false,
+      "nonessential":true
     },
     "front bumper":{
       "bone":"front_bumper",
       "appearance cover":"front_bumper",
-      "visibility":true
+      "visibility":true,
+      "nonessential":true
     },
     "rear bumper":{
       "bone":"rear_bumper",
       "appearance cover":"rear_bumper",
-      "visibility":true
+      "visibility":true,
+      "nonessential":true
     },
    # 对于没有填"bone"的标签默认"visibility"为false
     "tail wing":{
+      "nonessential":true
     },
     "suspension": {
     }

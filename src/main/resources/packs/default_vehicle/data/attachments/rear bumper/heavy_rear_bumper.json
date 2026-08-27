@@ -1,0 +1,8 @@
+{
+  "id": "heavy_rear_bumper",
+  "tag": "rear bumper",
+  "mass": 30,
+  "health": 50,
+  "reliability": 0.15
+
+}

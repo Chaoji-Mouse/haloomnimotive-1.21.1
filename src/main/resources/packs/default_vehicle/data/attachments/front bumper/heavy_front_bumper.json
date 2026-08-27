@@ -1,0 +1,8 @@
+{
+  "id": "heavy_front_bumper",
+  "tag": "front bumper",
+  "mass": 30,
+  "health": 70,
+  "reliability": 0.2
+
+}

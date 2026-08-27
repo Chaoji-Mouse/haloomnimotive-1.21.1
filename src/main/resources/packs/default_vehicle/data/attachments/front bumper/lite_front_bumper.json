@@ -1,0 +1,8 @@
+{
+  "id": "lite_front_bumper",
+  "tag": "front bumper",
+  "mass": 10,
+  "health": 30,
+  "reliability": 0.1
+
+}

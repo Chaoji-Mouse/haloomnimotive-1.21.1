@@ -1,0 +1,8 @@
+{
+  "id": "balanced_front_bumper",
+  "tag": "front bumper",
+  "mass": 20,
+  "health": 50,
+  "reliability": 0.15
+
+}

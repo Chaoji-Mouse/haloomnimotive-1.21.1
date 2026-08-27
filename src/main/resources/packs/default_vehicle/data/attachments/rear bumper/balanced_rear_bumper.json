@@ -1,0 +1,8 @@
+{
+  "id": "balanced_rear_bumper",
+  "tag": "rear bumper",
+  "mass": 15,
+  "health": 40,
+  "reliability": 0.1
+
+}

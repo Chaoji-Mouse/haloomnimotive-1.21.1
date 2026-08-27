@@ -3,15 +3,12 @@
   "model": "default_vehicle:geo/m12.geo.json",
   "texture": "default_vehicle:textures/entity/m12.png",
   "animation": "default_vehicle:animations/m12.animation.json",
-  "mass":3000,
+  "mass":2345,
   "health":100,
   "reliability":0.5,
   "physics": "vehicle_wheel",
   "turning radius": 8,
-  "high-speed steering lock":{
-    "trigger speed ratio":0.5,
-    "max lock ratio":0.7
-  },
+  "tank size": 1000,
   "attachments": {
     "medium wheel":{
       "bone":{
@@ -23,14 +20,16 @@
         "right wheel":""
       },
       "appearance cover":"wheel",
-      "visibility":true
+      "visibility":true,
+      "number":4
     },
     "vertical turret":{
       "bone":"turret",
       "visibility":true,
       "incompatible":[
         "extra seats"
-      ]
+      ],
+      "nonessential":true
     },
     "extra seats":{
       "bone":"turret",
@@ -39,7 +38,8 @@
       "incompatible":[
         "vertical turret",
         "electronic devices"
-      ]
+      ],
+      "nonessential":true
     },
     "car engine":{
       "visibility":false
@@ -50,24 +50,29 @@
       "visibility":false,
       "incompatible":[
         "extra seats"
-      ]
+      ],
+      "nonessential":true
     },
     "extra fuel tank":{
       "bone":"extra_gas",
       "appearance cover":"extra_gas",
-      "visibility":false
+      "visibility":false,
+      "nonessential":true
     },
     "front bumper":{
       "bone":"front_bumper",
       "appearance cover":"front_bumper",
-      "visibility":true
+      "visibility":true,
+      "nonessential":true
     },
     "rear bumper":{
       "bone":"rear_bumper",
       "appearance cover":"rear_bumper",
-      "visibility":true
+      "visibility":true,
+      "nonessential":true
     },
     "tail wing":{
+      "nonessential":true
     },
     "suspension": {
     }
