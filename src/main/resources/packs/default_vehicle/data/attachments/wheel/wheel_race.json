@@ -1,0 +1,17 @@
+{
+  "id": "wheel_race",
+  "tag": "medium wheel",
+  "model": "default_vehicle:geo/appearance/wheel_offroad.json",
+  "texture": "default_vehicle:textures/appearance/wheel_offroad.png",
+  "mass": 20,
+  "health": 0,
+  "reliability": -0.4,
+  "maximum lateral g":2,
+  "overcoming heights":0.5,
+  "recipe":[
+    "minecraft:iron_ingot 5",
+    "minecraft:leather 2",
+    "minecraft:slime_ball 1"
+  ]
+
+}

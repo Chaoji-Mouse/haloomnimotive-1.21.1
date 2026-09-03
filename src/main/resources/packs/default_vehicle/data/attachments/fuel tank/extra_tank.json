@@ -1,0 +1,11 @@
+{
+  "id": "extra_tank",
+  "tag": "extra fuel tank",
+  "mass": 250,
+  "health": 50,
+  "reliability": 0.1,
+  "recipe":[
+    "minecraft:iron_ingot 8"
+  ]
+
+}

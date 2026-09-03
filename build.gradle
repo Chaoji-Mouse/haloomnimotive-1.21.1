@@ -123,6 +123,11 @@ configurations {
 }
 
 dependencies {
+    // Mixin API only for compiling @Mixin/@Inject/@Shadow annotations. No annotation processor: NeoForge
+    // runs Mojang-mapped at dev AND runtime and needs no refmap, and its AP only knows MCP/notch maps.
+    // NeoForge provides the mixin runtime classes, so the API stays off the published POM / runtime.
+    compileOnly "org.spongepowered:mixin:0.8.7"
+
     // GeckoLib animation library (prerequisite mod)
     implementation "software.bernie.geckolib:geckolib-neoforge-${minecraft_version}:${geckolib_version}"
 

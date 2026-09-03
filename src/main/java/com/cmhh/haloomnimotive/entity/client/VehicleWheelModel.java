@@ -1,13 +1,21 @@
 package com.cmhh.haloomnimotive.entity.client;
 
+import com.cmhh.haloomnimotive.HaloOmniMotive;
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
+import com.cmhh.haloomnimotive.pack.model.AttachmentBinding;
+import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
 
 import net.minecraft.resources.ResourceLocation;
 import software.bernie.geckolib.animation.AnimationState;
 import software.bernie.geckolib.cache.GeckoLibCache;
+import software.bernie.geckolib.cache.object.BakedGeoModel;
+import software.bernie.geckolib.cache.object.GeoBone;
 import software.bernie.geckolib.model.GeoModel;
 
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 // GeckoLib model definition for the generic vehicle_wheel. The base model / texture / animation come
 // from the entity's resolved content-pack chassis (VehicleWheelEntity.getModelLocation & co.);
@@ -44,6 +52,7 @@ public class VehicleWheelModel extends GeoModel<VehicleWheelEntity> {
     @Override
     public void setCustomAnimations(VehicleWheelEntity animatable, long instanceId, AnimationState<VehicleWheelEntity> animationState) {
         super.setCustomAnimations(animatable, instanceId, animationState);
+        applyDefaultAppearance(animatable);
         if (!animatable.hasPhysics()) {
             return;
         }
@@ -77,5 +86,64 @@ public class VehicleWheelModel extends GeoModel<VehicleWheelEntity> {
             bone.setRotX(spinRad);
             bone.setRotY(steerRad);
         });
+    }
+
+    // Hide the base model's bones that are not listed in the chassis's "default appearance"
+    // (docs/m12datasample.md): those bones are hidden until an equipped part binds to them (wheels
+    // appear once a wheel part is picked, the bumpers once a bumper part is picked, ...). Chassis
+    // without a "default appearance" field keep the old behaviour (all bones show).
+    private void applyDefaultAppearance(VehicleWheelEntity animatable) {
+        try {
+            ResolvedVehicle v = animatable.getResolvedVehicle();
+            List<String> defaultAppearance = v == null ? null : v.base().defaultAppearance();
+            if (defaultAppearance == null) {
+                return;
+            }
+            Set<String> boundBones = new HashSet<>();
+            for (AttachmentBinding b : v.bindings().values()) {
+                if (b.bones() != null) {
+                    boundBones.addAll(b.bones());
+                }
+                if (b.appearanceCover() != null && !b.appearanceCover().isEmpty()) {
+                    boundBones.add(b.appearanceCover());
+                }
+            }
+            ResourceLocation modelLoc = animatable.getModelLocation();
+            // Read the baked model from the cache directly - GeoModel.getBakedModel would call
+            // setActiveModel on the animation processor, which mid-render resets the bone state and
+            // makes the vehicle fail to render.
+            BakedGeoModel baked = GeckoLibCache.getBakedModels().get(modelLoc);
+            if (baked == null) {
+                return;
+            }
+            // Recurse the whole bone tree (the bones are nested via `parent`, with `root` as the only
+            // top-level bone). Each bone decides its own cubes independently; a container bone must not
+            // hide its children, or setHidden's childrenHidden side-effect would blank the whole model.
+            for (GeoBone bone : baked.topLevelBones()) {
+                applyAppearanceToBone(bone, defaultAppearance, boundBones, false);
+            }
+        } catch (Exception e) {
+            // Never let the appearance pass break rendering - fall back to showing all bones.
+            HaloOmniMotive.LOGGER.warn("applyDefaultAppearance failed: {}", e.toString());
+        }
+    }
+
+    // A bone is shown if it is in the default appearance / bound by an equipped part, OR its parent is
+    // shown (e.g. the extra_gas mount's children bone/bone11/bone12 are the tank geometry and must show
+    // with it). Descendants of a shown bone therefore show too.
+    private void applyAppearanceToBone(GeoBone bone, List<String> defaultAppearance, Set<String> boundBones,
+                                       boolean parentShown) {
+        boolean selfShown = parentShown || defaultAppearance.contains(bone.getName()) || boundBones.contains(bone.getName());
+        bone.setHidden(!selfShown);
+        bone.setChildrenHidden(false); // children decide on their own (via parentShown recursion)
+        for (GeoBone child : bone.getChildBones()) {
+            applyAppearanceToBone(child, defaultAppearance, boundBones, selfShown);
+        }
+    }
+
+    // Public entry for the design desk preview (which renders via defaultRender and so doesn't get
+    // setCustomAnimations) - apply the chassis's default-appearance bone hiding there too.
+    public void applyAppearance(VehicleWheelEntity animatable) {
+        applyDefaultAppearance(animatable);
     }
 }

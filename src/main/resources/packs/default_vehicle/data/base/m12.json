@@ -3,12 +3,14 @@
   "model": "default_vehicle:geo/m12.geo.json",
   "texture": "default_vehicle:textures/entity/m12.png",
   "animation": "default_vehicle:animations/m12.animation.json",
+  "icon": "haloomnimotive:textures/attachment/m12.png",
   "mass":2345,
   "health":100,
   "reliability":0.5,
   "physics": "vehicle_wheel",
   "turning radius": 8,
   "tank size": 1000,
+  "engine efficiency":1,
   "attachments": {
     "medium wheel":{
       "bone":{
@@ -37,7 +39,7 @@
       "visibility":true,
       "incompatible":[
         "vertical turret",
-        "electronic devices"
+        "balanced electronic devices"
       ],
       "nonessential":true
     },
@@ -77,10 +79,80 @@
     "suspension": {
     }
   },
+  "default appearance":[
+    "base",
+    "decal"
+  ],
   "recipe":[
     "minecraft:iron_block 3",
     "minecraft:leather 4",
     "minecraft:redstone 18"
+  ],
+  "passenger":[
+    {
+      "position":[0.5, 1.0, 0.0],
+      "is driver":true,
+      "use advanced first-person":true,
+      "advanced first-person offset":{
+        "position":[0.3, 2.0, 0.3],
+        "bone":"base"
+      },
+      "advanced third-person":true,
+      "advanced third-person offset":{
+        "anchor":[0, 2, 0],
+        "distance":4,
+        "bone":"base"
+      }
+    },
+    {
+      "position":[-0.7, 1.6, -0.5],
+      "is driver":false
+    },
+    {
+      "position":[0, 1.5, -2],
+      "is driver":false,
+      "incompatible":[
+        "vertical turret",
+        "extra seats"
+      ]
+    },
+    {
+      "position":[0, 1, -3],
+      "is driver":false,
+      "prerequisites":[
+        "rear bumper"
+      ],
+      "yaw min":90,
+      "yaw max":-90
+    },
+    {
+      "position":[0.5, 1, -3],
+      "is driver":false,
+      "prerequisites":[
+        "extra seats"
+      ]
+    },
+    {
+      "position":[-0.5, 1, -3],
+      "is driver":false,
+      "prerequisites":[
+        "extra seats"
+      ]
+    },
+    {
+      "position":[0.5, 1, -3.5],
+      "is driver":false,
+      "prerequisites":[
+        "extra seats"
+      ]
+    },
+    {
+      "position":[-0.5, 1, -3.5],
+      "is driver":false,
+      "prerequisites":[
+        "extra seats"
+      ]
+    }
   ]
   
 }

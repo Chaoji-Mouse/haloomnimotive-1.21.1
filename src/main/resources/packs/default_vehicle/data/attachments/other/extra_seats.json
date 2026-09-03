@@ -1,0 +1,14 @@
+{
+  "id": "extra_seats",
+  "tag": "extra seats",
+  "model": "default_vehicle:geo/appearance/ext_seats.json",
+  "texture": "default_vehicle:textures/appearance/ext_seats.png",
+  "mass": 100,
+  "health": 10,
+  "reliability": -0.1,
+  "recipe":[
+    "minecraft:iron_ingot 12",
+    "minecraft:leather 8"
+  ]
+
+}

@@ -56,11 +56,13 @@
 ├── info                        # 包元信息：{name, version, author, description}
 └── data/
     ├── base/<id>.json          # 底盘规格：外观 + 属性(mass/health/reliability/turning radius/
-    │                           #   high-speed steering lock/physics) + 配件目录(attachments) + 配方(recipe)
-    └── attachments/<part>/<id>.json  # 配件：{id, tag, model, texture, bones[], mirrorBones[], mass, health}
+    │                           #   engine efficiency/high-speed steering lock/physics) + 配件目录(attachments)
+    │                           #   + 配方(recipe) + 座位(passenger，可选，缺省回退单驾驶座)
+    └── attachments/<part>/<id>.json  # 配件：{id, tag, model?, texture?, bones[], mirrorBones[], mass, health,
+                                      #   reliability, tank size, 及按类型的物理字段（轮胎/引擎/悬挂）}
 ```
 
-解析链：实体 NBT `vehicle` + `parts`（`{partType: id}`）→ `PackManager.resolve(vehicleId, parts)` → 底盘 + 已装配配件 → 最终属性（质量/生命/可靠度）与渲染绑定。完整格式见 [m12datasample.md](m12datasample.md)。
+解析链：实体 NBT `vehicle` + `parts`（`{partType: id}`）→ `PackManager.resolve(vehicleId, parts)` → 底盘 + 已装配配件 → 最终属性（质量/生命/可靠度/转向半径/引擎曲线/抓地极限等）与渲染绑定。完整格式见 [m12datasample.md](m12datasample.md) / [attachmentsdatasample.md](attachmentsdatasample.md)；物理见 [new-physics.md](new-physics.md)。
 
 底盘 `data/base/<id>.json` 决定主模型（GeckoLib GeoModel）与**物理门控**（`physics:"vehicle_wheel"` 才跑轮胎物理）；`attachments` 目录定义各配件标签的骨绑定（含轮子 6 骨转向）、外观覆盖、可见性与不兼容。已装配配件由 `VehiclePartLayer` 按其绑定骨渲染独立 geo 模型；`visibility:false` 不渲染配件模型（底盘骨作外观覆盖）。无底盘的 vehicle_wheel → 静态占位符（占位模型、无物理）。
 

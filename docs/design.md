@@ -12,6 +12,7 @@
 | 资源命名空间 | 模组自带内容用 `haloomnimotive`；外部包用各自命名空间 | `haloomnimotive:entities/m12` |
 | 载具资源 | 实体用载具内部名：模型 `geo/<id>.geo.json`、贴图 `textures/entity/<id>.png`、动画 `animations/<id>.animation.json` | `geo/m12.geo.json`、`textures/entity/m12.png` |
 | 语言键 | 以 `modid.` 前缀组织 | `haloomnimotive.configuration.*` |
+| 内容包数据键（JSON key） | 全小写、不含大写；多词用空格分隔 | `turning radius`、`engine efficiency`、`yaw max`、`is driver` |
 | 常量类 | 注册常量集中定义，配合 `DeferredRegister` | 主类中 `public static final String MODID` |
 
 ## 2. 代码分层建议
@@ -45,6 +46,7 @@ com.cmhh.haloomnimotive
     "animation": "default_vehicle:animations/m12.animation.json",
     "mass":3000, "health":100, "reliability":0.5, "physics":"vehicle_wheel",
     "turning radius":8,
+    "engine efficiency":1,
     "high-speed steering lock":{"trigger speed ratio":0.5,"max lock ratio":0.7},
     "attachments":{ "<标签>": {"bone":"骨"或{6轮骨}, "appearance cover":"骨", "visibility":bool, "incompatible":["标签"]} },
     "recipe":["minecraft:iron_block 3"] }
@@ -52,6 +54,7 @@ com.cmhh.haloomnimotive
   - `mass/health/reliability` 是**底盘基础值**，最终 = 底盘 + 已装配配件之和（reliability 钳 ≤100%）。
   - `reliability` 伤害减免率（比例，可为负），按伤害类型 × 系数：远程/未知 ×1、近战 ×0.8、爆炸 ×0.2。
   - `attachments` 是此底盘**允许的配件标签目录**：`bone`（字符串=单骨；对象=轮子 6 骨：`left/right front/rear steering wheel` + `left/right wheel`）、`appearance cover`（恒显示的外观覆盖骨，配 `visibility:false` 隐藏配件模型）、`incompatible`（不兼容的**标签**列表）。无 `bone` 的标签默认 `visibility:false`。
+  - `passenger` 座位数组（可选）：`[{"position":[x,y,z], "is driver":bool, "incompatible":[标签], "prerequisites":[标签], "yaw min":度, "yaw max":度, "use advanced first-person":bool, "advanced first-person offset":{position:[x,y,z], bone:"骨"}, "advanced third-person":bool, "advanced third-person offset":{anchor:[x,y,z], distance:格, bone:"骨"}}]`——`position` 为座位相对载具原点的本地偏移（格）；`is driver` 驾驶座（须为第一个）；`incompatible` 为装配后使该座失效的配件标签（如炮塔占位）；`prerequisites` 为必须全部装配该座才可用的配件标签（如后保险杠）；`yaw min`/`yaw max`（可选）把骑手视线钳到该区间，`yaw max < yaw min` 时为"后半圈"反向弧；`use advanced first-person`+`advanced first-person offset` 开启后该座第一人称把镜头绑到车体指定骨偏移处并随车倾斜；`advanced third-person`+`advanced third-person offset`（anchor 旋转中心 + distance 退后距离）仅影响第三人称背面视角。载具可载人数 = 可用座位数；缺省 → 单驾驶座。格式详见 [m12datasample.md](m12datasample.md)。
 - **配件** `data/attachments/<part>/<id>.json`：
   ```json
   { "id":"offroad", "tag":"medium wheel",
@@ -61,7 +64,7 @@ com.cmhh.haloomnimotive
     "mirrorBones":["wheelL0Turn","wheelL1"],
     "mass":120, "health":0, "reliability":0 }
   ```
-  `tag` = 底盘 `attachments` 里的标签（决定骨绑定/可见性/不兼容）；`bones`/`mirrorBones` 为**通用回退绑定**（底盘目录无该标签 bone 时用）；`mass/health/reliability` 累加到最终值。
+  `tag` = 底盘 `attachments` 里的标签（决定骨绑定/可见性/不兼容）；`bones`/`mirrorBones` 为**通用回退绑定**（底盘目录无该标签 bone 时用）；`mass/health/reliability/tank size` 累加到最终值。**物理属性**按配件类型：轮胎 `maximum lateral g`/`overcoming heights`、引擎 `acceleration phase`/`fuel`/`max fuel consumption`、悬挂 `turning radius multiplier`/`high-speed steering lock`（详见 [attachmentsdatasample.md](attachmentsdatasample.md)、[new-physics.md](new-physics.md)）。`model`/`texture` 可省略（`visibility:false` 的配件靠底盘骨作外观覆盖）。
 - **解析链**：实体 NBT `vehicle` + `parts`（`{partType: id}`）→ `PackManager.resolve(vehicleId, parts)` → 底盘 + 已装配配件 → 最终属性与渲染绑定。
 - **命名空间冲突**：`custom_pack` 后列包覆盖前列（`default_vehicle` 默认在前）。
 - **包资产加载**：`<pack>/assets/` 注册为客户端资源包（`AddPackFindersEvent`，见 [architecture.md](architecture.md) §4.2）；model/texture 用包命名空间。玩家包 assets 需 `pack.mcmeta`。

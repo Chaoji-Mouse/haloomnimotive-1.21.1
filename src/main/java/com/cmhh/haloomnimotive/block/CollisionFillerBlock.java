@@ -4,14 +4,12 @@ import com.mojang.serialization.MapCodec;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.InteractionResult;
-import net.minecraft.world.MenuProvider;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.HorizontalDirectionalBlock;
 import net.minecraft.world.level.block.RenderShape;
-import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.PushReaction;
@@ -88,9 +86,9 @@ public class CollisionFillerBlock extends Block {
         super.onRemove(state, level, pos, newState, isMoving);
     }
 
-    // Right-clicking any cell of a multi-block machine opens the MASTER's menu (e.g. the design desk
-    // GUI), so clicking the rendered machine body anywhere works. Machines without a MenuProvider
-    // (e.g. lathe) just consume the click.
+    // Right-clicking any cell of a multi-block machine routes through the MASTER machine's own use
+    // handler, so clicking the rendered machine body anywhere applies its rules (e.g. the design
+    // desk's "hold a blueprint" check). Machines without a MenuProvider (e.g. lathe) just consume.
     @Override
     protected InteractionResult useWithoutItem(BlockState state, Level level, BlockPos pos,
                                                Player player, BlockHitResult hitResult) {
@@ -100,11 +98,7 @@ public class CollisionFillerBlock extends Block {
                 if (s.getBlock() instanceof MultiBlockHorizontalBlock machine) {
                     BlockPos offset = pos.subtract(p);
                     if (machine.footprintOffsets(s.getValue(HorizontalDirectionalBlock.FACING)).contains(offset)) {
-                        BlockEntity be = level.getBlockEntity(p);
-                        if (be instanceof MenuProvider menuProvider) {
-                            player.openMenu(menuProvider);
-                        }
-                        break;
+                        return machine.useMachine(s, level, p, player, hitResult);
                     }
                 }
             }

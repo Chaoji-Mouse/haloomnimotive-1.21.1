@@ -2,6 +2,8 @@ package com.cmhh.haloomnimotive.block;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
@@ -11,6 +13,7 @@ import net.minecraft.world.level.block.HorizontalDirectionalBlock;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.StateDefinition;
+import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.shapes.CollisionContext;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
@@ -106,5 +109,13 @@ public abstract class MultiBlockHorizontalBlock extends HorizontalDirectionalBlo
         // The master's own cell collision is a single cell; the other footprint cells (and stacked
         // layers for tall machines) are covered by 1x1 filler blocks.
         return this.cellShape();
+    }
+
+    // Routes a right-click through this machine's own use handler (protected useWithoutItem), so the
+    // filler cells can delegate to it - the design desk's "hold a blueprint" rule then applies no
+    // matter which cell is clicked.
+    public InteractionResult useMachine(BlockState state, Level level, BlockPos pos,
+                                        Player player, BlockHitResult hitResult) {
+        return this.useWithoutItem(state, level, pos, player, hitResult);
     }
 }

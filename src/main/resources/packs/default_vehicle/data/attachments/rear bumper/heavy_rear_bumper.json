@@ -3,6 +3,9 @@
   "tag": "rear bumper",
   "mass": 30,
   "health": 50,
-  "reliability": 0.15
+  "reliability": 0.15,
+  "recipe":[
+    "minecraft:iron_ingot 7"
+  ]
 
 }

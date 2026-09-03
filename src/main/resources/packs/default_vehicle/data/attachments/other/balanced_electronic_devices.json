@@ -1,0 +1,17 @@
+{
+  "id": "balanced_electronic_devices",
+  "tag": "electronic devices",
+  "mass": 10,
+  "health": -30,
+  "reliability": 0.1,
+  "electronic stability":[
+    {"angle":5, "sensitivity":1},
+    {"angle":25, "sensitivity":0.5},
+    {"angle":45, "sensitivity":0.7}
+  ],
+  "recipe":[
+    "minecraft:redstone 18",
+    "minecraft:gold_ingot 2"
+  ]
+
+}

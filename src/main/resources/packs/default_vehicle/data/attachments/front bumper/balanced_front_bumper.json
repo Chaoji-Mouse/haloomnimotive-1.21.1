@@ -3,6 +3,9 @@
   "tag": "front bumper",
   "mass": 20,
   "health": 50,
-  "reliability": 0.15
+  "reliability": 0.15,
+  "recipe":[
+    "minecraft:iron_block 1"
+  ]
 
 }

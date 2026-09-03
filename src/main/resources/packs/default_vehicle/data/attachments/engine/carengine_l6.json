@@ -1,0 +1,20 @@
+{
+  "id": "carengine_l6",
+  "tag": "car engine",
+  "mass": 200,
+  "health": 0,
+  "reliability": -0.2,
+  "acceleration phase": [
+    {"speed":0,"acceleration":6.0},
+    {"speed":160,"acceleration":0}
+  ],
+  "fuel":"gasoline",
+  "max fuel consumption":0.017,
+  "recipe":[
+    "minecraft:iron_block 2",
+    "minecraft:redstone 10",
+    "minecraft:flint_and_steel 1"
+  ]
+
+
+}

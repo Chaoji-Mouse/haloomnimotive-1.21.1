@@ -4,7 +4,7 @@
   "mass": 200,
   "health": 10,
   "reliability": -0.1,
-  "Acceleration phase": [
+  "acceleration phase": [
     {"speed":0,"acceleration":7.5},
     {"speed":40,"acceleration":6.5},
     {"speed":80,"acceleration":4.5},
@@ -14,7 +14,12 @@
     {"speed":180,"acceleration":0}
   ],
   "fuel":"gasoline",
-  "max fuel consumption":0.017
+  "max fuel consumption":0.017,
+  "recipe":[
+    "minecraft:iron_block 1",
+    "minecraft:redstone 5",
+    "minecraft:flint_and_steel 1"
+  ]
 
 
 }

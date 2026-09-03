@@ -8,5 +8,9 @@
   "high-speed steering lock":{
     "trigger speed ratio":0.4,
     "max lock ratio":0.6
-  }
+  },
+  "recipe":[
+    "minecraft:iron_ingot 5",
+    "minecraft:slime_ball 5"
+  ]
 }

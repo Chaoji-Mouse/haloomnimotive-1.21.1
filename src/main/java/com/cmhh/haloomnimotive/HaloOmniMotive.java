@@ -11,17 +11,28 @@ import com.cmhh.haloomnimotive.block.entity.DesignDeskBlockEntity;
 import com.cmhh.haloomnimotive.block.entity.LatheBlockEntity;
 import com.cmhh.haloomnimotive.command.VehicleCommands;
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
+import com.cmhh.haloomnimotive.item.BlueprintItem;
+import com.cmhh.haloomnimotive.item.CarKeyItem;
 import com.cmhh.haloomnimotive.menu.DesignDeskMenu;
+import com.cmhh.haloomnimotive.menu.LatheMenu;
+import com.cmhh.haloomnimotive.network.CreateVehiclePayload;
+import com.cmhh.haloomnimotive.network.DesignDeskHintPayload;
 import com.cmhh.haloomnimotive.network.DismountVehiclePayload;
+import com.cmhh.haloomnimotive.network.GenerateBlueprintPayload;
+import com.cmhh.haloomnimotive.network.SwitchSeatPayload;
 import com.cmhh.haloomnimotive.pack.PackManager;
 
 import net.minecraft.core.registries.Registries;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.flag.FeatureFlags;
 import net.minecraft.world.inventory.MenuType;
 import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.CreativeModeTab;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.neoforged.bus.api.IEventBus;
@@ -47,8 +58,16 @@ public class HaloOmniMotive {
     public static final Logger LOGGER = LogUtils.getLogger();
     // Deferred Register to hold Items, registered under the "haloomnimotive" namespace
     public static final DeferredRegister.Items ITEMS = DeferredRegister.createItems(MODID);
-    // Car key item - used in the vehicle crafting flow to bind and store a vehicle (id "haloomnimotive:carkey")
-    public static final DeferredItem<Item> CAR_KEY = ITEMS.register("carkey", () -> new Item(new Item.Properties().stacksTo(1)));
+    // Car key item - right-click a vehicle to store its config in the key, right-click a block to respawn it.
+    public static final DeferredItem<CarKeyItem> CAR_KEY = ITEMS.register("carkey", () -> new CarKeyItem(new Item.Properties().stacksTo(1)));
+
+    // Blueprint item - blank paper until the design desk writes a design into it (non-stackable).
+    public static final DeferredItem<BlueprintItem> BLUE_PRINT = ITEMS.register("blue_print", () -> new BlueprintItem(new Item.Properties().stacksTo(1)));
+
+    // Ammo material items for the turret system. Crafted on a crafting table: copper ingot +
+    // gunpowder form the primer, the primer is then built into a large-caliber cartridge.
+    public static final DeferredItem<Item> PRIMER = ITEMS.register("primer", () -> new Item(new Item.Properties().stacksTo(64)));
+    public static final DeferredItem<Item> LARGE_CALIBER_BULLET = ITEMS.register("large_caliber_bullet", () -> new Item(new Item.Properties().stacksTo(64)));
 
     // Deferred Register to hold Blocks, registered under the "haloomnimotive" namespace
     public static final DeferredRegister.Blocks BLOCKS = DeferredRegister.createBlocks(MODID);
@@ -86,6 +105,11 @@ public class HaloOmniMotive {
     public static final DeferredHolder<MenuType<?>, MenuType<DesignDeskMenu>> DESIGN_DESK_MENU =
             MENUS.register("design_desk", () -> new MenuType<>((id, inv) -> new DesignDeskMenu(id, inv), FeatureFlags.DEFAULT_FLAGS));
 
+    // Lathe GUI menu - opened by right-clicking the block (see LatheScreen). The server builds it via
+    // LatheBlockEntity.createMenu with the real machine container; this factory runs on the client.
+    public static final DeferredHolder<MenuType<?>, MenuType<LatheMenu>> LATHE_MENU =
+            MENUS.register("lathe", () -> new MenuType<>((id, inv) -> new LatheMenu(id, inv, new SimpleContainer(2)), FeatureFlags.DEFAULT_FLAGS));
+
     // Deferred Register to hold EntityTypes, registered under the "haloomnimotive" namespace
     public static final DeferredRegister<EntityType<?>> ENTITY_TYPES = DeferredRegister.create(Registries.ENTITY_TYPE, MODID);
 
@@ -100,6 +124,24 @@ public class HaloOmniMotive {
                             .updateInterval(1)
                             .build("vehicle_wheel"));
 
+    // Deferred Register to hold creative mode tabs, registered under the "haloomnimotive" namespace.
+    public static final DeferredRegister<CreativeModeTab> CREATIVE_TABS = DeferredRegister.create(Registries.CREATIVE_MODE_TAB, MODID);
+
+    // Creative tab named after the mod (localized) with the car key as its icon, holding the mod's items.
+    public static final DeferredHolder<CreativeModeTab, CreativeModeTab> CREATIVE_TAB =
+            CREATIVE_TABS.register("haloomnimotive", () -> CreativeModeTab.builder()
+                    .title(Component.translatable("itemGroup.haloomnimotive"))
+                    .icon(() -> new ItemStack(CAR_KEY.get()))
+                    .displayItems((params, output) -> {
+                        output.accept(CAR_KEY.get());
+                        output.accept(BLUE_PRINT.get());
+                        output.accept(DESIGN_DESK_BLOCK_ITEM.get());
+                        output.accept(LATHE_BLOCK_ITEM.get());
+                        output.accept(PRIMER.get());
+                        output.accept(LARGE_CALIBER_BULLET.get());
+                    })
+                    .build());
+
     // The constructor for the mod class is the first code that is run when your mod is loaded.
     // FML will recognize some parameter types like IEventBus or ModContainer and pass them in automatically.
     public HaloOmniMotive(IEventBus modEventBus, ModContainer modContainer) {
@@ -113,6 +155,7 @@ public class HaloOmniMotive {
         BLOCK_ENTITY_TYPES.register(modEventBus);
         ENTITY_TYPES.register(modEventBus);
         MENUS.register(modEventBus);
+        CREATIVE_TABS.register(modEventBus);
 
         // Register ourselves for server and other game events we are interested in.
         // Note that this is necessary if and only if we want *this* class (HaloOmniMotive) to respond directly to events.
@@ -125,12 +168,28 @@ public class HaloOmniMotive {
         modContainer.registerConfig(ModConfig.Type.COMMON, Config.SPEC);
     }
 
-    // Register custom payloads (hold-J to dismount the vehicle_wheel).
+    // Register custom payloads: hold-J to dismount, design desk generates a written blueprint.
     private static void registerPayloads(RegisterPayloadHandlersEvent event) {
         event.registrar("1").playToServer(
                 DismountVehiclePayload.TYPE,
                 DismountVehiclePayload.STREAM_CODEC,
                 DismountVehiclePayload::handle);
+        event.registrar("1").playToServer(
+                GenerateBlueprintPayload.TYPE,
+                GenerateBlueprintPayload.STREAM_CODEC,
+                GenerateBlueprintPayload::handle);
+        event.registrar("1").playToServer(
+                CreateVehiclePayload.TYPE,
+                CreateVehiclePayload.STREAM_CODEC,
+                CreateVehiclePayload::handle);
+        event.registrar("1").playToServer(
+                SwitchSeatPayload.TYPE,
+                SwitchSeatPayload.STREAM_CODEC,
+                SwitchSeatPayload::handle);
+        event.registrar("1").playToClient(
+                DesignDeskHintPayload.TYPE,
+                DesignDeskHintPayload.STREAM_CODEC,
+                DesignDeskHintPayload::handle);
     }
 
     private void commonSetup(FMLCommonSetupEvent event) {

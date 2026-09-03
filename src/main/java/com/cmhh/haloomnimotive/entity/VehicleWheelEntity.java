@@ -1,10 +1,14 @@
 package com.cmhh.haloomnimotive.entity;
 
 import com.cmhh.haloomnimotive.HaloOmniMotive;
+import com.cmhh.haloomnimotive.item.CarKeyItem;
 import com.cmhh.haloomnimotive.pack.PackManager;
+import com.cmhh.haloomnimotive.pack.model.AccelPhase;
 import com.cmhh.haloomnimotive.pack.model.AttachmentBinding;
 import com.cmhh.haloomnimotive.pack.model.PartAppearance;
 import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
+import com.cmhh.haloomnimotive.pack.model.SeatDef;
+import com.cmhh.haloomnimotive.pack.model.StabilityNode;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.particles.BlockParticleOption;
@@ -27,6 +31,7 @@ import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.MoverType;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
@@ -37,8 +42,11 @@ import net.minecraft.world.phys.Vec3;
 import net.neoforged.fml.util.ObfuscationReflectionHelper;
 
 import java.lang.reflect.Field;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import software.bernie.geckolib.animatable.GeoEntity;
 import software.bernie.geckolib.animatable.instance.AnimatableInstanceCache;
@@ -50,19 +58,19 @@ import software.bernie.geckolib.util.GeckoLibUtil;
 // resolves to a base part (drives the main GeoModel and gates the wheel physics) plus layered parts
 // (wheel/engine/turret/... rendered on the base's bones). A bare/unknown vehicle is a static
 // placeholder (placeholder model, no physics, not drivable). The wheel physics itself is the early
-// S1-2 driving physics (see docs/physics.md): W/S accelerate & brake, A/D steer with a fixed turn
+// S1-2 driving physics (see docs/new-physics.md): W/S accelerate & brake, A/D steer with a fixed turn
 // radius, lateral-G drift, gravity + vanilla maxUpStep 2-block climbing. Physics run server-side
 // only; the driver's client predicts, others follow synced position/yaw.
 public class VehicleWheelEntity extends Entity implements GeoEntity {
-    // --- Physics constants (docs/physics.md) ---
+    // --- Physics constants (docs/new-physics.md) ---
     private static final double DT = 1.0 / 20.0;           // seconds per tick
     private static final double MAX_SPEED = 100.0 / 3.6;   // 100 km/h = 27.78 m/s
     private static final double ACCEL = 2.5;               // m/s^2 (W)
-    private static final double BRAKE = 8.0;               // m/s^2 (S)
-    private static final double NATURAL_DECEL = 2.5;       // m/s^2 (no input)
-    private static final double REVERSE_MAX_SPEED = 10.0;  // m/s, reverse gear cap (~36 km/h)
-    private static final double REVERSE_ACCEL = 2.0;       // m/s^2, S accelerates backward
-    private static final double REVERSE_BRAKE = 6.0;       // m/s^2, W brakes the reverse
+    private static final double BRAKE_REF = 11.0;          // m/s^2 (S): reference brake at REF_MASS & grip 1.0; the actual brake = BRAKE_REF x (grip/REF_GRIP) x (REF_MASS/mass) via brakeAccel (docs/new-physics.md §7)
+    private static final double REF_GRIP = 1.0;            // default tire grip limit (no tire); the brake's grip factor is relative to this
+    private static final double NATURAL_DECEL = 2.5;       // m/s^2 (no input), mass-scaled (a = F/m): heavier coasts longer
+    private static final double REVERSE_ACCEL = 2.0;       // m/s^2, S accelerates backward (mass-scaled)
+    private static final double REVERSE_BRAKE = 6.0;       // m/s^2, W brakes the reverse (mass-scaled)
     private static final double REVERSE_ENTER_SPEED = 0.5; // m/s, below this holding S starts reversing
     private static final double TURN_RADIUS = 8.0;         // m at full lock (below cap)
     private static final double OMEGA_CAP = 2.0;           // rad/s
@@ -81,14 +89,11 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private static final double STEER_RAMP_RATE = 3.0;       // rad/s^2, linear steering-rate ramp (gripped, no instant lock)
     private static final double STEER_COUNTER_RAMP_RATE = 3.0; // rad/s^2, ramp when counter-steering (wheel not back to center yet; same as base for now, tunable separately)
     private static final double GRAVITY = 9.81;            // m/s^2
-    private static final double DRIFT_G_ENTER = 1.0;       // grip limit: steering lateral G needed to start a drift (~25 km/h with R=5)
     private static final double SLIP_DECAY_RATE = 0.8;     // 1/s, accumulated steering load bleeds off when the wheel is released (slow: rapid taps keep it climbing)
     private static final double SLIP_CAP = 4.0;            // G, clamp on the accumulated steering load
     private static final double DRIFT_MIN_TIME = 0.4;      // s, a fresh drift cannot exit until the slide has had time to develop
-    private static final double DRIFT_G_EXIT = 0.4;        // slide-based G below which a drift ends
     private static final double DRIFT_SLIDE_FULL_G_DEG = 50.0; // slide angle that counts as 1.0 slide-G
     private static final double GRIP_RECOVERY = 3.0;       // 1/s, exponential ease rate for realigning the velocity direction to the heading after a drift
-    private static final double STEP_HEIGHT = 2.0;         // max obstacle height auto-stepped (vanilla maxUpStep)
 
     // --- Model animation (client-side visuals, see docs/m12-animation.md) ---
     private static final double MODEL_SCALE = 5.0 / 68.0;  // model units -> blocks (z-extent ~68 units renders ~5 blocks, user-measured)
@@ -109,7 +114,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private static final float STEER_SMOOTH_RATE = 8.0f;              // 1/s, front-wheel visual steer follow rate
     private static final double TILT_RATE = 4.0;                      // 1/s, visual pitch/roll smoothing
     private static final double MAX_TILT = 45.0;                      // degrees, clamp for visual pitch/roll
-    private static final double TILT_DEG_PER_G = 6.0;                 // degrees of body lean per g of acceleration (user-specified 6°/g)
+    private static final double TILT_DEG_PER_G = 6.0;                 // degrees of body lean per g of acceleration at REF_MASS (user-specified 6°/g; scaled by mass via tiltDegPerG)
     private static final double TILT_RAY_RANGE = 8.0;                 // blocks, downward raycast range below the locator
 
     // --- Vehicle dimensions (blocks; the ~6 block long model overhangs the square box, tune in-game) ---
@@ -120,9 +125,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // --- Mass & weight scaling (data-driven from the resolved chassis, see docs/m12datasample.md) ---
     // All force-driven accelerations scale as a = F/m with the vehicle's mass: the accel constants
     // above are the reference values at REF_MASS. Heavier -> weaker accel/brake/reverse, shorter
-    // coast, and more yaw inertia + counter-steer resistance (harder to throw around). The lateral
-    // grip limit in G does NOT scale (mu*N cancels m*v^2/R), so the drift-entry threshold stays
-    // mass-independent.
+    // coast, and more yaw inertia + counter-steer resistance (harder to throw around). The brake
+    // additionally scales with the tire grip limit (brakeAccel) and the G-force body lean scales with
+    // mass too (tiltDegPerG) - see docs/new-physics.md §7. The lateral grip limit in G does NOT scale
+    // (mu*N cancels m*v^2/R), so the drift-entry threshold stays mass-independent.
     private static final double REF_MASS = 3000.0;  // kg, reference mass the accel constants were tuned for
     private double mass = REF_MASS;                 // kg, final = base + attachments
 
@@ -134,17 +140,27 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.mass = Math.max(0.1, mass);
     }
 
-    // a = F/m: effective acceleration for the current mass (tuned constants are at REF_MASS).
+    // a = F/m: effective acceleration for the current mass (tuned constants are at REF_MASS). Weight
+    // has a stronger-than-linear influence ((REF_MASS/mass)^1.5), so heavier vehicles lose accel /
+    // brake / natural decel / drift steering more than a plain 1/mass scaling would.
     private double massScaled(double baseAccel) {
-        return baseAccel * REF_MASS / this.mass;
+        return baseAccel * Math.pow(REF_MASS / this.mass, 1.5);
     }
 
     // --- Data-driven chassis attributes (set on resolve, defaults = the m12-tuned constants) ---
-    private double turnRadius = TURN_RADIUS;   // m, from the chassis "turning radius"
+    private double turnRadius = TURN_RADIUS;   // m, chassis "turning radius" x suspension multiplier
     private float maxHealth = MAX_HEALTH;      // HP, base + attachments
     private double lockTriggerRatio = 0.5;     // "high-speed steering lock" trigger (fraction of max speed)
     private double lockMaxRatio = 0.7;         // lock retained at max speed
     private double reliability = 0.0;          // damage reduction (fraction, can be negative)
+    private double tankSize;                   // fuel capacity, base + attachments (fuel system: S2)
+    private double maxLateralG = 1.0;          // tire grip limit - drift entry threshold
+    private double overcomingHeights = 2.0;    // tire max climb -> maxUpStep
+    private List<StabilityNode> electronicStability = List.of(); // drift slide-angle -> with-turn steering sensitivity (electronic stability; empty = off)
+    private List<AccelPhase> accelerationPhases = List.of(new AccelPhase(0, 2.5), new AccelPhase(100, 0));
+    private String fuel = "";                  // engine fuel type
+    private double maxFuelConsumption;         // engine max fuel use (mb/tick)
+    private double maxSpeed = MAX_SPEED;       // m/s, engine curve top speed
 
     // Full-lock front-wheel visual angle, from the chassis turning radius (bicycle model).
     private float steerMaxDeg() {
@@ -156,8 +172,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // ramp AND the max steering rate (omega cap), so a fast car both steers to lock more slowly and
     // reaches a smaller max lock.
     private double steerSpeedDamp() {
-        double t = Mth.clamp((this.speed - MAX_SPEED * this.lockTriggerRatio)
-                / (MAX_SPEED * this.lockTriggerRatio), 0.0, 1.0);
+        double max = this.getMaxSpeed();
+        double t = Mth.clamp((this.speed - max * this.lockTriggerRatio)
+                / (max * this.lockTriggerRatio), 0.0, 1.0);
         return 1.0 - (1.0 - this.lockMaxRatio) * t;
     }
 
@@ -216,6 +233,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // PARTS: equipped attachments ({partType: appearanceId}), e.g. {wheel: "offroad"}.
     private static final EntityDataAccessor<String> VEHICLE = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.STRING);
     private static final EntityDataAccessor<CompoundTag> PARTS = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.COMPOUND_TAG);
+    // SEATS: available-seat index -> passenger UUID (see the riding section); server-authoritative,
+    // auto-synced so every client seats each rider at the same spot (and agrees on the controller).
+    private static final EntityDataAccessor<CompoundTag> SEATS = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.COMPOUND_TAG);
     private static final EntityDataAccessor<Float> SPEED = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
     private static final EntityDataAccessor<Float> STEER = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
     private static final EntityDataAccessor<Float> LAT_G = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
@@ -278,6 +298,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // spin and front-wheel steering without running the physics locally (see docs/m12-animation.md).
         builder.define(VEHICLE, "");
         builder.define(PARTS, new CompoundTag());
+        builder.define(SEATS, new CompoundTag());
         builder.define(SPEED, 0.0F);
         builder.define(STEER, 0.0F);
         builder.define(LAT_G, 0.0F);
@@ -362,10 +383,102 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private void applyResolvedAttributes(ResolvedVehicle v) {
         this.mass = Math.max(0.1, v.mass());
         this.maxHealth = (float) Math.max(1.0, v.health());
-        this.turnRadius = Math.max(0.5, v.base().turningRadius());
-        this.lockTriggerRatio = v.base().lockTriggerRatio();
-        this.lockMaxRatio = v.base().lockMaxRatio();
+        this.turnRadius = Math.max(0.5, v.base().turningRadius() * v.turnRadiusMultiplier());
+        this.lockTriggerRatio = v.lockTriggerRatio();
+        this.lockMaxRatio = v.lockMaxRatio();
         this.reliability = v.reliability();
+        this.tankSize = v.tankSize();
+        this.maxLateralG = Math.max(0.1, v.maxLateralG());
+        this.overcomingHeights = Math.max(0.1, v.overcomingHeights());
+        this.electronicStability = v.electronicStability();
+        this.accelerationPhases = v.accelerationPhases();
+        this.fuel = v.fuel();
+        this.maxFuelConsumption = v.maxFuelConsumption();
+        this.maxSpeed = Math.max(1.0, v.maxSpeed());
+
+        // Server-side diagnostic: confirms the resolved stability curve. Empty [] = the electronics
+        // part isn't loaded/equipped (a stale config/haloomnimotive/packs copy without the new file).
+        if (!this.level().isClientSide) {
+            HaloOmniMotive.LOGGER.info("vehicle_wheel '{}' resolved: mass={}kg grip={}g topSpeed={}km/h electronicStability={}",
+                    this.entityData.get(VEHICLE), (int) this.mass, this.maxLateralG,
+                    (int) this.getMaxSpeedKmh(), this.electronicStability);
+        }
+    }
+
+    // Engine forward acceleration (m/s^2, reference mass) at the current speed - linear between the
+    // "Acceleration phase" curve nodes (node speeds in km/h). The last node caps the top speed.
+    private double getAcceleration(double speedMs) {
+        List<AccelPhase> phases = this.accelerationPhases;
+        if (phases.isEmpty()) {
+            return ACCEL;
+        }
+        double kmh = speedMs * 3.6;
+        if (kmh <= phases.get(0).speedKmh()) {
+            return phases.get(0).acceleration();
+        }
+        for (int i = 1; i < phases.size(); i++) {
+            AccelPhase a = phases.get(i - 1);
+            AccelPhase b = phases.get(i);
+            if (kmh <= b.speedKmh()) {
+                double t = (kmh - a.speedKmh()) / Math.max(0.001, b.speedKmh() - a.speedKmh());
+                return a.acceleration() + (b.acceleration() - a.acceleration()) * t;
+            }
+        }
+        return phases.get(phases.size() - 1).acceleration();
+    }
+
+    // Top speed (m/s) - the engine curve's last node (acceleration reaches 0 there).
+    public double getMaxSpeed() {
+        return this.maxSpeed;
+    }
+
+    // Max forward speed in km/h, for the HUD gauge frame mapping (frame 56 = max).
+    public double getMaxSpeedKmh() {
+        return this.maxSpeed * 3.6;
+    }
+
+    // Braking deceleration (m/s^2): the reference brake at REF_MASS & grip 1.0 (BRAKE_REF) scaled by
+    // the tire grip limit (a high-grip tire brakes harder; the offroad 0.8g reduces it) and the weight
+    // (a = F/m). Used for S braking and the drift's lateral speed bleed. Tuned a bit stronger than the
+    // old flat 8.0 for the m12 (its 0.8g / 2865kg config: ~9.2 vs ~8.4 m/s^2). Docs: new-physics.md §7.
+    private double brakeAccel() {
+        return massScaled(BRAKE_REF * (this.maxLateralG / REF_GRIP));
+    }
+
+    // Reverse gear's top speed: 1/6 of the engine curve's top speed (docs/new-physics.md §7).
+    private double reverseMaxSpeed() {
+        return this.getMaxSpeed() / 6.0;
+    }
+
+    // Body lean per G, weight-scaled: the reference TILT_DEG_PER_G is tuned for REF_MASS; heavier
+    // vehicles lean less per G (more planted), lighter ones lean more. The m12 (2865 kg) stays close
+    // to the tuned 6 deg/g (~6.3) - see docs/new-physics.md §7.
+    private double tiltDegPerG() {
+        return TILT_DEG_PER_G * (REF_MASS / this.mass);
+    }
+
+    // Electronic stability curve: drift slide angle (deg, |velocityYaw - yaw|) -> with-turn steering
+    // LOCK multiplier (the with-turn steering TARGET is scaled by it, capping how far the yaw can
+    // rotate into the slide; the response rate is unchanged). Linear between nodes, clamped at both
+    // ends. Sensitivity 1 = no lock (the FIRST node must be 1 - no lock at small angles); lower
+    // values cap the with-turn steering (正打) harder. Counter-steering is never affected.
+    private double stabilitySensitivity(double slideDeg) {
+        List<StabilityNode> curve = this.electronicStability;
+        if (curve.isEmpty()) {
+            return 1.0;
+        }
+        if (slideDeg <= curve.get(0).angle()) {
+            return curve.get(0).sensitivity();
+        }
+        for (int i = 1; i < curve.size(); i++) {
+            StabilityNode a = curve.get(i - 1);
+            StabilityNode b = curve.get(i);
+            if (slideDeg <= b.angle()) {
+                double t = (slideDeg - a.angle()) / Math.max(0.001, b.angle() - a.angle());
+                return a.sensitivity() + (b.sensitivity() - a.sensitivity()) * t;
+            }
+        }
+        return curve.get(curve.size() - 1).sensitivity();
     }
 
     // True when the vehicle resolves to a chassis with the "vehicle_wheel" physics - only then do the
@@ -392,6 +505,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     }
 
     // Equipped attachment appearances (wheel, engine, turret, ...) rendered by VehiclePartLayer.
+    // The lazily-resolved vehicle (base + aggregated attributes). Used by the render model to apply
+    // the chassis's "default appearance" bone hiding.
+    public ResolvedVehicle getResolvedVehicle() {
+        return this.resolveVehicle();
+    }
+
     public Map<String, PartAppearance> getEquippedParts() {
         ResolvedVehicle v = this.resolveVehicle();
         return v == null ? Map.of() : v.equippedParts();
@@ -416,13 +535,196 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return null;
     }
 
-    // --- Riding (single driver seat for S1-2) ---
+    // --- Riding (data-driven seats from the chassis `passenger` list, docs/m12datasample.md) ---
+    // Each rider is bound to a specific available seat (SEATS map: available-seat index -> passenger
+    // UUID, server-authoritative and auto-synced), NOT to their position in the passenger list - so a
+    // rider keeps their seat when others mount/dismount (vanilla's passenger-list compaction never
+    // re-seats them; there is no auto take-over of the driver seat). The rider sitting in the driver
+    // seat is the controlling passenger; a rider presses X (SwitchSeatPayload) to move to the next
+    // free seat (e.g. a passenger taking over after the driver left). Seat capacity = the number of
+    // seats whose `incompatible` attachment tags are not among the equipped parts; a chassis with no
+    // `passenger` data keeps the legacy single driver seat.
     private boolean forceDismount; // allow a passenger off even while sneaking (vehicle destroyed)
+
+    // The seats currently available to riders: the chassis `passenger` list filtered by the equipped
+    // attachments - a seat is removed when an `incompatible` tag is equipped, and only exists while all
+    // its `prerequisites` tags are equipped (docs/m12datasample.md).
+    private List<SeatDef> availableSeats() {
+        ResolvedVehicle v = this.resolveVehicle();
+        if (v == null) {
+            return List.of(SeatDef.DRIVER_DEFAULT);
+        }
+        List<SeatDef> seats = v.base().seats();
+        if (seats == null || seats.isEmpty()) {
+            return List.of(SeatDef.DRIVER_DEFAULT); // no seats defined: legacy single driver seat
+        }
+        Set<String> equippedTags = new HashSet<>();
+        for (PartAppearance app : v.equippedParts().values()) {
+            if (app.tag() != null) {
+                equippedTags.add(app.tag());
+            }
+        }
+        return seats.stream()
+                .filter(s -> s.incompatible().stream().noneMatch(equippedTags::contains))
+                .filter(s -> s.prerequisites().stream().allMatch(equippedTags::contains))
+                .toList();
+    }
+
+    // --- Seat binding (SEATS: available-seat index -> passenger UUID). Mutations are server-only;
+    // the map auto-syncs through the entity data watcher and is read on both sides. A binding whose
+    // UUID no longer matches a current passenger counts as free (self-heals stale entries). ---
+
+    private CompoundTag seatsMap() {
+        return this.entityData.get(SEATS);
+    }
+
+    // The passenger seated at the given available-seat index (null = free / stale binding).
+    private Entity passengerAt(int seatIdx) {
+        String uuid = this.seatsMap().getString(Integer.toString(seatIdx));
+        if (uuid.isEmpty()) {
+            return null;
+        }
+        for (Entity p : this.getPassengers()) {
+            if (uuid.equals(p.getUUID().toString())) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    // The available-seat index a passenger is bound to (-1 if not bound yet).
+    private int seatIndexOf(Entity passenger) {
+        String uuid = passenger.getUUID().toString();
+        for (String k : this.seatsMap().getAllKeys()) {
+            if (uuid.equals(this.seatsMap().getString(k))) {
+                try {
+                    return Integer.parseInt(k);
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        return -1;
+    }
+
+    private void setSeatBinding(Entity passenger, int seatIdx) {
+        CompoundTag tag = this.seatsMap().copy();
+        String uuid = passenger.getUUID().toString();
+        for (String k : tag.getAllKeys()) { // drop the passenger's previous binding
+            if (uuid.equals(tag.getString(k))) {
+                tag.remove(k);
+            }
+        }
+        tag.putString(Integer.toString(seatIdx), uuid);
+        this.entityData.set(SEATS, tag);
+    }
+
+    private void clearSeatBinding(Entity passenger) {
+        CompoundTag tag = this.seatsMap().copy();
+        String uuid = passenger.getUUID().toString();
+        boolean dirty = false;
+        for (String k : tag.getAllKeys()) {
+            if (uuid.equals(tag.getString(k))) {
+                tag.remove(k);
+                dirty = true;
+            }
+        }
+        if (dirty) {
+            this.entityData.set(SEATS, tag);
+        }
+    }
+
+    // Lowest available-seat index not occupied by a current passenger (-1 if full). Also used as the
+    // client-side fallback seat while a fresh binding is still syncing.
+    private int firstFreeSeat() {
+        List<SeatDef> seats = this.availableSeats();
+        for (int i = 0; i < seats.size(); i++) {
+            if (this.passengerAt(i) == null) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private boolean hasFreeSeat() {
+        return this.getPassengers().size() < this.availableSeats().size();
+    }
+
+    // Server-only (called each server tick): reconcile the SEATS map with the actual passenger list -
+    // drop bindings whose UUID no longer matches a rider, then bind any rider that has no seat to the
+    // lowest free seat (the first rider / seat 0 = the driver seat). Repairs a lost binding (e.g. the
+    // vehicle was reloaded while ridden) so every rider - the driver in particular - keeps a seat to
+    // sit in, drive from, and X-switch away from. No-op when the map is already consistent.
+    private void reconcileSeatBindings() {
+        if (this.level().isClientSide) {
+            return;
+        }
+        List<Entity> riders = this.getPassengers();
+        CompoundTag map = this.seatsMap().copy();
+        boolean dirty = false;
+        if (riders.isEmpty()) {
+            if (!map.isEmpty()) {
+                this.entityData.set(SEATS, new CompoundTag());
+            }
+            return;
+        }
+        for (String key : List.copyOf(map.getAllKeys())) { // drop stale bindings
+            String uuid = map.getString(key);
+            boolean match = false;
+            for (Entity p : riders) {
+                if (uuid.equals(p.getUUID().toString())) {
+                    match = true;
+                    break;
+                }
+            }
+            if (!match) {
+                map.remove(key);
+                dirty = true;
+            }
+        }
+        int n = this.availableSeats().size();
+        for (Entity p : riders) { // bind any rider missing a seat
+            String uuid = p.getUUID().toString();
+            boolean bound = false;
+            for (String key : map.getAllKeys()) {
+                if (uuid.equals(map.getString(key))) {
+                    bound = true;
+                    break;
+                }
+            }
+            if (bound) {
+                continue;
+            }
+            for (int i = 0; i < n; i++) {
+                String key = Integer.toString(i);
+                if (!map.contains(key)) {
+                    map.putString(key, uuid);
+                    dirty = true;
+                    break;
+                }
+            }
+        }
+        if (dirty) {
+            this.entityData.set(SEATS, map);
+        }
+    }
 
     @Override
     protected boolean canAddPassenger(Entity passenger) {
-        // Only a vehicle with driving physics can be ridden; a bare placeholder is a static prop.
-        return this.hasPhysics() && this.getPassengers().isEmpty() && passenger instanceof Player;
+        // Only a vehicle with driving physics can be ridden, by players, and only while a seat is free.
+        return this.hasPhysics() && passenger instanceof Player && this.hasFreeSeat();
+    }
+
+    @Override
+    protected void addPassenger(Entity passenger) {
+        super.addPassenger(passenger);
+        // Bind the new rider to the lowest free seat (server only - the synced SEATS map drives the
+        // clients' seating). The first rider into an empty vehicle takes the driver seat.
+        if (!this.level().isClientSide) {
+            int seat = this.firstFreeSeat();
+            if (seat >= 0) {
+                this.setSeatBinding(passenger, seat);
+            }
+        }
     }
 
     // Dismounting: the vanilla Shift-to-dismount (Player.rideTick -> wantsToStopRiding -> stopRiding
@@ -446,34 +748,190 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
         this.forceDismount = false;
         super.removePassenger(passenger);
+        // Free the rider's seat on the server; the synced SEATS map then tells every client who is
+        // left sitting where (a departed rider's stale binding is treated as free anyway).
+        if (!this.level().isClientSide) {
+            this.clearSeatBinding(passenger);
+        }
     }
 
     @Override
     public LivingEntity getControllingPassenger() {
-        return this.getFirstPassenger() instanceof LivingEntity living ? living : null;
+        // The rider bound to the driver seat drives. If nobody sits in the driver seat (the driver
+        // left or moved to a passenger seat), the vehicle is NOT driven - passengers never take over
+        // automatically (they press X to move into the free driver seat).
+        List<SeatDef> seats = this.availableSeats();
+        for (int i = 0; i < seats.size(); i++) {
+            if (seats.get(i).driver()) {
+                Entity driver = this.passengerAt(i);
+                return driver instanceof LivingEntity living ? living : null;
+            }
+        }
+        return null;
     }
 
     @Override
     public InteractionResult interact(Player player, InteractionHand hand) {
+        // Car key: right-click a configured vehicle to save its chassis + parts into the key and
+        // despawn it. Takes priority over mounting. A key binds exactly one vehicle - once bound it
+        // does nothing to other vehicles (no re-bind, no swallow).
+        ItemStack held = player.getItemInHand(hand);
+        if (held.is(HaloOmniMotive.CAR_KEY.get())) {
+            if (CarKeyItem.isBound(held)) {
+                return InteractionResult.FAIL; // already holds a vehicle record - leave this one alone
+            }
+            String id = this.entityData.get(VEHICLE);
+            if (!id.isEmpty()) {
+                if (!this.level().isClientSide) {
+                    CarKeyItem.bindVehicle(held, id, readPartsFromTag(this.entityData.get(PARTS)));
+                    this.discard();
+                }
+                return InteractionResult.SUCCESS;
+            }
+            // bare placeholder (no configured chassis): fall through to the normal mount behaviour.
+        }
+        // Mount a free seat (the empty vehicle's first rider becomes the driver at seat 0; further
+        // riders take the next available passenger seat). A bare placeholder has no physics, so it is
+        // never ridable. Sneaking is blocked (vanilla) - riders exit via the hold-J dismount instead.
         if (!this.level().isClientSide && this.hasPhysics()
-                && this.getPassengers().isEmpty() && !player.isShiftKeyDown()) {
+                && this.hasFreeSeat() && !player.isShiftKeyDown()) {
             return player.startRiding(this) ? InteractionResult.CONSUME : InteractionResult.PASS;
         }
         return super.interact(player, hand);
     }
 
-    @Override
-    protected Vec3 getPassengerAttachmentPoint(Entity entity, EntityDimensions dimensions, float partialTick) {
-        // Driver seat: on the vehicle's left half, closer to center. The renderer rotates the model
-        // by (180 - yaw) while this attachment uses -yaw, so the local X sign is flipped relative to
-        // the rendered model - +0.5 here places the seat on the model's left, near center.
-        // Vec3.yRot takes radians and negated yaw (matches vanilla Boat).
-        return new Vec3(0.5, this.cabinSeatHeight(), 0.0).yRot(-this.getYRot() * (float) (Math.PI / 180.0));
+    // The seat a rider is bound to (or the nearest fallback while a fresh binding syncs), or null when
+    // the entity is not a passenger of this vehicle.
+    private SeatDef riderSeat(Entity rider) {
+        if (!this.hasPassenger(rider)) {
+            return null;
+        }
+        List<SeatDef> seats = this.availableSeats();
+        if (seats.isEmpty()) {
+            return null;
+        }
+        int seatIdx = this.seatIndexOf(rider);
+        if (seatIdx < 0) {
+            // Binding not synced yet (right after a mount): approximate with the lowest free seat so a
+            // still-seated passenger never snaps into the driver seat.
+            seatIdx = this.firstFreeSeat();
+        }
+        if (seatIdx < 0) {
+            seatIdx = 0;
+        }
+        return seats.get(Math.min(seatIdx, seats.size() - 1));
     }
 
-    // Tune to the model's cabin height
-    private double cabinSeatHeight() {
-        return 0.9;
+    @Override
+    protected Vec3 getPassengerAttachmentPoint(Entity entity, EntityDimensions dimensions, float partialTick) {
+        // Seat offsets come from the chassis `passenger` data (vehicle-local, see docs/m12datasample.md)
+        // and are selected by the rider's bound seat (SEATS), not by passenger-list index - so riders
+        // keep their seat when others come and go. The renderer rotates the model by (180 - yaw) while
+        // this attachment uses -yaw, so the local X sign is flipped relative to the rendered model: the
+        // m12 data's driver seat at x=+0.5 sits on the model's left (the driver side), the front
+        // passenger at x=-0.5 on the right (co-driver). Vec3.yRot takes radians and negated yaw.
+        SeatDef seat = this.riderSeat(entity);
+        if (seat == null) {
+            seat = SeatDef.DRIVER_DEFAULT;
+        }
+        return new Vec3(seat.x(), seat.y(), seat.z()).yRot(-this.getYRot() * (float) (Math.PI / 180.0));
+    }
+
+    // Whether a rider's seat restricts their look to a yaw arc (SeatDef yaw min/max).
+    public boolean seatRestrictsYaw(Entity rider) {
+        SeatDef seat = this.riderSeat(rider);
+        return seat != null && seat.hasYawRange();
+    }
+
+    // The world-space point a rider's first-person camera is bound to when their seat has "use advanced
+    // first-person": the seat's "advanced first-person offset" (a vehicle-local point, relative to the
+    // model's base bone pivot = the vehicle origin) rotated with the vehicle's yaw, same local frame as
+    // the seat offsets. Null when the seat does not bind the first-person view.
+    public Vec3 firstPersonCameraAnchor(Entity rider) {
+        SeatDef seat = this.riderSeat(rider);
+        if (seat == null || !seat.hasAdvancedFirstPerson()) {
+            return null;
+        }
+        Vec3 local = seat.cameraOffset();
+        if (local == null) {
+            return null;
+        }
+        Vec3 rotated = new Vec3(local.x, local.y, local.z).yRot(-this.getYRot() * (float) (Math.PI / 180.0));
+        return new Vec3(this.getX() + rotated.x, this.getY() + rotated.y, this.getZ() + rotated.z);
+    }
+
+    // The world-space anchor of a rider's advanced third-person back camera (their seat's "advanced
+    // third-person offset".anchor rotated with the vehicle's yaw - the chase camera's rotation center),
+    // or null when the seat does not enable advanced third-person. The vehicle's own position/yaw are
+    // interpolated by the render partial tick so the anchor (and thus the camera) tracks the smoothed
+    // model instead of stepping once per tick (which made the view jitter).
+    public Vec3 thirdPersonCameraAnchor(Entity rider, float partialTick) {
+        SeatDef seat = this.riderSeat(rider);
+        if (seat == null || !seat.hasAdvancedThirdPerson()) {
+            return null;
+        }
+        Vec3 local = seat.thirdPersonAnchor();
+        if (local == null) {
+            return null;
+        }
+        double px = Mth.lerp(partialTick, this.xo, this.getX());
+        double py = Mth.lerp(partialTick, this.yo, this.getY());
+        double pz = Mth.lerp(partialTick, this.zo, this.getZ());
+        float yaw = Mth.rotLerp(partialTick, this.yRotO, this.getYRot());
+        Vec3 rotated = new Vec3(local.x, local.y, local.z).yRot(-yaw * (float) (Math.PI / 180.0));
+        return new Vec3(px + rotated.x, py + rotated.y, pz + rotated.z);
+    }
+
+    // The retreat distance (blocks) from the anchor for a rider's advanced third-person back camera,
+    // or -1 when the seat does not enable it.
+    public double thirdPersonCameraDistance(Entity rider) {
+        SeatDef seat = this.riderSeat(rider);
+        return (seat != null && seat.hasAdvancedThirdPerson()) ? seat.thirdPersonDistance() : -1.0;
+    }
+
+    // Clamp a rider's look yaw (degrees) into their seat's allowed arc (max < min = the back half).
+    public float clampRiderYaw(Entity rider, float yaw) {
+        SeatDef seat = this.riderSeat(rider);
+        return seat == null ? yaw : (float) seat.clampYaw(yaw);
+    }
+
+    // Server-only: keep every rider's look inside their seat's yaw arc (e.g. a rear hitch can only face
+    // backward). Enforced on the authoritative copy so remote viewers see it too; the rider's own client
+    // clamps identically (HaloOmniMotiveClient), so there is no fight between the two sides.
+    private void clampRiderYaws() {
+        if (this.level().isClientSide) {
+            return;
+        }
+        for (Entity passenger : this.getPassengers()) {
+            SeatDef seat = this.riderSeat(passenger);
+            if (seat != null && seat.hasYawRange()) {
+                passenger.setYRot((float) seat.clampYaw(passenger.getYRot()));
+            }
+        }
+    }
+
+    // Server-side (X key, SwitchSeatPayload): move a rider to the next free available seat, cycling
+    // forward from their current one. A passenger who lands on the driver seat becomes the driver; a
+    // driver who moves to a passenger seat hands over control. Does nothing when no other seat is free.
+    public void switchToNextFreeSeat(Entity rider) {
+        if (this.level().isClientSide) {
+            return;
+        }
+        int cur = this.seatIndexOf(rider);
+        if (cur < 0) {
+            return; // not seated
+        }
+        int n = this.availableSeats().size();
+        if (n < 2) {
+            return;
+        }
+        for (int step = 1; step <= n; step++) {
+            int candidate = (cur + step) % n;
+            if (this.passengerAt(candidate) == null) {
+                this.setSeatBinding(rider, candidate);
+                return;
+            }
+        }
     }
 
     // --- Interaction flags ---
@@ -488,12 +946,11 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     }
 
     // Vanilla auto-step during move(): the collision step-up in Entity.collide lifts the vehicle
-    // onto obstacles up to 2 blocks high when it is grounded and its forward movement is blocked.
-    // Walls higher than STEP_HEIGHT cannot be climbed. (No custom teleport - this is how vanilla
-    // entities step up slabs/stairs, just with a larger step for the vehicle.)
+    // onto obstacles up to the tire's "Overcoming heights" when it is grounded and its forward
+    // movement is blocked. Walls higher than that cannot be climbed.
     @Override
     public float maxUpStep() {
-        return (float) STEP_HEIGHT;
+        return (float) this.overcomingHeights;
     }
 
     // Driving control flow uses the vanilla default isControlledByLocalInstance():
@@ -543,6 +1000,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             }
             return;
         }
+        // Server: keep the SEATS map aligned with the passenger list - bind any rider missing a seat
+        // and drop stale entries. Heals riders whose binding was lost (e.g. the vehicle reloaded while
+        // ridden), so the driver keeps a seat to drive and to X-switch away from. No-op when synced.
+        this.reconcileSeatBindings();
+        // Server: hold riders in yaw-constrained seats (rear hitch, etc.) to their seat's look arc.
+        this.clampRiderYaws();
         if (this.hasPhysics()) {
             this.runPhysicsAndMove();
         } else {
@@ -700,6 +1163,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
     }
 
+    // --- Physics subsystems (modular; see docs/new-physics.md). updatePhysics orchestrates; each
+    // subsystem reads/writes entity state or returns a derived value, so every piece is readable
+    // and every tunable is data-driven. ---
+
     private void updatePhysics() {
         Player driver = this.getControllingPassenger() instanceof Player p ? p : null;
         boolean w = driver != null && driver.zza > 0.0f;
@@ -714,52 +1181,58 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                     driver.zza, driver.xxa, w, s, a, d, (float) this.speed, this.drifting);
         }
 
-        // Steering. Gripped steering ramps up linearly (no instant full lock); during a drift the
-        // heading carries inertia that scales with speed (higher speed -> stronger resistance).
         boolean steering = a != d;
-        // Max steering rate is also speed-damped (see steerSpeedDamp): below 50% of max speed the
-        // car reaches the full OMEGA_CAP, at 100% of max speed only 70% of it - a fast car can't
-        // turn as sharply (larger high-speed radius). The drift-entry intended-G check below uses
-        // this damped omega, so high-speed drifts load up slightly slower too.
+        // A = left = decreasing yaw (sign verified in-game); mirrored while reversing.
+        int turn = this.reversing ? (a ? 1 : -1) : (a ? -1 : 1);
+        // Gripped target turn rate, speed-damped (steerSpeedDamp): a fast car reaches a smaller max lock.
         double omega = steering ? Math.min(this.speed / this.turnRadius, OMEGA_CAP * this.steerSpeedDamp()) : 0.0;
-        // During a drift the rear slides out, so the target yaw rate may exceed the kinematic
-        // (gripped) turn rate. Floor it so a low-speed drift actually rotates instead of pushing
-        // wide (understeer): at low speed speed/8 is tiny, which keeps the drift radius pinned to
-        // TURN_RADIUS. The floor is ramped in with speed so a car slowing toward a stop loses its
-        // drift rotation instead of spinning in place (the raw floor would force 1.5 rad/s even at
-        // 0 speed); it is fully active by the drift-entry speed and phases out once speed/8 exceeds
-        // DRIFT_MIN_OMEGA (>12 m/s), with the (speed-damped) cap bounding it above. Gripped steering
-        // keeps using the kinematic omega; the drift-entry lateral-G check below uses the ACTUAL
-        // yaw rate.
+        // Drift target may exceed the kinematic rate; floored so a low-speed drift rotates instead of
+        // pushing wide, ramped in with speed (full by drift-entry speed, phases out above speed/8 > 1.5).
         double floorRamp = Mth.clamp((this.speed - DRIFT_FLOOR_START) / (DRIFT_FLOOR_FULL - DRIFT_FLOOR_START), 0.0, 1.0);
         double driftOmega = steering
                 ? Math.min(Math.max(this.speed / this.turnRadius, DRIFT_MIN_OMEGA * floorRamp), OMEGA_CAP * this.steerSpeedDamp())
                 : 0.0;
-        // A = left = decreasing yaw (sign to verify in-game). In reverse the steering effect on the
-        // backward path is mirrored (real-car behavior), so flip the turn sign while reversing.
-        int turn = this.reversing ? (a ? 1 : -1) : (a ? -1 : 1);
 
-        // Visual front-wheel steering angle: follows the steering input toward the max lock,
-        // smoothing back to 0 when released. Server-side this is broadcast so remote clients
-        // can show it without running physics. (Sign flipped in-game if needed.)
+        this.updateSteering(steering, turn, omega, driftOmega, driver);
+        double intendedLatG = steering ? this.speed * omega / GRAVITY : 0.0;
+        this.updateSlipAndDrift(steering, intendedLatG);
+
+        // Decompose the velocity into forward (along heading) and lateral (perpendicular) components.
+        double slideRad = Math.toRadians(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
+        double forward = this.speed * Math.cos(slideRad);
+        double lateral = this.speed * Math.sin(slideRad);
+
+        forward = this.updateLongitudinal(w, s, forward);
+        forward = this.updateTurnDrag(forward);
+        lateral = this.updateLateral(lateral);
+
+        this.rebuildVelocity(forward, lateral);
+        this.updateRecovery();
+        this.updateWallClamp();
+        this.updateGForces(prevSpeed);
+    }
+
+    // Steering: the heading's yaw rate - gripped steering ramps linearly toward the target; during a
+    // drift the small-angle gripped feel blends into the drift model (exponential approach to the
+    // higher driftOmega with inertia, releases hold momentum). Also tracks the visual steerAngle.
+    private void updateSteering(boolean steering, int turn, double omega, double driftOmega, Player driver) {
         this.prevSteerAngle = this.steerAngle;
         float targetSteer = (driver != null && driver.xxa != 0.0f) ? -driver.xxa * this.steerMaxDeg() : 0.0f;
         this.steerAngle += (targetSteer - this.steerAngle) * Mth.clamp(STEER_SMOOTH_RATE * DT, 0.0f, 1.0f);
 
         if (this.drifting) {
-            // Small-angle drifts steer like GRIPPED driving: the yaw ramps linearly toward the
-            // kinematic turn rate (omega) and releasing straightens the car - responsive, direct,
-            // normal feel. As the slide develops the steering blends into the DRIFT model: an
-            // exponential approach to the higher drift rotation (driftOmega) with the heavy tuned
-            // inertia, and releases hold the drift's momentum. The blend is continuous over the
-            // slide angle (fully gripped at ~0, fully drift at DRIFT_COUNTER_FULL_ANGLE).
             double slide = Math.abs(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
             double angleFactor = Mth.clamp(slide / DRIFT_COUNTER_FULL_ANGLE, 0.0, 1.0);
 
-            // Gripped-feel yaw update (mirrors the gripped branch below). The steering INPUT uses a
-            // dedicated, slightly slower ramp than normal gripped driving so a small-angle drift
-            // doesn't whip into a big slide; releasing returns at the normal gripped rate.
-            double grippedTarget = steering ? turn * omega : 0.0;
+            boolean counterSteer = steering && (turn * this.yawRate) < 0.0;
+            // Electronic stability ("balanced electronic devices"): during a drift the slide angle
+            // (deg between the velocity and the heading) LOCKS with-turn steering (正打) - the
+            // steering TARGET (omega/driftOmega) is scaled by the sensitivity curve, so the yaw rate
+            // can't rotate further into the slide than the lock allows. The response rate is unchanged
+            // (this is a lock, not a sensitivity change). Counter-steering (反打) / release unaffected.
+            double stabSens = steering && !counterSteer ? this.stabilitySensitivity(slide) : 1.0;
+
+            double grippedTarget = steering ? turn * omega * stabSens : 0.0;
             double grippedRamp = !steering
                     ? STEER_RAMP_RATE
                     : this.speedScaledSteerRamp((turn * this.yawRate) < 0.0 ? DRIFT_SMALL_COUNTER_RAMP : DRIFT_SMALL_RAMP_RATE);
@@ -767,26 +1240,15 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                     ? Math.min(grippedTarget, this.yawRate + grippedRamp * DT)
                     : Math.max(grippedTarget, this.yawRate - grippedRamp * DT);
 
-            // Drift-feel yaw update: exponential approach toward driftOmega with inertia, held on
-            // release; counter-steer faces stronger resistance so the player fights the drift.
-            double driftTarget = steering ? turn * driftOmega : this.yawRate;
-            boolean counterSteer = steering && (turn * this.yawRate) < 0.0;
+            double driftTarget = steering ? turn * driftOmega * stabSens : this.yawRate;
             double base = counterSteer
                     ? Mth.lerp(angleFactor, massScaled(DRIFT_LOW_INERTIA_RESPONSE), massScaled(DRIFT_COUNTER_RESISTANCE))
                     : Mth.lerp(angleFactor, massScaled(DRIFT_LOW_INERTIA_RESPONSE), massScaled(DRIFT_STEER_INERTIA));
             double response = base / (1.0 + this.speed * INERTIA_SPEED_SCALE);
-            // Clamp the exponential factor so a high base can't overshoot past the target yaw rate.
             double driftYaw = this.yawRate + (driftTarget - this.yawRate) * Math.min(response * DT, 1.0);
 
             this.yawRate = Mth.lerp(angleFactor, grippedYaw, driftYaw);
-            this.setYRot(this.getYRot() + (float) (this.yawRate * DT * 180.0 / Math.PI));
         } else {
-            // Gripped: the steering rate ramps up/down linearly toward the target - pressing A/D
-            // does not instantly snap to full lock, and releasing linearly returns to center.
-            // Counter-steering (input opposite the current rotation, the wheel hasn't returned to
-            // center yet) uses its own ramp rate; once the yaw rate matches the input side it
-            // falls back to the base rate. The steering INPUT ramp is damped by speed (faster car =
-            // slower to full lock); releasing returns at the base rate.
             double targetYawRate = steering ? turn * omega : 0.0;
             double rampRate;
             if (steering) {
@@ -800,72 +1262,44 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             } else if (this.yawRate > targetYawRate) {
                 this.yawRate = Math.max(targetYawRate, this.yawRate - rampRate * DT);
             }
-            this.setYRot(this.getYRot() + (float) (this.yawRate * DT * 180.0 / Math.PI));
         }
+        this.setYRot(this.getYRot() + (float) (this.yawRate * DT * 180.0 / Math.PI));
+    }
 
-        // Slip accumulation for drift entry. Grip breaks when the accumulated steering load
-        // (integrated INTENDED lateral G at full lock) exceeds the grip limit. The intended G is
-        // used rather than the actual yaw rate because a quick steering input loads the tires
-        // before the heading actually turns - so rapid repeated taps build up to a slide instead
-        // of never accumulating enough real yaw rate (the reported bug). The load decays while the
-        // wheel is released, so a single brief tap barely registers while sustained or repeated
-        // steering crosses the threshold.
-        double intendedLatG = steering ? this.speed * omega / GRAVITY : 0.0;
+    // Slip accumulation + drift state machine. Grip breaks when the accumulated INTENDED lateral G
+    // exceeds the tire's grip limit (maxLateralG); recovery when the slide-G drops below maxLateralG*0.5.
+    private void updateSlipAndDrift(boolean steering, double intendedLatG) {
         if (steering) {
             this.slip = Math.min(this.slip + intendedLatG * DT, SLIP_CAP);
         } else {
             this.slip = Math.max(0.0, this.slip - SLIP_DECAY_RATE * DT);
         }
 
-        // Drift state machine.
-        // A drift is entered once the accumulated steering load passes the grip limit (and the car
-        // is fast enough that a full-lock turn would exceed the grip: intendedLatG > 1, keeping
-        // the ~32 km/h trigger speed). While steering input is held it never exits, so the slide
-        // has time to develop (otherwise the slide is still ~0 right after entry and the exit
-        // check would end the drift instantly). It resolves when the player releases the turn and
-        // the slide (angle between velocity and heading) drops below the exit threshold. The exit
-        // always goes into `recovering` (smooth velocity realign, see below); re-entry during that
-        // realign is allowed, so rapid re-taps re-slip the car instead of leaving it gripped.
         if (this.drifting) {
             this.driftTimer += DT;
             float slide = Math.abs(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
             double driftG = slide / DRIFT_SLIDE_FULL_G_DEG;
-            // The drift also ends once the vehicle effectively stops - a stopped car isn't
-            // drifting, and holding the steering must not let it rotate in place. The slide-based
-            // exit (released + slide below threshold) is gated on DRIFT_MIN_TIME so rapid taps -
-            // which release the wheel before the slide has grown - don't kill the drift in the
-            // very first release gap before the rear has kicked out.
-            if ((this.driftTimer > DRIFT_MIN_TIME && !steering && driftG < DRIFT_G_EXIT) || this.speed < STOP_DRIFT_SPEED) {
+            // Ends once released and the slide drops below the grip-recovery threshold, or when the
+            // vehicle effectively stops. Gated on DRIFT_MIN_TIME so rapid taps don't kill a fresh drift.
+            if ((this.driftTimer > DRIFT_MIN_TIME && !steering && driftG < this.maxLateralG * 0.5) || this.speed < STOP_DRIFT_SPEED) {
                 this.drifting = false;
                 this.recovering = true;
                 this.driftTimer = 0.0;
-                this.slip = 0.0;  // grip re-engages: clear the spent load so a re-drift has to re-accumulate it
+                this.slip = 0.0; // grip re-engages: clear the spent load so a re-drift has to re-accumulate it
             }
-        } else if (!this.reversing && intendedLatG > DRIFT_G_ENTER && this.slip > DRIFT_G_ENTER) {
-            // The entry is intentionally NOT blocked while recovering: re-steering hard enough during
-            // the (now longer) velocity realign re-slips the car, which is what makes rapid re-taps
-            // keep it sliding (the old `!recovering` guard left it gripped for the whole realign).
-            // Because slip was reset on recovery entry, re-entry needs a genuine fresh load build-up,
-            // so a casual steer during the settle does not instantly re-slip.
+        } else if (!this.reversing && intendedLatG > this.maxLateralG && this.slip > this.maxLateralG) {
+            // Entry is NOT blocked while recovering: rapid re-taps re-slip during the realign; slip
+            // was reset on recovery entry, so a casual steer does not instantly re-slip.
             this.drifting = true;
             this.recovering = false;
-            this.slip = 0.0;        // the accumulated load was spent breaking grip
-            this.driftTimer = 0.0;  // start the minimum-duration window (slide needs time to kick out)
+            this.slip = 0.0;
+            this.driftTimer = 0.0; // start the minimum-duration window (slide needs time to kick out)
         }
+    }
 
-        // Decompose the velocity into a forward component (along the heading) and a lateral
-        // component (perpendicular). Forward is driven by W/S; during a drift the LATERAL
-        // component bleeds off at the braking rate, so a drift loses sideways speed, not the
-        // whole speed.
-        double slideRad = Math.toRadians(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
-        double forward = this.speed * Math.cos(slideRad);
-        double lateral = this.speed * Math.sin(slideRad);
-
-        // Forward/brake/reverse: W accelerates forward, S brakes then reverses once stopped,
-        // releasing coasts to a stop. While reversing, `forward` (the component along the heading)
-        // goes negative, so the rebuilt velocity points backward (velocityYaw = yaw + 180).
+    // Forward/brake/reverse: W accelerates via the engine curve, S brakes then reverses once stopped.
+    private double updateLongitudinal(boolean w, boolean s, double forward) {
         if (this.reversing) {
-            // Reverse gear: S accelerates backward, W brakes it, releasing coasts to a stop.
             if (s) {
                 forward -= massScaled(REVERSE_ACCEL) * DT;
             } else if (w) {
@@ -873,15 +1307,15 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             } else {
                 forward += massScaled(NATURAL_DECEL) * DT;
             }
-            forward = Math.max(forward, -REVERSE_MAX_SPEED); // cap reverse speed
+            forward = Math.max(forward, -this.reverseMaxSpeed()); // cap reverse at 1/6 of top speed
             if (forward >= 0.0) {
                 forward = 0.0;
                 this.reversing = false; // braked/coasted to a stop: exit reverse
             }
         } else if (w) {
-            forward += massScaled(ACCEL) * DT;
+            forward += massScaled(this.getAcceleration(this.speed)) * DT;
         } else if (s) {
-            forward -= massScaled(BRAKE) * DT;
+            forward -= this.brakeAccel() * DT;
             if (forward < 0.0) {
                 forward = 0.0; // brake to a stop
             }
@@ -890,7 +1324,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 this.reversing = true;
                 this.drifting = false;
                 this.recovering = false;
-                this.slip = 0.0; // fresh load for reverse (no instant drift after exiting reverse)
+                this.slip = 0.0;
             }
         } else {
             forward -= massScaled(NATURAL_DECEL) * DT;
@@ -898,9 +1332,11 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 forward = 0.0;
             }
         }
+        return forward;
+    }
 
-        // Turning bleeds speed: cornering drag proportional to the actual turn rate, opposing the
-        // direction of travel (sharper/faster turns cost more). Applies in grip and drift alike.
+    // Turning bleeds speed: cornering drag proportional to the actual turn rate.
+    private double updateTurnDrag(double forward) {
         if (this.yawRate != 0.0) {
             double turnDrag = TURN_DRAG_COEFF * this.speed * Math.abs(this.yawRate) * DT;
             if (forward > 0.0) {
@@ -909,22 +1345,30 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 forward = Math.min(0.0, forward + turnDrag);
             }
         }
+        return forward;
+    }
 
+    // Lateral: during a drift it bleeds at the braking rate; gripped (not recovering / wall-sliding)
+    // it locks the velocity to the heading.
+    private double updateLateral(double lateral) {
         if (this.drifting) {
-            double latDecay = massScaled(BRAKE) * DT; // lateral loss at the same efficiency as braking (== brake distance, same value)
+            double latDecay = this.brakeAccel() * DT; // lateral loss at the same efficiency as braking
             if (Math.abs(lateral) <= latDecay) {
                 lateral = 0.0;
             } else {
                 lateral -= Math.copySign(latDecay, lateral);
             }
         } else if (!this.recovering && !this.wallSliding) {
-            lateral = 0.0; // gripped: velocity locked to the heading (unless sliding along a wall)
+            lateral = 0.0;
         }
+        return lateral;
+    }
 
-        // Rebuild speed and velocity direction.
+    // Rebuild speed + velocity direction from the forward/lateral components.
+    private void rebuildVelocity(double forward, double lateral) {
         this.speed = Math.sqrt(forward * forward + lateral * lateral);
-        if (this.speed > MAX_SPEED) {
-            this.speed = MAX_SPEED;
+        if (this.speed > this.getMaxSpeed()) {
+            this.speed = this.getMaxSpeed();
         }
         if (this.speed < 1.0e-3) {
             this.speed = 0.0;
@@ -932,39 +1376,34 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         } else {
             this.velocityYaw = this.getYRot() + (float) Math.toDegrees(Math.atan2(lateral, forward));
         }
+    }
 
-        // Recovering: realign the velocity toward the heading. This is an exponential ease-out -
-        // the closing rate is proportional to the remaining slide angle, not a fixed angular speed -
-        // so the drift->grip transition is continuous with the drift's lateral-decay rotation at
-        // handoff (the fixed 2 rad/s realign was ~4x faster than the drift tail and read as a snap)
-        // and eases out instead of stopping dead when the slide is gone. GRIP_RECOVERY is the
-        // exponential rate (1/s): higher closes faster, lower gives a longer, floatier transition.
+    // Recovering: realign the velocity toward the heading (exponential ease-out, continuous with the
+    // drift tail and no dead stop at the end - see docs/new-physics.md).
+    private void updateRecovery() {
         if (this.recovering) {
             float diff = Mth.wrapDegrees(this.velocityYaw - this.getYRot());
             double remaining = diff * (1.0 - Mth.clamp(GRIP_RECOVERY * DT, 0.0, 1.0));
-            if (Math.abs(remaining) < 0.5) { // within ~0.5 deg of the heading: grip is fully re-established
+            if (Math.abs(remaining) < 0.5) { // within ~0.5 deg: grip is fully re-established
                 this.velocityYaw = this.getYRot();
                 this.recovering = false;
             } else {
                 this.velocityYaw = this.getYRot() + (float) remaining;
             }
         }
+    }
 
-        // While sliding along a wall, keep the velocity on the wall plane (zero the into-wall
-        // component) so the vehicle doesn't re-aim into the wall every tick (see docs/physics.md §6).
+    // While sliding along a wall, keep the velocity on the wall plane (see docs/new-physics.md).
+    private void updateWallClamp() {
         if (this.wallSliding) {
             this.clampVelocityToWall();
         }
+    }
 
-        // G-forces for the 10°/g body lean: signed lateral G (speed * yawRate / g, direction =
-        // lean side) and longitudinal G (actual speed change / dt / g, + accel / - decel).
+    // G-forces for the body lean + broadcast physics-derived animation state to remote clients.
+    private void updateGForces(double prevSpeed) {
         this.signedLatG = this.speed * this.yawRate / GRAVITY;
         this.longG = (this.speed - prevSpeed) / DT / GRAVITY;
-
-        // Broadcast physics-derived animation state so remote clients can animate the wheel spin,
-        // front-wheel steering and G-force lean without running the physics locally. (On the
-        // driver's client this just stores the values its prediction already computed; the
-        // server's copy is what actually syncs.)
         this.entityData.set(SPEED, (float) this.speed);
         this.entityData.set(STEER, this.steerAngle);
         this.entityData.set(LAT_G, (float) this.signedLatG);
@@ -1226,8 +1665,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // driver uses its own predicted G values; remote/parked vehicles use the synced ones.
         double latG = this.isControlledByLocalInstance() ? this.signedLatG : this.entityData.get(LAT_G);
         double lonG = this.isControlledByLocalInstance() ? this.longG : this.entityData.get(LONG_G);
-        double gPitch = TILT_DEG_PER_G * lonG; // accel -> squat (nose up), brake -> dive (nose down)
-        double gRoll = TILT_DEG_PER_G * latG;  // cornering -> lean (sign verified in-game)
+        double gDegPerG = this.tiltDegPerG();
+        double gPitch = gDegPerG * lonG; // accel -> squat (nose up), brake -> dive (nose down)
+        double gRoll = gDegPerG * latG;  // cornering -> lean (sign verified in-game)
 
         double targetPitch = Mth.clamp(terrainPitch + gPitch, -MAX_TILT, MAX_TILT);
         double targetRoll = Mth.clamp(terrainRoll + gRoll, -MAX_TILT, MAX_TILT);
@@ -1393,14 +1833,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         } else if (source.getDirectEntity() instanceof Entity direct && !(direct instanceof Projectile)) {
             typeMult = 0.8;
         }
-        double reduction = Math.min(1.0, this.reliability * typeMult);
+        // Reliability damage reduction, halved overall (reliability * typeMult * 0.5).
+        double reduction = Math.min(1.0, this.reliability * typeMult * 0.5);
         this.setHealth(this.health - (float) (amount * (1.0 - reduction)));
         return true;
-    }
-
-    // Max forward speed in km/h, for the HUD gauge frame mapping (frame 56 = max).
-    public static double getMaxSpeedKmh() {
-        return MAX_SPEED * 3.6;
     }
 
     // --- Render accessors (partial-tick interpolated) ---

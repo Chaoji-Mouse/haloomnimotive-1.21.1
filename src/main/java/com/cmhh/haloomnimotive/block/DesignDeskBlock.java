@@ -2,10 +2,12 @@ package com.cmhh.haloomnimotive.block;
 
 import com.cmhh.haloomnimotive.HaloOmniMotive;
 import com.cmhh.haloomnimotive.block.entity.DesignDeskBlockEntity;
+import com.cmhh.haloomnimotive.network.DesignDeskHintPayload;
 import com.mojang.serialization.MapCodec;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.MenuProvider;
 import net.minecraft.world.entity.player.Player;
@@ -18,6 +20,8 @@ import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.shapes.VoxelShape;
+
+import net.neoforged.neoforge.network.PacketDistributor;
 
 import org.jetbrains.annotations.Nullable;
 
@@ -72,14 +76,21 @@ public class DesignDeskBlock extends MultiBlockHorizontalBlock {
         return new DesignDeskBlockEntity(pos, state);
     }
 
-    // Right-click opens the design desk GUI (the block entity is the MenuProvider).
+    // Right-click opens the design desk GUI only when the player holds a blueprint (the block entity
+    // is the MenuProvider). Without one, the client gets a "需要蓝图" hint instead.
     @Override
     protected InteractionResult useWithoutItem(BlockState state, Level level, BlockPos pos,
                                                Player player, BlockHitResult hitResult) {
         if (!level.isClientSide) {
-            BlockEntity be = level.getBlockEntity(pos);
-            if (be instanceof MenuProvider menuProvider) {
-                player.openMenu(menuProvider);
+            boolean holdingBlueprint = player.getMainHandItem().is(HaloOmniMotive.BLUE_PRINT.get())
+                    || player.getOffhandItem().is(HaloOmniMotive.BLUE_PRINT.get());
+            if (holdingBlueprint) {
+                BlockEntity be = level.getBlockEntity(pos);
+                if (be instanceof MenuProvider menuProvider) {
+                    player.openMenu(menuProvider);
+                }
+            } else if (player instanceof ServerPlayer sp) {
+                PacketDistributor.sendToPlayer(sp, new DesignDeskHintPayload());
             }
         }
         return InteractionResult.sidedSuccess(level.isClientSide);

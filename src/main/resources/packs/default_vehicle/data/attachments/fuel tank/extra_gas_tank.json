@@ -1,0 +1,12 @@
+{
+  "id": "extra_gas_tank",
+  "tag": "extra fuel tank",
+  "mass": 180,
+  "health": -50,
+  "reliability": -0.1,
+  "tank size": 500,
+  "recipe":[
+    "minecraft:iron_ingot 8"
+  ]
+
+}

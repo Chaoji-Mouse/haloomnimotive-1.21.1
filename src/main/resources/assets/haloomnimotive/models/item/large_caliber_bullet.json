@@ -1,0 +1,6 @@
+{
+  "parent": "minecraft:item/generated",
+  "textures": {
+    "layer0": "haloomnimotive:item/large_caliber_bullet"
+  }
+}

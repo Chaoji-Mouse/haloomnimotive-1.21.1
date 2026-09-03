@@ -20,7 +20,8 @@ import software.bernie.geckolib.animation.AnimatableManager;
 import software.bernie.geckolib.util.GeckoLibUtil;
 
 // Block entity for the design desk. Animated via GeckoLib (model/texture placeholders for now) and
-// opens the design desk GUI on right-click (MenuProvider).
+// opens the design desk GUI on right-click (MenuProvider). The blueprint input slot / container is a
+// later step - the design desk currently has no inventory.
 public class DesignDeskBlockEntity extends BlockEntity implements GeoBlockEntity, MenuProvider {
     private final AnimatableInstanceCache cache = GeckoLibUtil.createInstanceCache(this);
 

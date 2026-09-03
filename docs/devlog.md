@@ -1555,3 +1555,420 @@ java.lang.IllegalStateException: Duplicate key key_key.haloomnimotive.dismount
 - **命令**：`/haloomi test` 生成时带 `parts:{wheel:"offroad"}`。
 
 **验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**；jar 含 `data/base/m12.json` + `data/attachments/wheel/offroad.json`。进游戏 `/haloomi test` → m12 完整（模型+越野胎，质量 3120 略肉、HP 100、可靠度 0.5）；`/summon ... {vehicle:"m12"}`（无 parts）→ 只有底盘、无轮胎但可驾驶；撞墙/被攻击按可靠度减免。
+
+## 2026-08-26 — 物理重写：数据驱动物理 + 模块化（new-physics.md）
+
+**需求（用户）**：按 [attachmentsdatasample.md](attachmentsdatasample.md) + [m12datasample.md](m12datasample.md) 实现全部配件物理字段，优化/重写物理中不合理不模块化处，并写 new-physics.md（旧 physics.md 归档）。
+
+**实现**：
+
+- **数据模型**：`AccelPhase`（引擎曲线节点）；`PartAppearance` 扩展 `Maximum lateral g`/`Overcoming heights`/`Acceleration phase`/`fuel`/`max fuel consumption`/`turning radius multiplier`/锁舵/tank size（model/texture 改可选）；`AttachmentDef` 加 `number`；`BaseVehicleData` 加 `tank size`；`ResolvedVehicle` 加聚合后的物理属性。
+- **聚合**（PackManager.resolve）：质量按目录 `number`（轮胎 ×4）；转向半径 = 底盘 × 悬挂倍数；抓地极限/爬坡来自轮胎；引擎曲线/燃料来自引擎；锁舵来自悬挂→底盘→默认；极速 = 引擎曲线末段。
+- **物理数据驱动**：W 加速用 `getAcceleration(speed)`（曲线插值）；极速 `getMaxSpeed()` 替代硬编码 MAX_SPEED（`getMaxSpeedKmh` 改实例）；甩尾阈值 = 抓地极限、恢复 = ×0.5；`maxUpStep` = 爬坡高度。
+- **模块化**：`updatePhysics` 拆为 9 个子系统（`updateSteering`/`updateSlipAndDrift`/`updateLongitudinal`/`updateTurnDrag`/`updateLateral`/`rebuildVelocity`/`updateRecovery`/`updateWallClamp`/`updateGForces`）。
+- **数据**：default_vehicle 用用户的示例配件（wheel_offroad、carengine_v8、三种悬挂、前后保险杠、电子设备）接入 `BUNDLED_PACK_FILES`；`/haloomi test` 装配 wheel_offroad + carengine_v8 + balanced_suspension。
+- **文档**：新写 [new-physics.md](new-physics.md)；旧 [physics.md](physics.md) 顶部加「已归档」；design/architecture 同步。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。进游戏 `/haloomi test` → m12 完整：加速按 carengine_v8 曲线（0 速 7.5 m/s²、极速 180 km/h）、甩尾阈值 0.8G、爬坡 2 格、转向半径 8×1；HUD 极速随引擎曲线（180 km/h 帧）。**注意**：carengine_v8 极速 180 km/h（50 m/s），手感与旧 100 km/h 差异大，可调数据或换引擎。
+
+## 2026-08-29 — 物理 §7 优化：刹车按抓地力×重量、倒挡=极速/6、重量缩放的倾斜
+
+**需求（用户）**：new-physics.md §7「其余」部分需要优化——刹车按轮胎抓地力+重量变化（且略强一点）、自然减速按重量、倒挡上限=极速的 1/6、甩尾转向惯性按重量、G 力倾斜按重量；除刹车略强外其余维持原手感。
+
+**现状核对**：自然减速、甩尾转向惯性本就用 `massScaled` 按重量缩放（§7 原文档写法有误）；真正改动的是刹车、倒挡上限、G 力倾斜。
+
+**实现**（[VehicleWheelEntity.java](src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java)）：
+
+- **刹车 `brakeAccel()`**：`BRAKE_REF(11) × (maxLateralG/REF_GRIP=1.0) × (REF_MASS/mass)`。抓地越差刹车越弱、越重越弱；m12（0.8g/2865kg）≈ 9.2 m/s²（旧 8.0 → ~8.4），**略强**。甩尾侧向掉速 `updateLateral` 用同一刹车。
+- **倒挡 `reverseMaxSpeed()`**：上限 = 极速的 1/6（替代固定 10 m/s；m12 50 m/s → 8.33 m/s）。
+- **G 力倾斜 `tiltDegPerG()`**：参考 6°/g × (REF_MASS/mass)——越重倾斜越小；m12 ≈ 6.3°/g 维持原手感。
+- 自然减速（2.5）、甩尾响应常量继续 `massScaled` 按重量缩放（保持原手感），§7 文档修正。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。进游戏 `/haloomi test`：刹车比之前略强且随油门变弱（0.8g）、倒挡约 30 km/h（50/6 m/s）、转弯/刹车倾斜越重越稳。
+
+## 2026-08-29 — 底盘 "Engine efficiency"（引擎效率）：决定底盘极速上限
+
+**需求（用户）**：在 docs/m12datasample.md（及 m12.json）添加底盘字段 `"Engine efficiency"`，请落实。该值不能为负，是引擎速度段与燃油消耗量的成倍（默认 1），用于区分不同底盘的上限；**不影响速度段之间的加速度，只影响速度段范围**。
+
+**实现**：
+
+- **数据模型**：`BaseVehicleData` 新增 `engineEfficiency`（默认 1.0，解析时钳 ≥0）。
+- **PackManager.resolve**：取底盘 `Engine efficiency`，在引擎曲线聚合（含无引擎默认曲线）之后——每个速度节点 `speed × 效率`（加速度不变）+ `maxFuelConsumption × 效率`；`maxSpeed` 由缩放后曲线末段自动得出。例：效率 0.5 时 `[{0,7.5},{40,6.5},{80,4.5}]` → `[{0,7.5},{20,6.5},{40,4.5}]`（极速 80→40 km/h）。
+- **实体无改动**：`getAcceleration`/`getMaxSpeed` 直接读解析后的最终曲线。
+- **数据/文档**：m12.json 加 `"Engine efficiency":1`（行为不变）；new-physics.md §1 属性表、design.md 底盘示例、architecture.md §4.2 同步。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。进游戏 `/haloomi test`（m12 效率 1）手感不变；改 m12.json 效率为 0.5 后 carengine_v8 极速应降为 90 km/h、油耗减半（若已跑过首次启动需删 `config/haloomnimotive/packs/default_vehicle` 或改磁盘拷贝）。
+
+## 2026-08-29 — 电子 G 锁舵：balanced_electronic_devices 的 trigger g force / trigger g scope
+
+**需求（用户）**：落实 `balanced_electronic_devices` 配件的 `"trigger g force"`（向锁舵方向打舵阻力，1=原力）与 `"trigger g scope"`（甩尾触发 G 前后的 G 带半宽）。
+
+**实现**：
+
+- **数据模型**：`PartAppearance` 新增 `triggerGForce`（默认 1.0）/`triggerGScope`（默认 0.0）；`ResolvedVehicle` 聚合两字段（装 `triggerGScope > 0` 的配件才生效）。
+- **PackManager**：解析 `trigger g force`/`trigger g scope`；`BUNDLED_PACK_FILES` 删除已删的 `electronic_devices.json`、改入 `balanced_electronic_devices.json`。
+- **实体**（VehicleWheelEntity）：新增 `electronicLockFactor(latG)`——以抓地极限为中心、`scope` 为半宽的梯形包络，返回 `[1, triggerGForce]`；`updateSteering` 内当**实际侧向 G** 落入带内且**向锁舵方向**（turn×yawRate≥0）打舵时，转向响应（抓地 ramp 与甩尾 response）除以该因子。反打/回正不阻；深甩尾（G 远超带）无阻力。
+- **数据/绑定**：m12.json 目录 `"electronic devices"` 改名为 `"balanced electronic devices"`（与配件 tag 对齐，沿用 electronic_devices 骨/外观覆盖/与 extra seats 不兼容）；`/haloomi test` 装配 `other:balanced_electronic_devices`。
+- **文档**：new-physics.md §1 属性表、§2 updateSteering、新增 §8 电子 G 锁舵。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。进游戏 `/haloomi test`：抓地极限边缘（~0.7–0.9g）向锁舵方向打舵明显变钝（m12 0.8g、scope 0.1 → 0.7 触发 / 0.75–0.85 满阻力 / 0.9 解除）；反打救车不受影响。**测试前删旧 `config/haloomnimotive/packs/`**（首次拷贝仍含旧 electronic_devices.json）。
+
+## 2026-08-29 — 电子稳定重写：electronic stability（slide 角曲线）替代 trigger g force/scope
+
+**需求（用户）**：将 `balanced_electronic_devices` 的 `"trigger g force"/"trigger g scope"`（G 带阻力）改为 `"electronic stability"`——甩尾时按**速度方向与车头夹角**（slide 角，度）对**正打**（with-turn）转向**锁舵**（打舵目标 × 灵敏度）的曲线，首节点必须 `sensitivity:1`，反打不受影响。
+
+**实现**：
+
+- **数据模型**：新增 `StabilityNode(angle, sensitivity)` record；`PartAppearance`/`ResolvedVehicle` 的 `triggerGForce/triggerGScope` 改为 `List<StabilityNode> electronicStability`（空 = 无电子辅助）。
+- **PackManager**：解析 `electronic stability` 数组；聚合取已装配件非空曲线。
+- **实体**：字段改 `electronicStability`；`stabilitySensitivity(slideDeg)`（节点间线性插值、两端钳制）替代 `electronicLockFactor`；`updateSteering` 甩尾分支内，仅当**正打**（steering 且非 counter-steer）时按 slide 角把**打舵目标**（omega/driftOmega）× 灵敏度（**锁舵**，打舵响应速度不变）；反打/松开/抓地为 1（原手感）。
+- **数据**：balanced_electronic_devices.json 已是新格式（用户改）。`/haloomi test` 装配不变。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。进游戏 `/haloomi test`：甩尾 slide 20° 内正打不锁，20–25° 打舵目标线性降到 30%（锁舵），25–35° 维持 30%，35° 后放宽到 50%；反打救车不受影响。
+
+## 2026-09-02 — 设计台 UI 全面重做（新布局 + 内部重构）
+
+**需求（用户）**：设计台 GUI 全面重做——**不再绘制背景图片**，3D 模型作为全屏背景；按用户给定布局重排三个面板：文字信息区 (0,0)-(32,96)、配件区 (0,97)-(169,127)、底盘区 (143,0)-(169,96)（画布 170×128 逻辑坐标，SCALE=2）。
+
+**新布局**：
+- **文字信息区**：照搬原摘要（底盘名/引擎名/极速/重量/可靠度），窄列自动换行 + scissor 裁剪；底部居中"生成设计"按钮（始终显示，禁用灰字 + `need_blank` tooltip）。
+- **配件区**：2 排 3 列，**一次只显示一个"当前标签"**——第1行 `[《 标签 》]`（《》在标签间循环切换），第2行 `[《 配件 》]`（《》切换当前标签配件）；文字居中、左右短按钮紧贴文字动态定位（边界钳制）；必选未选/冲突标红。
+- **底盘区**：竖直排布 `[↑]` 顶部对齐 + 底盘类型（physics 本地化）+ 底盘名称 + `[↓]`（位置随文字高度动态），↑/↓ 在底盘间循环（**修复原多底盘按钮重叠 bug**）。
+- **模型背景**：3D 载具模型渲染全屏背景，拖拽旋转/滚轮缩放仅中间区 (33,0)-(142,96) 响应。
+
+**内部重构**：
+- **类型化按钮**：废弃 `String name` + 字符串前缀/后缀解析分发（`handleButton`/`tagFromRowName`），改 `BtnAction` 枚举 + `DesignButton(action, delta, x,y,w,h)`，`handleButton` 用 `switch` 分发。
+- **统一坐标系**：全程屏幕像素 `px()/py()`，删除 `pose.scale(SCALE)` 混用；按钮/text/scissor 统一换算。
+- **Viewport 去重**：新增 `GuiViewport` 公共抽象基类（相机/包围盒/鼠标处理/渲染模板 `render()`），`ModelViewport`/`VehicleViewport` 只保留模型来源钩子（`canRender`/`bakedModel`/`beforeRender`/`renderModel`），各删约 120 行重复。
+- **缓存**：`currentTagParts/currentTagOptions/designParts/resolveCurrent/summaryLines` 变更时置脏懒重算，消除每帧 `partsForTag` 线性扫描。
+- **初始状态**：打开自动选中首个底盘（`init()` 内 `selectChassis(0)`），仅无底盘时回退工作台预览 + `choose_chassis` 提示。
+- **箭头字形**：短按钮上用 MC 字体画 `《》↑↓`（Unifont 含该字形），无新增纹理；仅用 `design_button_short.png`。
+
+**变更文件**：
+- 重写：`menu/client/DesignDeskScreen.java`
+- 新增：`menu/client/GuiViewport.java`（公共视口基类）
+- 重构：`menu/client/ModelViewport.java`、`menu/client/VehicleViewport.java`（改继承 `GuiViewport`）
+- 修改：`lang/zh_cn.json`、`lang/en_us.json`（新增 `haloomnimotive.physics.vehicle_wheel` → 轮式 / Wheeled）
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：无背景图 + 模型全屏背景；三面板布局；配件区《》切标签/配件；底盘区 ↑/↓ 循环；生成按钮可用/禁用态；模型仅中间区可拖拽旋转缩放。
+
+### 修正（同一天）：模型置底 + 底盘区双控制 + 扁平无纹理按钮
+
+**需求（用户反馈）**：① 展示的模型应在图层最下方；② 底盘区应与配件区同构——**两个控制**，一个切换底盘类型、一个切换底盘，文字上下排布而非左右；③ 按钮/文字**不套用贴图材质**，背景不单独加深。
+
+**改动**（`DesignDeskScreen`）：
+- **模型置底**：移除三个面板的半透明深色底（`PANEL_BG` fill），模型作为唯一底层背景，文字/按钮直接叠在模型上（`drawString` 自带阴影保证可读）。
+- **底盘区双控制**：新增 `BtnAction.CYCLE_TYPE`；`physicsTypes`（底盘去重的 physics 列表）+ `typeBases`（当前类型的底盘）+ `cycleType` 切换类型并重置到该类型首底盘。底盘列改为两个竖直控制 `[↑ 类型 ↓]` / `[↑ 底盘 ↓]`（`drawVerticalControl` 复用），各控 ↑ 顶对齐、↓ 随文字动态。
+- **扁平无纹理按钮**：移除 `design_button_short.png` blit 与 `SHORT_TEX` 常量，按钮改为 `gg.fill` 纯色平板（`BUTTON_FILL=0x80101010`）+ 箭头字形（`《》↑↓`），生成按钮文字同样扁平。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：模型作为纯背景（面板不再有深色底）；底盘列两个 ↑/↓ 控制分别切类型/底盘；按钮为扁平平板无贴图。
+
+### 修正②（同一天）：模型深度置底 + 底盘类型左置 + 文字区加宽 + 紧凑按钮 + 左右箭头
+
+**需求（用户反馈）**：① 模型仍遮挡按钮——需真正位于图层最下方；② 底盘区**底盘类型应位于底盘左侧**而非上方；③ 文字区加宽、不再自动换行；④ 配件区按钮上下排布更紧凑；⑤ `《》` 改为左右箭头 `←→`。
+
+**改动**：
+- **模型深度置底**（`GuiViewport`）：`RenderSystem.disableDepthTest()/enableDepthTest()` 包裹模型 `renderModel` + `endBatch`——模型原 z=50 落在 GUI 深度较前，深度测试开启时挡住后画的按钮/文字；关掉后模型不写深度，后绘 GUI 元素（painter 顺序）必然在上。
+- **底盘类型左置**（`DesignDeskScreen`）：底盘列改为**左右并排**两个竖直控制——左半栏 `[↑ 类型 ↓]`（`CYCLE_TYPE`）、右半栏 `[↑ 底盘 ↓]`（`CYCLE_CHASSIS`）；`drawVerticalControl(x0,x1,...)` 各自按半栏宽裁剪/折行，移除 `CHASSIS_CENTER_X` 与 `startY` 返回值。
+- **文字区加宽**：`INFO_X1` 33→50、`MODEL_X0` 33→50；摘要 5 行不再 `wrap()`，直接单行绘制（scissor 兜底裁剪）。
+- **紧凑按钮**：`PARTS_ROW1_Y` 99→100、`PARTS_ROW2_Y` 117→113（行距 9→4）。
+- **左右箭头**：`ARROW_LEFT/RIGHT` 由 `《》` 改 `←→`（↑↓ 不变，均走 Unifont）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：模型真正置底不遮按钮；底盘列类型在左/底盘在右；文字区单行显示；配件行更紧凑；配件行按钮为 ←→ 箭头。
+
+### 修正③（同一天）：底盘区文字竖排（一字一行）+ 模型默认缩放改小
+
+**需求（用户反馈）**：① 底盘区文字应**竖向排布（一字一换行）**；② 模型默认缩放改小一点。
+
+**改动**：
+- **竖排文字**（`DesignDeskScreen.drawVerticalControl`）：底盘类型/底盘名称按字符逐个逐行绘制（`for (char c : label...)`，每字符一行、水平居中），替代原先按半栏宽折行；`wrap()` 方法随之删除（已无使用）。
+- **模型默认缩放**（`GuiViewport.fitZoom`）：适配系数 `0.8f` → `0.6f`——模型更小、四周留白更多，更贴合"背景"观感。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：底盘列 "轮式" 显示为 轮/式 两行、"M12 疣猪号" 逐字竖排；模型默认更小。
+
+### 修正④（同一天）：模型相机深度修复（近小远大）+ 默认位置上移 + 缩放再调小
+
+**需求（用户反馈）**：① 模型相机奇怪，出现**近小远大**；② 模型默认位置上移；③ 默认缩放再改小。
+
+**根因（查证 MC 1.21.1 源码）**：主 GUI 投影为 `setOrtho(0, 缩放宽, 缩放高, 0, 1000, getGuiFarPlane())`，JOML `setOrtho` 的 z 映射使**更大的 z 对应更近的深度**——模型在 z=50 比 GUI 的 z=0 更靠前。此前用 `disableDepthTest` 修复"模型遮挡按钮"，但关闭深度测试后模型**自身面片不再按深度排序**，远面覆盖近面 → 呈现"近小远大"。
+
+**修复**（`GuiViewport`）：
+- **改回深度测试开启** + 渲染完 `RenderSystem.clearDepth(1.0)` + `clear(GL_DEPTH_BUFFER_BIT)`——模型自身面片正确排序（消除近小远大），清空深度后 GUI 面板/按钮/文字（后绘）必然通过绘制在上层（不再遮挡）。
+- **默认位置上移**：渲染中心 `centerY -= CENTER_Y_OFFSET(40)`（可见中央区比全画布中心高）。
+- **默认缩放再小**：`fitZoom` 系数 0.6 → 0.45。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：模型不再近小远大、面片排序正常；默认位置更高；默认更小；按钮/文字不被模型遮挡。
+
+### 修正⑤（同一天）：拖拽旋转方向翻转 + 切换改装类型时镜头聚焦配件骨骼
+
+**需求（用户反馈）**：① 鼠标拖动模型旋转的方向反了（鼠标向左模型应顺时针，竖直方向同理）；② 切换改装类型时**镜头应跟着移动**，达到「镜头-对应改装骨骼-旋转中心」对齐。
+
+**改动**：
+- **旋转方向**（`GuiViewport.mouseDragged`）：`rotY += dragX` → `rotY -= dragX`、`rotX += dragY` → `rotX -= dragY`（Y 取反使轨道感翻转，两个轴同步取反以保持自然）。
+- **镜头聚焦配件骨骼**：
+  - `GuiViewport`：新增 `orbitToBone(Vector3f)`——按骨骼相对 bbox 中心的方向计算 `rotY = atan2(dx,dz)`、`rotX = atan2(dy,√(dx²+dz²))`（pitch 钳 ±89°），**保持旋转中心在 bbox 中心、模型不位移，仅视角轨道旋转**使骨骼朝向镜头；`resetCamera()` 归零 pan（切底盘回到整车视角）。
+  - `VehicleViewport.focusTag(base, tag)`：按底盘 `AttachmentDef`（`bone` 单骨或 `wheelBones` 多骨，取非空骨）从烘焙模型取 `GeoBone.getModelPosition()` 求平均 → `orbitToBone`；无骨/未烘焙保持当前视角。
+  - `DesignDeskScreen.cycleTagLabel`：切换标签后调用 `vehicleViewport.focusTag(selectedBase(), currentTag())`。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：① 鼠标向左拖拽模型顺时针旋转、竖直方向对应用户预期；② 在配件区《→》切换标签（如 车轮→引擎→悬挂）时，视角轨道旋转到对应配件骨骼朝向镜头（模型不位移）。
+
+### 修正⑥（同一天）：轨道旋转总是转到车顶 → 骨骼位置空间不一致 + pitch 符号
+
+**问题（用户反馈）**：切换标签后视角**不论如何都旋转到车顶**，未对准对应骨骼。
+
+**根因（两处）**：
+1. **骨骼位置空间不一致**：`GeoBone.getModelPosition()` 返回的位置与 bbox（烘焙 cube 顶点、block 单位）不在同一坐标系，导致所有骨骼的 Y 相对 bbox 中心都偏大 → 一律朝上 → 车顶。
+2. **pitch 符号**：渲染变换 `scale(zoom,-zoom,zoom)` 在旋转之后取反 Y，屏幕 Y = `-zoom·y2`，因此骨骼在中心上方时需 `rotX = atan2(-dy, r)`（原为 `+dy`）。
+
+**修复**：
+- `VehicleViewport.focusTag`：改用 `boneCentroid(bone)`——按骨骼自身 cube 顶点（含子骨）求 **AABB 中心**，与 bbox 同一烘焙空间，位置一致。
+- `GuiViewport.orbitToBone`：`rotX = atan2(-dy, r)`（Y 取反修正 pitch 方向）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：切换标签应旋转到各自骨骼朝向镜头（车轮→轮组、引擎→引擎位、炮塔→炮塔），不再固定转到车顶。若个别标签仍偏，可能需针对该骨骼做偏移调整。
+
+### 修正⑦（同一天）：车轮聚焦取首个轮胎骨 + 无仰角钳制 + 旋转平滑过渡
+
+**需求（用户反馈）**：① 车轮聚焦改为**底盘 data 文件中出现的第一个轮胎骨骼**为旋转目标（非平均）；② 旋转**不能有仰角**——摄像头不应转到车下面；③ 旋转要有**平滑过渡**过程。
+
+**改动**：
+- **首个轮胎骨**（`VehicleViewport.focusTag`）：去掉多骨平均，改为单目标——`def.bone()` 单骨优先，否则取 `def.wheelBones()` 中**第一个非空值**（map 顺序随 JSON 文件顺序，即 data 文件中首个轮胎骨）。
+- **无仰角钳制**（`GuiViewport`）：新增 `MIN_PITCH=0`/`MAX_PITCH=89`，`clampPitch` 改钳制 `[0,89]`——`orbitToBone` 的目标 pitch 与 `mouseDragged` 的实时 pitch 都不再低于水平面（不会转到车下）。
+- **平滑旋转**（`GuiViewport`）：新增 `targetRotY/targetRotX/targetPanX/targetPanY` + `animating` 标志 + `tickAnimation()`——每渲染帧以指数因子 `ANIM_SMOOTH=0.12` 向目标插值（`Mth.rotLerp` 处理角度回绕，pan 线性趋近），接近目标后锁定；`mouseDragged` 手动拖拽取消动画；`resetCamera` 取消动画。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：切标签时视角**平滑**转到骨骼（不再瞬跳）；车轮聚焦到首个轮胎骨；相机不会转到车底（pitch ≥ 0）；拖拽也不能把相机拉到车下。
+
+### 修正⑧（同一天）：俯仰钳制方向反转 + 默认视角改车左前上方 + 无骨标签回默认
+
+**需求（用户反馈）**：① 俯仰钳制**处理反了**——现在没有俯角（相机应在车上方俯视，禁止的是仰角/转到车下）；② 当前默认视角是"车右后下方"，应改为"**车左前上方**"；③ 切到**找不到骨骼**的标签时视角旋转回默认角度。
+
+**改动**（`GuiViewport`）：
+- **钳制反转**：`MIN_PITCH` 0→**-89**、`MAX_PITCH` 89→**0**——`clampPitch` 现钳制 `[-89, 0]`：负 pitch 为车上方俯视（俯角，正常），正 pitch 为车下方仰视（禁止），拖拽与 `orbitToBone` 目标均受此约束。
+- **默认视角**：`DEFAULT_ROTX` 15→**-15**（由车下方改为车上方）、`DEFAULT_ROTY` 35→**215**（右后→左前，绕 Y 转 180°），初始字段改用常量；新增 `orbitToDefault()` 平滑回默认视角。
+- **无骨标签**（`VehicleViewport.focusTag`）：`targetName == null` 时调用 `orbitToDefault()`（此前是保持当前视角）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：默认视角为车左前上方俯视；相机/拖拽不会到车下方（保留俯角、禁仰角）；切到无骨骼标签（如 `car engine`/`suspension`）时视角平滑回默认角度。
+
+### 2026-09-02 — 信息区改为 8 行详细属性
+
+**需求（用户）**：文字信息区按给定格式展示 8 行——底盘、引擎（含燃料）、极速、0-100 加速、重量、可靠性、生命值、跨越高度。
+
+**格式**（`DesignDeskScreen.buildSummaryLines`）：
+- 底盘：`M12 疣猪号 底盘`
+- 引擎：`{引擎名} {燃料} 引擎`（无引擎时仅"无"）
+- 极速：`极速 120km/h`（引擎不定极速时仍"机密"）
+- 0-100：`0-100km/h 5s`（不可达时 `-`）
+- 重量：`重量 2345kg`
+- 可靠性：`可靠性 50%`
+- 生命值：`生命值 100`
+- 跨越高度：`跨越高度 2格`
+
+**实现**：
+- 新增 `timeToSpeedKmh(phases, targetKmh)`：按引擎加速曲线分段平均加速度积分（km/h 速度、m/s² 加速度，÷3.6 换算），返回 0-100 秒数或 -1（不可达）。
+- 引擎行追加燃料：`haloomnimotive.fuel.{fuel}` 本地化（gasoline→汽油 / diesel→柴油 / electric→电动）。
+- 新增翻译键：`design.accel`（0-100km/h）、`design.health`（生命值）、`design.climb`（跨越高度）、`design.unit_block`（格）、`fuel.*`；单位 km/h/kg/%/s 直接硬编码。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：信息区 8 行按格式显示；选装 carengine_v8 时 0-100 ≈ 5s；燃料显示"汽油"；生命值/跨越高度正确。
+
+### 修正（同一天）：跨越高度未知时显示"机密"
+
+**需求（用户）**：跨越高度未定义（未装轮胎等）时应显示"机密"，而非默认值。
+
+**背景**：`PackManager.resolve` 在无轮胎时会把 `overcomingHeights` 回退为 `2.0`（原 `STEP_HEIGHT`），光看解析值无法判断是否真实定义。
+
+**实现**（`DesignDeskScreen.buildSummaryLines`）：跨越高度行改为检查 `resolved.equippedParts()` 中是否存在定义 `overcomingHeights() > 0` 的已装配配件（即轮胎）；无则显示"跨越高度 机密"（不带"格"单位），有则显示 `跨越高度 X格`。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：车轮标签为空时显示"跨越高度 机密"；装轮胎后显示"跨越高度 2格"。
+
+### 2026-09-02 — 信息区黄色缺失提示 + 生成按钮移配件区上方且不可生成时隐藏
+
+**需求（用户）**：① 文字区**最后一行用黄色**显示缺失必要配件（如"缺失必要配件：引擎"）；② 生成设计按钮放在**配件类型正上方**；③ **可以生成设计前按钮隐藏**。
+
+**改动**（`DesignDeskScreen`）：
+- **黄色缺失行**：`missingRequiredText()`——遍历 `selection`，收集 `nonessential=false` 且未选（空串）的标签本地化名，以顿号连接；`drawInfoArea` 在摘要 8 行后追加该行（`TEXT_YELLOW=0xFFFFFF55`），无缺失则不显示。新增翻译键 `design.missing`（"缺失必要配件："/"Missing required part: "）。
+- **生成按钮移位**：`drawGenerateButton` 改为以 `PARTS_CENTER_X` 居中、`GEN_Y=88`（配件区 y[97,128) 正上方），移除旧的 `INFO_CENTER_X`。
+- **禁用隐藏**：`generateEnabled()` 为假（缺配件/冲突/无空白蓝图/非创造）时**不绘制也不注册按钮**（不再灰显）；删除 `need_blank` tooltip 与 `hoverGenerate`、`TEXT_GREY` 常量。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：未选引擎时文字区最后显示黄色"缺失必要配件：引擎"；生成按钮在配件区上方；设计不完整/无空白蓝图时按钮不出现，完整且有空白蓝图/创造时出现。
+
+### 2026-09-02 — 手持蓝图才能打开设计台 + 读取已写蓝图设计
+
+**需求（用户）**：① 玩家**手持蓝图**才能打开设计台 GUI；② 手持的是**已写蓝图**时读取其设计到设计台；③ 未手持蓝图时物品栏上方提示"**需要蓝图**"（不打开 GUI）。
+
+**改动**：
+- **方块交互**（`DesignDeskBlock.useWithoutItem`）：服务端检查主/副手持物是否为 `blue_print`——是则 `player.openMenu`；否则 `PacketDistributor.sendToPlayer` 发送 `DesignDeskHintPayload` 并消耗交互（不打开）。
+- **新 payload** `DesignDeskHintPayload`（server→client，`design_desk_hint`）：客户端 `mc.gui.setOverlayMessage("haloomnimotive.design.need_blueprint")` 物品栏上方提示；`HaloOmniMotive.registerPayloads` 注册 `playToClient`。
+- **读取蓝图设计**（`DesignDeskScreen.loadBlueprintDesign`）：`init()` 首次打开时（`blueprintLoaded` 标志防 resize 重复加载）读手持蓝图——空白蓝图则空设计；已写蓝图则按 `{vehicle, parts}` 切换物理类型→底盘→按 partType+id 匹配 tag 填入 `selection`，`markDataDirty` + `vehicleViewport.updateParts`。
+- **翻译键**：`haloomnimotive.design.need_blueprint` → "需要蓝图"/"Need a blueprint"。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：空手右键设计台 → 物品栏上方"需要蓝图"且不打开；手持空白蓝图右键 → 打开空设计；手持已写蓝图右键 → 打开并载入该蓝图的设计（底盘+改装）。
+
+### 修正（同一天）：占位符方块绕过蓝图检查 + 生成覆写手持蓝图 + 黄色提示换行
+
+**需求（用户反馈）**：① 空手互动**占位符方块**仍能打开 GUI；② 生成设计应**覆写玩家手上的蓝图**而非新建；③ 黄色缺失提示需**自动换行**。
+
+**改动**：
+- **占位符转发**（`CollisionFillerBlock` → `MultiBlockHorizontalBlock`）：填充方块不再直接 `openMenu`（绕过蓝图检查），改为 `machine.useMachine(...)`——新增 `MultiBlockHorizontalBlock.useMachine` public 包装（`protected useWithoutItem` 跨包兄弟类实例不可直接调用），委托主方块的 `useWithoutItem`，蓝图检查对任意格点击生效。
+- **生成覆写手持蓝图**（`GenerateBlueprintPayload`）：删除"消耗空白蓝图 + 发放新蓝图"（含 `giveWritten`/`ItemEntity`），改为直接对玩家主手（否则副手）的蓝图 `BlueprintItem.bindDesign(held, ...)` 原地覆写。
+- **黄色提示换行**（`DesignDeskScreen.drawInfoArea`）：缺失必要配件行用 `wrap()` 按列宽自动换行（重新补回丢失的 `wrap` 方法）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：空手点占位符方块也提示"需要蓝图"；生成设计后手持蓝图被覆写（含已写蓝图重新生成场景）；缺失配件较多时黄色提示多行显示。
+
+### 2026-09-02 — 创造标签页（图标车钥匙、模组名标题）
+
+**需求（用户）**：创建创造标签页，图标用车钥匙，标题为模组名字；本地化中文名"光环全向驱动"。
+
+**实现**（`HaloOmniMotive`）：
+- 新增 `CREATIVE_TABS` DeferredRegister（`Registries.CREATIVE_MODE_TAB`）+ `CREATIVE_TAB`：标题 `itemGroup.haloomnimotive`、图标 `CAR_KEY`、内容含车钥匙 / 蓝图 / 设计台方块 / 车床方块（无物品的填充方块不入）。
+- 构造器注册 `CREATIVE_TABS`。
+- 本地化：`itemGroup.haloomnimotive` → zh `光环全向驱动` / en `Halo OmniMotive`。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：创造模式物品栏出现"光环全向驱动"标签页（中文客户端），图标为车钥匙，内含车钥匙/蓝图/设计台/车床。
+
+### 2026-09-02 — M12 乘客座位功能（数据驱动多座乘车）
+
+**需求（用户）**：实现 m12 data（`m12.json`）中新增的 `passenger` 乘客座位数组；并把代码同步到相关 docs。
+
+**数据**（`packs/default_vehicle/data/base/m12.json`）：
+- 新增 `passenger` 座位数组：① 司机座 `position [0.5,0.9,0]` + `"is driver":true`（首位上车者坐此座 = 操控者）；② 副驾 `[-0.5,0.9,0]`；③ 尾部座位 `[0,0.9,-1]`（`incompatible:["vertical turret","extra seats"]`，装炮塔/额外座位时该座失效）。
+- **修正尾部多余逗号**：座位数组最后一个对象后有 `},` 尾逗号（非法 JSON），Gson 严格解析会抛错导致整个 m12 base 加载失败（车变占位符）——已删除。
+
+**代码**：
+- 新增 `pack/model/SeatDef.java`（记录：本地 x/y/z 偏移 + `is driver` + `incompatible` 标签列表；`DRIVER_DEFAULT` 为无 `passenger` 数据底盘的旧单驾驶座回退）。
+- `BaseVehicleData` 增加 `List<SeatDef> seats` 字段（无数据为空列表）。
+- `PackManager.parseBaseFile` 解析 `passenger` 数组并入 `BaseVehicleData`。
+- `VehicleWheelEntity`：
+  - 移除写死的单驾驶座（`cabinSeatHeight()`、固定 `Vec3(0.5,0.9,0)`）与"仅空车 1 人可上"。
+  - `availableSeats()`：按底盘 `seats` 过滤——座位的 `incompatible` 命中已装配配件 tag 则该座失效（equippedTags 取 `ResolvedVehicle.equippedParts()` 各配件 `tag()`）；空/缺省回退单驾驶座。
+  - `canAddPassenger`：`hasPhysics && instanceof Player && hasFreeSeat()`（座位容量内）。
+  - `interact`：上车条件由 `getPassengers().isEmpty()` 改为 `hasFreeSeat()`——空车首人坐司机座（index 0 = 操控者），后续骑手依次坐后续座位。
+  - `getPassengerAttachmentPoint`：按 `getPassengers().indexOf(entity)` 落座到对应座位（与 MC 1.21.1 原版 `getDefaultPassengerAttachmentPoint` 的 indexOf 座位分配一致）。
+  - 司机离座后乘客**不自动接管**——座位按乘客身份绑定（SEATS 映射，非列表索引），剩余乘客保持原位（该行为随后修正为"按 X 换座"，见下方修正条目）。
+  - Shift 下车屏蔽保持全员——司机防误下，乘客同样只能经长按 J 下车（用户选择）。
+- `HaloOmniMotiveClient`：抽出 `updateDismountHold(mc)`；`onClientTick` 的非司机乘客分支也调用它——乘客长按 J 也能下车（HUD/跟随镜头仍仅司机可见）。
+
+**docs 同步**：`m12datasample.md`（base 数据规范补 `passenger` 段含注释）、`design.md` §4（base 字段补 `passenger` 说明）、`architecture.md` §4.2（base 文件树补"座位(passenger)"）、本 devlog。另把修正后的 `m12.json` 同步到 `run/config` 的包副本（否则运行期旧磁盘副本覆盖新数据）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：① `/haloomi test` 空车右键 = 司机（驾驶位 0.5,0.9,0）；② 第二/三玩家右键上车分别坐副驾/尾部座（位置正确、随车转向）；③ 乘客长按 J 3 秒下车；④ 司机长按 J 下车后剩余乘客保持原座（不自动接管）；⑤ 载满 3 人时他人无法再上车；⑥ （未来）装 vertical turret/extra seats 配件后尾部座自动失效。
+
+### 修正（同一天）：取消自动接管 + X 键换座位
+
+**需求（用户反馈）**：① **不应有自动接管**——司机离座后剩余乘客保持原位，不顶替司机座/获得操控；② 玩家按 **X** 可换座位到**空闲座位**。
+
+**改动**（`VehicleWheelEntity`）：
+- **座位改按乘客身份绑定**，不再按乘客列表索引：新增同步字段 `SEATS`（`EntityDataAccessor<CompoundTag>`，可用座位索引 → 乘客 UUID，服务端权威、自动同步客户端）。
+  - `addPassenger`（服务端）：新骑手绑定到最低空闲座位（空车首位 = 司机座）。
+  - `removePassenger`（服务端）：下车时清除该骑手座位绑定（残留绑定按"无匹配乘客"视为空闲，自愈）。
+  - `seatIndexOf` / `passengerAt` / `firstFreeSeat` / `setSeatBinding` / `clearSeatBinding` 座位映射辅助。
+- `getPassengerAttachmentPoint` 改按骑手绑定座位取位置（不再 `indexOf`）——司机离座后乘客列表被原版压缩，但绑定保留 → 乘客**不**前移、**不**接管。
+- `getControllingPassenger` 改返回**坐在司机座**的骑手（按座位定义 `driver()` 找）；司机座无人时返回 null → 无人驾驶（乘客不自动接管）。
+- 新增 `switchToNextFreeSeat(rider)`（服务端，X 键）：从当前座位向后循环找下一个空闲座位换座（司机座空闲时乘客可换入 = 主动接管驾驶；司机换到乘客座则交权）。无其他空闲座位则不动。
+- 新 payload `network/SwitchSeatPayload`（playToServer，`switch_seat`，`HaloOmniMotive.registerPayloads` 注册）；客户端新增键位 `key.haloomnimotive.switch_seat`（X，`HaloOmniMotiveClient` 注册 + `onClientTick` `consumeClick` 发送，司机/乘客皆可）。本地化：zh `换座位（X）` / en `Switch Seat (X)`。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：① 司机长按 J 下车后，剩余乘客**保持原座**且车辆无人驾驶（不自动接管）；② 乘客按 X → 换到下一个空闲座位；司机座空闲时乘客按 X 可坐进驾驶座并接管；③ 满座时按 X 无效；④ 两人同乘时 A 下车不影响 B 位置；⑤ 空车首位上车仍是司机。
+
+### 补充（同一天）：司机按 X 也可换座 + 座位绑定服务端自愈
+
+**需求（用户）**：司机按 X 也应该能切换座位。
+
+**说明**：X 换座对司机/乘客本就生效——客户端 `onClientTick` 的 X 处理在司机/乘客分支之前（`HaloOmniMotiveClient`），服务端 `switchToNextFreeSeat` 对任何骑手生效（`VehicleWheelEntity`）。司机按 X 会换到下一个空闲座位（离开驾驶座即交权）；再按可循环回驾驶座。
+
+**健壮性补充**：新增 `reconcileSeatBindings()`（服务端每 tick）——把 SEATS 映射与乘客表对齐：清除无匹配乘客的残留绑定、给无绑定骑手补绑最低空闲座。修复"载具带骑手重载/绑定丢失"后司机无座可驾、X 失效的问题（正常流程下为 no-op）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：司机在车上按 X 也会换到空闲座位（含换回驾驶座）。
+
+### 2026-09-02 — 座位 Prerequisites + yaw min/max（视线钳制）+ data 键全小写
+
+**需求（用户）**：① 实现 `Prerequisites`（前置条件）功能；② 实现 `yaw max/min`（其中 max < min 表示"后半圈"反向区间）；③ 统一 data 文件元素命名——**不应出现大写**。
+
+**数据**（`m12.json` passenger 数组新增第 4 个座位）：
+- `prerequisites:["rear bumper"]`——该座（尾部搭车位 `[0,0,-3]`）**必须装配后保险杠才可用**。
+- `"yaw min":90, "yaw max":-90`——骑手视线钳在车尾方向的后半圈内（可转头但不能看穿车头方向）；max<min 表示区间反向经 ±180，即只允许"后半圈"。
+
+**代码**：
+- `SeatDef` 扩展 `prerequisites`（List<String>）+ `yawMin`/`yawMax`（Double，可空）；新增 `hasYawRange()`、`allowsYaw()`、`clampYaw()`——`yawMin<=yawMax` 为普通闭区间，`yawMax<yawMin` 为反向弧（经 ±180 seam，钳到更近边界）。
+- `PackManager`：`passenger` 解析补 `prerequisites`、`yaw min`、`yaw max`。
+- `VehicleWheelEntity`：
+  - `availableSeats` 过滤加**前置条件**：座位可用需 `incompatible` 未命中 **且** `prerequisites` 全部装配。
+  - 抽出 `riderSeat(rider)`；新增 `seatRestrictsYaw`/`clampRiderYaw` 公开方法。
+  - 服务端每 tick `clampRiderYaws()`：把受约束座位骑手的 `yRot` 钳进区间（远端玩家看到一致朝向）。
+  - 客户端 `HaloOmniMotiveClient`：非司机乘客若座位限制 yaw，`onClientTick` 里钳制本地视线（两端一致，无对抗）。
+- **键名统一全小写**（数据 + 解析 + 规格文档）：`Engine efficiency`→`engine efficiency`、`Maximum lateral g`→`maximum lateral g`、`Overcoming heights`→`overcoming heights`、`Acceleration phase`→`acceleration phase`。包数据（9 个文件）已改并同步 `run/config` 副本；`design.md` §1 命名表新增"内容包数据键全小写"约定。历史 devlog 条目仍保留旧名（记录当时的实现）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：① 无后保险杠时尾部搭车位不载人（载客上限 3），设计/装配含 `rear bumper` 后可上第 4 人；② 尾部搭车位骑手视线钳在后半圈（`yaw min:90 / yaw max:-90`，可朝车尾转头但不能看穿车头）；③ 引擎/轮胎属性不受键名小写影响（极速/抓地/爬坡同前）。
+
+### 2026-09-02 — Advanced first-person（第一人称绑车 + 随车倾斜）
+
+**需求（用户）**：第一人称应"不再是自己视角"，而是把镜头绑到载具的对应位置并**随载具倾斜**。按座位配置：驾驶位绑定到 `base` 骨偏移 `[0.5, 1.5, 0.3]`；仅用事件实现（不加 Mixin）。
+
+**数据**（`m12.json` 司机座新增）：
+```json
+"is driver":true,
+"use advanced first-person":true,
+"advanced first-person offset":{"position":[0.5, 1.5, 0.3], "bone":"base"}
+```
+- `use advanced first-person`（bool，可选）：该座开启 advanced first-person。
+- `advanced first-person offset`：`position` 为该座第一人称镜头相对指定骨（本例 `base` 根骨，pivot 在载具原点）的本地偏移（格），`bone` 标记参照骨。
+
+**代码**：
+- `SeatDef` 增加 `advancedFirstPerson` + `cameraOffset`（`@Nullable Vec3`，来自 `advanced first-person offset.position`），`hasAdvancedFirstPerson()`；保留 yaw 钳制辅助方法。
+- `PackManager` 解析 `use advanced first-person` 与 `advanced first-person offset.position`。
+- `VehicleWheelEntity`：新增 `firstPersonCameraAnchor(rider)`——把座位相机偏移按载具 yaw 转到世界（与座位同局部系），返回锚点世界坐标（座未启用 → null）。
+- `HaloOmniMotiveClient`：
+  - `applyFirstPersonAnchor(vehicle, mc)`（`onClientTick` 司机/乘客两分支都调）：第一人称且座位启用时，把本地玩家脚位钉到"锚点 − 眼高"并同步 `xo/yo/zo`（避免 partial-tick 在座位与锚点间插值抖动）→ 原版 `Camera.setup` 据此把第一人称眼位放在车体锚点（第三人称不动，身体仍在座位）。
+  - `onComputeCameraAngles`：第一人称骑手（司机/乘客）随车体倾斜——`FP_TILT_PITCH`（默认 -1，车头上扬 → 视线朝上）+ `FP_TILT_ROLL`（默认 +1，侧倾 → 镜头侧滚）乘载具 `getPitch/getRoll` 加到相机 pitch/roll；司机损伤 kick 逻辑保留（仅司机）。
+  - 注：M12 司机座锚点 [0.5,1.5,0.3] 中 z=0.3 相对 base 为前向偏移，x=+0.5 落在模型左侧（驾驶侧，与座位一致）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：① 司机第一人称：视野锚在车体 FP offset（`m12.json` 现为 [0.3,2.0,0.3]），转弯/起伏时镜头随车体俯仰滚转倾斜；② 副驾/后排座位（未启用 advanced）第一人称不受影响（仅随车倾斜）；③ 若倾斜方向反了：翻转 `HaloOmniMotiveClient.FP_TILT_PITCH` / `FP_TILT_ROLL` 符号。
+
+### 2026-09-02 — Advanced third-person（第三人称背面追尾相机：anchor 旋转中心 + distance 距离）
+
+**需求（用户）**：第三人称也要 advanced 相机——**以 anchor 为锚点作为旋转中心，distance 为旋转中心到相机的距离，只影响第三人称背面视角**。
+
+**数据**（`m12.json` 司机座追加）：
+```json
+"advanced third-person":true,
+"advanced third-person offset":{"anchor":[0, 2, 0], "distance":4, "bone":"base"}
+```
+（司机座 FP offset 亦改为 `[0.3, 2.0, 0.3]`。）
+
+**实现思路（无 Mixin）**：MC 的第三人称背面（detached back）相机**本来就以"本地角色眼睛"为旋转中心**、沿视线向后退 `zoom` 格。因此把 anchor 落成角色的眼睛位置即实现"anchor 旋转中心 + distance 距离"：
+- `SeatDef` 增加 `advancedThirdPerson` + `thirdPersonAnchor`（`advanced third-person offset.anchor` 局部点）+ `thirdPersonDistance`（`distance`，缺省 4）；`hasAdvancedThirdPerson()`。
+- `PackManager` 解析 `advanced third-person` / `advanced third-person offset`。
+- `VehicleWheelEntity`：`thirdPersonCameraAnchor(rider)`（anchor 局部→世界，随载具 yaw 旋转）、`thirdPersonCameraDistance(rider)`（未启用返回 -1）。
+- `HaloOmniMotiveClient`：
+  - `applyAdvancedCameraAnchor`（原 `applyFirstPersonAnchor` 泛化）：`FIRST_PERSON` 用 FP offset；`THIRD_PERSON_BACK` 用 TP anchor——把本地角色脚位设为"anchor−眼高"（每次 tick 后、渲染前），anchor 即成为背面相机的旋转中心；**第三人称正面/镜像不受影响**。
+  - 新增 `onDetachedCameraDistance`（`CalculateDetachedCameraDistanceEvent`）：`THIRD_PERSON_BACK` 且座位启用 advanced third-person 时，把退后距离设为 `distance`（除以实体缩放系数以抵消其倍率）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：① 司机第三人称背面视角绕车体 anchor [0,2,0] 转动、相机距中心 4 格；转向时相机跟着车转；② 第三人称正面视角与副驾/后排第三人称不受影响；③ 若角色在车内的观感位置不对（anchor 是旋转中心=角色眼睛），调 `anchor`（如 [0.5, 2.6, 0] 对准座位眼位）。
+
+### 修正（同一天）：advanced third-person 改用 Camera Mixin + 镜头随车倾斜
+
+**需求（用户）**：走 Mixin；第三视角（追尾）也应**随车体倾斜**。上一条"移角色到 anchor + detached 距离事件"的实现作废（它会让角色离开座位）。
+
+**改动**：
+- **Mixin 基建**：`build.gradle` 加 `compileOnly org.spongepowered:mixin:0.8.7`（仅编译注解，**不加 annotationProcessor**——NeoForge dev/运行时都 Mojmap，无需 refmap，其 AP 只认 MCP/notch 映射会报错）；`src/main/templates/META-INF/neoforge.mods.toml` 取消注释 `[[mixins]] config="${mod_id}.mixins.json"`；新增资源 `haloomnimotive.mixins.json`（`package com.cmhh.haloomnimotive.mixin`，`client:["CameraMixin"]`，无 refmap）。
+- 新增 `mixin/CameraMixin.java`：`@Mixin(Camera.class)`，对 `setup` **TAIL** 注入——仅当 `detached && !thirdPersonReverse`（第三人称背面）、相机实体是本地玩家且骑着启用 advanced third-person 的 vehicle 座位时：
+  1. 读取 MC 已定的 yaw/pitch/roll（含 ComputeCameraAngles 事件/kick 结果）；
+  2. 随车倾斜：`pitch += TP_TILT_PITCH × getPitch`（默认 -1，车头上扬→镜头朝上）、`roll += TP_TILT_ROLL × getRoll`（默认 +1，侧倾→镜头侧滚）——**视角随载具倾斜**；
+  3. `setRotation` 后 `setPosition(anchor 世界点)` 再 `move(-distance)`——相机位于"以 anchor 为旋转中心、距 distance 格"并看向 anchor 方向（anchor 居中）；角色**保持坐原座位**。
+- **客户端回退**（`HaloOmniMotiveClient`）：删除 TP 的"移角色眼位到 anchor"与 `onDetachedCameraDistance` 事件——第三人称交给 Mixin；`applyAdvancedCameraAnchor` 还原为仅第一人称（仍无 Mixin，移本地角色眼位到 FP offset）。第一人称倾斜不变（`onComputeCameraAngles` 事件）。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**（Camera.setup/字段按 21.1.x Mojmap 名匹配；若运行期 `InvalidInjectionException` 或签名不匹配会响亮报错便于排查）。**待游戏内验证**：① 司机第三人称背面 = 相机绕 anchor [0,2,0]、距离 4 格，转向/起伏/过弯时镜头随车俯仰滚转倾斜；角色仍坐在驾驶位；② 第三人称正面/其它座位不受影响；③ 倾斜方向反了就翻 `CameraMixin.TP_TILT_PITCH`/`TP_TILT_ROLL`（与第一人称 `FP_TILT_*` 同步）；④ 若想让角色更居中，把 `anchor` 调近座位眼位（如 [0.5,2.6,0]）。
+
+### 修正（同一天）：第三人称追尾相机视角抽搐
+
+**反馈（用户）**：视角抽搐（抖动）。
+
+**根因**：mixin 每帧用载具**每 tick 的离散位置/朝向**重放锚点——两次 tick 之间锚点不动，而车模/角色按 partialTick 平滑插值，相机固定、车在动 → 每 tick 一跳 = 抽搐。
+
+**修复**（`VehicleWheelEntity.thirdPersonCameraAnchor`）：改为用渲染 partialTick 对载具位置/yaw 插值——`px = lerp(partial, xo, getX())`（xo/yo/zo 由 `ClientLevel.tickNonPassenger/tickPassenger` 每 tick 前 `setOldPosAndRot` 维护）、`yaw = rotLerp(partial, yRotO, getYRot())`，锚点随插值后的车体连续移动；mixin 调用传 `partialTick`。第一人称锚点走角色自身 xo→x 平滑，不受影响。
+
+**验证**：`./gradlew.bat build` → **BUILD SUCCESSFUL**。**待游戏内验证**：第三人称追尾视角随车体连续（不再 20Hz 抽搐）。
+
+### 2026-09-02 — 新增 docs/GUIDE.md 新手全面指南
+
+**需求（用户）**：在 docs 中产出一份全面指导，让新手能详细了解项目任何部分。
+
+**内容**（`docs/GUIDE.md`）：技术栈与 NeoForge 概念（够用版）→ 目录逐层讲解（Java 包/资源/内置内容包）→ 主数据流（JSON→PackManager→ResolvedVehicle→设计台/车床/车钥匙/实体驾驶）→ 底盘/配件/座位 JSON 字段速查与命名铁律 → `VehicleWheelEntity` 内部（外观/同步/骑乘座位/物理/客户端视觉）→ 方块与 GUI（多格结构、设计台、车床）→ 命令/网络 payload/键位与 HUD → 常见修改速查（加车/调手感/改座位相机）→ 文档地图 → 构建运行 → 术语表。已接入 `docs/README.md` 导航（建议阅读顺序第 1 位）。
+
+**验证**：纯文档，无需构建。

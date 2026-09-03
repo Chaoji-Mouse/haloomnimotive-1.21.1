@@ -5,7 +5,9 @@ import com.cmhh.haloomnimotive.block.entity.client.LatheRenderer;
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
 import com.cmhh.haloomnimotive.entity.client.VehicleWheelRenderer;
 import com.cmhh.haloomnimotive.menu.client.DesignDeskScreen;
+import com.cmhh.haloomnimotive.menu.client.LatheScreen;
 import com.cmhh.haloomnimotive.network.DismountVehiclePayload;
+import com.cmhh.haloomnimotive.network.SwitchSeatPayload;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -24,6 +26,7 @@ import net.minecraft.server.packs.repository.BuiltInPackSource;
 import net.minecraft.server.packs.repository.Pack;
 import net.minecraft.server.packs.repository.PackSource;
 import net.minecraft.util.Mth;
+import net.minecraft.world.phys.Vec3;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -114,9 +117,10 @@ public class HaloOmniMotiveClient {
         HaloOmniMotive.LOGGER.info("MINECRAFT NAME >> {}", Minecraft.getInstance().getUser().getName());
     }
 
-    // Register the design desk GUI screen (RegisterMenuScreensEvent is a MOD-bus event).
+    // Register the design desk + lathe GUI screens (RegisterMenuScreensEvent is a MOD-bus event).
     private static void onRegisterMenuScreens(RegisterMenuScreensEvent event) {
         event.register(HaloOmniMotive.DESIGN_DESK_MENU.get(), DesignDeskScreen::new);
+        event.register(HaloOmniMotive.LATHE_MENU.get(), LatheScreen::new);
     }
 
     // Speed HUD while driving a vehicle_wheel: bottom-right gauge (32px frame per speed step, frame 0-56
@@ -161,7 +165,7 @@ public class HaloOmniMotiveClient {
         }
 
         double speedKmh = vehicle.getDisplaySpeed() * 3.6;
-        int frame = (int) Math.round(Mth.clamp(speedKmh / VehicleWheelEntity.getMaxSpeedKmh() * 56.0, 0, 56));
+        int frame = (int) Math.round(Mth.clamp(speedKmh / vehicle.getMaxSpeedKmh() * 56.0, 0, 56));
         ResourceLocation tex = ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/" + frame + ".png");
         int gFrame = (int) Math.round(Mth.clamp(-vehicle.getDisplayLatG() / 2.0 * 6.0, -6, 6));
         ResourceLocation gTex = ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/g" + gFrame + ".png");
@@ -224,7 +228,7 @@ public class HaloOmniMotiveClient {
 
         // Speed number centered on the dial; above 80% of max speed it flashes red/white every 2 ticks.
         int color = 0xFFFFFFFF;
-        if (speedKmh >= VehicleWheelEntity.getMaxSpeedKmh() * 0.8 && (mc.level.getGameTime() / 2 & 1) == 0) {
+        if (speedKmh >= vehicle.getMaxSpeedKmh() * 0.8 && (mc.level.getGameTime() / 2 & 1) == 0) {
             color = 0xFFFF3030;
         }
         String text = String.valueOf((int) Math.round(speedKmh));
@@ -236,6 +240,14 @@ public class HaloOmniMotiveClient {
     private static boolean cameraWasFollowing; // whether the velocity-follow was active last tick
     private static KeyMapping dismountKey;     // hold J for 3s to dismount
     private static int dismountHoldTicks;
+    private static KeyMapping switchSeatKey;   // press X to move to the next free seat
+
+    // First-person tilt of a rider's view with the vehicle (advanced first-person): the camera banks
+    // with the vehicle's visual roll and pitches with its visual pitch. Positive visualPitch = nose up
+    // (so the view tilts up = -pitch on the down-positive camera xRot); visualRoll = lean (view banks).
+    // Flip the sign constant if the corresponding direction feels inverted in-game.
+    private static final float FP_TILT_PITCH = -1.0f;
+    private static final float FP_TILT_ROLL = 1.0f;
 
     @SubscribeEvent
     static void onRegisterKeyMappings(RegisterKeyMappingsEvent event) {
@@ -248,6 +260,8 @@ public class HaloOmniMotiveClient {
             return;
         dismountKey = new KeyMapping("key.haloomnimotive.dismount", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_J, "key.categories.movement");
         event.register(dismountKey);
+        switchSeatKey = new KeyMapping("key.haloomnimotive.switch_seat", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_X, "key.categories.movement");
+        event.register(switchSeatKey);
     }
 
     // The driver's camera follows the vehicle's velocity direction above 15 km/h. The mouse input
@@ -265,11 +279,57 @@ public class HaloOmniMotiveClient {
             dismountHoldTicks = 0;
             return;
         }
+        // X: move to the next free seat (driver and passengers alike - e.g. a passenger takes over the
+        // driver seat after the driver left). The server re-binds and syncs the new seating.
+        if (switchSeatKey != null && switchSeatKey.consumeClick()) {
+            PacketDistributor.sendToServer(new SwitchSeatPayload());
+        }
         if (vehicle.getControllingPassenger() != mc.player) {
-            dismountHoldTicks = 0;
+            // A passenger (Shift-dismount is blocked for every rider) still holds J to get out; it
+            // just doesn't see the HUD / follow-camera (those belong to the driver).
+            updateDismountHold(mc);
+            // A yaw-constrained seat (e.g. a rear hitch) only lets the rider look within its arc; clamp
+            // the local view here so it never points through the vehicle. The server clamps too.
+            if (vehicle.seatRestrictsYaw(mc.player)) {
+                mc.player.setYRot(vehicle.clampRiderYaw(mc.player, mc.player.getYRot()));
+            }
+            applyAdvancedCameraAnchor(vehicle, mc);
             return;
         }
-        // Hold J for 3 seconds to dismount (Shift is blocked by VehicleWheelEntity.removePassenger).
+        updateDismountHold(mc);
+        boolean following = vehicle.getDisplaySpeed() > 15.0 / 3.6; // below 15 km/h the camera is free
+        if (following && !cameraWasFollowing) {
+            vehicle.resetDriverCamera(); // avoid a stale-baseline jump when the follow starts
+        }
+        cameraWasFollowing = following;
+        if (following) {
+            mc.player.setYRot(vehicle.updateDriverCamera(mc.player.getYRot(), mc.player.getXRot()));
+        }
+        applyAdvancedCameraAnchor(vehicle, mc);
+    }
+
+    // Advanced first-person camera anchor (no mixin): Camera.setup derives the first-person position from
+    // the local player's eye each frame, so set the player's feet to put that eye exactly on the seat's
+    // "advanced first-person offset" anchor; vanilla's xo->x partial-tick lerp then smooths between
+    // consecutive anchors as the vehicle moves (positionRider re-seats the player mid-tick, but no frame
+    // ever renders it - we override after the tick, before the frame). The view tilts with the vehicle in
+    // onComputeCameraAngles. Third person is handled by the Camera mixin's advanced chase cam instead.
+    private static void applyAdvancedCameraAnchor(VehicleWheelEntity vehicle, Minecraft mc) {
+        if (!mc.options.getCameraType().isFirstPerson()) {
+            return;
+        }
+        Vec3 eye = vehicle.firstPersonCameraAnchor(mc.player);
+        if (eye == null) {
+            return;
+        }
+        double feetY = eye.y - mc.player.getEyeHeight();
+        mc.player.setPos(eye.x, feetY, eye.z);
+    }
+
+    // Hold J for 3 seconds to dismount (Shift-dismount is blocked by VehicleWheelEntity.removePassenger
+    // for every rider). Runs for the driver AND any passenger, since passengers can't get out any
+    // other way.
+    private static void updateDismountHold(Minecraft mc) {
         if (dismountKey != null && dismountKey.isDown()) {
             dismountHoldTicks++;
             if (dismountHoldTicks >= 60) {
@@ -287,18 +347,14 @@ public class HaloOmniMotiveClient {
         } else {
             dismountHoldTicks = 0;
         }
-        boolean following = vehicle.getDisplaySpeed() > 15.0 / 3.6; // below 15 km/h the camera is free
-        if (following && !cameraWasFollowing) {
-            vehicle.resetDriverCamera(); // avoid a stale-baseline jump when the follow starts
-        }
-        cameraWasFollowing = following;
-        if (following) {
-            mc.player.setYRot(vehicle.updateDriverCamera(mc.player.getYRot(), mc.player.getXRot()));
-        }
     }
 
-    // Damage camera kick while driving: when the vehicle takes damage the view smoothly rotates to
-    // a random offset and back (sin-curve, see VehicleWheelEntity.getKickOffsetYaw/Pitch).
+    // First-person view tilt + damage camera kick while riding.
+    // - Advanced first-person: in first person a rider's view pitches/rolls WITH the vehicle (bolted to
+    //   the chassis rather than a level floating head), so hills and leans are felt. Applies to the
+    //   driver and passengers alike.
+    // - Damage kick (driver only): when the vehicle takes damage the view smoothly rotates to a random
+    //   offset and back (sin-curve, see VehicleWheelEntity.getKickOffsetYaw/Pitch).
     @SubscribeEvent
     static void onComputeCameraAngles(ViewportEvent.ComputeCameraAngles event) {
         Minecraft mc = Minecraft.getInstance();
@@ -307,6 +363,14 @@ public class HaloOmniMotiveClient {
         }
         if (!(mc.player.getVehicle() instanceof VehicleWheelEntity vehicle)) {
             return;
+        }
+        if (mc.options.getCameraType().isFirstPerson()) {
+            float pitch = vehicle.getPitch((float) event.getPartialTick());
+            float roll = vehicle.getRoll((float) event.getPartialTick());
+            if (pitch != 0.0f || roll != 0.0f) {
+                event.setPitch(event.getPitch() + FP_TILT_PITCH * pitch);
+                event.setRoll(event.getRoll() + FP_TILT_ROLL * roll);
+            }
         }
         if (vehicle.getControllingPassenger() != mc.player) {
             return;
@@ -336,7 +400,7 @@ public class HaloOmniMotiveClient {
         if (vehicle.getControllingPassenger() != mc.player) {
             return;
         }
-        double ratio = Mth.clamp(vehicle.getDisplaySpeed() / (VehicleWheelEntity.getMaxSpeedKmh() / 3.6), 0.0, 1.0);
+        double ratio = Mth.clamp(vehicle.getDisplaySpeed() / (vehicle.getMaxSpeedKmh() / 3.6), 0.0, 1.0);
         event.setFOV(event.getFOV() + ratio * 30.0);
     }
 }

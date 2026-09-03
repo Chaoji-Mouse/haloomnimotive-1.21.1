@@ -1,0 +1,107 @@
+package com.cmhh.haloomnimotive.pack.model;
+
+import java.util.List;
+
+import javax.annotation.Nullable;
+
+import net.minecraft.world.phys.Vec3;
+
+// One mountable seat of a chassis's `passenger` list (see docs/m12datasample.md): a local offset in
+// the vehicle's frame (x lateral / y height / z longitudinal, +z = forward), whether the seat is the
+// driver seat, the attachment tags that remove the seat (`incompatible`) or are required for it
+// (`prerequisites`), an optional yaw arc the seated rider's look is clamped to, and two optional
+// "advanced" camera bindings (client-side, no mixin):
+// - advanced first-person: the rider no longer looks from their own eye in first person - the camera
+//   is anchored to the vehicle at `cameraOffset` (a vehicle-local point, given relative to the model's
+//   base bone) and tilts with the vehicle.
+// - advanced third-person (back view only): `thirdPersonAnchor` is the rotation center (the point the
+//   back camera orbits = the local avatar's eye) and `thirdPersonDistance` is the distance from that
+//   center to the camera. Under MC's own detached-back-camera mechanics this means moving the local
+//   avatar to sit at the anchor and setting the retreat distance.
+public record SeatDef(
+        double x,
+        double y,
+        double z,
+        boolean driver,
+        List<String> incompatible,
+        List<String> prerequisites,
+        @Nullable Double yawMin,
+        @Nullable Double yawMax,
+        boolean advancedFirstPerson,
+        @Nullable Vec3 cameraOffset,
+        boolean advancedThirdPerson,
+        @Nullable Vec3 thirdPersonAnchor,
+        double thirdPersonDistance) {
+
+    // Legacy single-driver fallback for a chassis with no `passenger` data: the pre-seats hardcoded
+    // driver seat at the m12 cabin (left side, near center; see VehicleWheelEntity).
+    public static final SeatDef DRIVER_DEFAULT = new SeatDef(0.5, 0.9, 0.0, true, List.of(), List.of(),
+            null, null, false, null, false, null, 4.0);
+
+    // Whether this seat binds the first-person camera to its own vehicle-local point.
+    public boolean hasAdvancedFirstPerson() {
+        return this.advancedFirstPerson && this.cameraOffset != null;
+    }
+
+    // Whether this seat binds the third-person back camera to its own anchor + distance.
+    public boolean hasAdvancedThirdPerson() {
+        return this.advancedThirdPerson && this.thirdPersonAnchor != null;
+    }
+
+    // Whether a rider seated here may only look within a yaw arc (degrees, MC yaw convention).
+    public boolean hasYawRange() {
+        return this.yawMin != null && this.yawMax != null;
+    }
+
+    // True when a yaw already normalized to [-180, 180] is inside the allowed arc. When yawMax < yawMin
+    // the allowed arc wraps through ±180 = the "back half" (from min increasing through 180/-180 to
+    // max); otherwise it is the plain closed interval [min, max].
+    public boolean allowsYaw(double yaw) {
+        Double minBoxed = this.yawMin;
+        Double maxBoxed = this.yawMax;
+        if (minBoxed == null || maxBoxed == null) {
+            return true;
+        }
+        double min = minBoxed;
+        double max = maxBoxed;
+        if (min <= max) {
+            return yaw >= min && yaw <= max;
+        }
+        return yaw >= min || yaw <= max;
+    }
+
+    // Clamp a yaw (degrees) into this seat's allowed arc, snapping to the nearer boundary. Unchanged
+    // when the seat has no yaw range.
+    public double clampYaw(double yaw) {
+        Double minBoxed = this.yawMin;
+        Double maxBoxed = this.yawMax;
+        if (minBoxed == null || maxBoxed == null) {
+            return yaw;
+        }
+        double min = minBoxed;
+        double max = maxBoxed;
+        double a = wrap180(yaw);
+        if (this.allowsYaw(a)) {
+            return a;
+        }
+        double toMin = angularDistance(a, min);
+        double toMax = angularDistance(a, max);
+        return toMin <= toMax ? min : max;
+    }
+
+    // Wrap an angle into [-180, 180].
+    private static double wrap180(double deg) {
+        double a = deg % 360.0;
+        if (a < -180.0) {
+            a += 360.0;
+        } else if (a > 180.0) {
+            a -= 360.0;
+        }
+        return a;
+    }
+
+    // Shortest angular distance between two yaw angles (degrees).
+    private static double angularDistance(double a, double b) {
+        return Math.abs(wrap180(b - a));
+    }
+}

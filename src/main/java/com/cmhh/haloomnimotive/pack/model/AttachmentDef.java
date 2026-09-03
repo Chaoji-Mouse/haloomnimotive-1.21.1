@@ -13,11 +13,15 @@ import javax.annotation.Nullable;
 //   visibility=false it hides the part model while the base bone shows.
 // - visibility: whether the part model renders (defaults to false when there is no bone).
 // - incompatible: part TAGS that cannot coexist with a part of this tag.
+// - nonessential: whether this tag is optional (not required to complete a design). Required tags
+//   (nonessential=false) must have a part selected; their default "none" is shown in red.
 public record AttachmentDef(
         String tag,
         @Nullable String bone,
         @Nullable Map<String, String> wheelBones,
         @Nullable String appearanceCover,
         boolean visibility,
-        List<String> incompatible) {
+        List<String> incompatible,
+        int number,
+        boolean nonessential) {
 }

@@ -13,10 +13,10 @@
   # 从底盘文档可以得知最终载具数值为所有配件之和，对于不应该存在对应数据加成的配件可以留空或者填为0
   "health": 0,
   "reliability": 0,
-  # "Maximum lateral g"是指此轮胎能在抓地为前提的情况下承受的最大侧向g，也就是说侧向g超过这个值载具将会发生甩尾，在物理写法中可以注意到想要从甩尾恢复到抓地需要将侧向g值降低到一定，这个值应该为"Maximum lateral g"x0.5
-  "Maximum lateral g":0.8,
-  # "Overcoming heights"是指装载此轮胎载具最大爬坡高度
-  "Overcoming heights":2
+  # "maximum lateral g"是指此轮胎能在抓地为前提的情况下承受的最大侧向g，也就是说侧向g超过这个值载具将会发生甩尾，在物理写法中可以注意到想要从甩尾恢复到抓地需要将侧向g值降低到一定，这个值应该为"maximum lateral g"x0.5
+  "maximum lateral g":0.8,
+  # "overcoming heights"是指装载此轮胎载具最大爬坡高度
+  "overcoming heights":2
 
 }
 
@@ -28,8 +28,8 @@
   "health": 10,
   # 如同底盘文档中提到的，数值可以为负，最终进行计算
   "reliability": -0.1,
-  # 为了区分不同引擎将引擎的加速度按速度段进行区分，速度节点间线性变化，注意若要限制引擎极速需要将极速加速度写为0
-  "Acceleration phase": [
+  # 为了区分不同引擎将引擎的加速度按速度段进行区分，速度节点间线性变化，注意若要限制引擎极速需要将极速加速度写为0,若速度段最后速度不为0则在设计台处显示极速机密
+  "acceleration phase": [
     {"speed":0,"acceleration":7.5},
     {"speed":40,"acceleration":6.5},
     {"speed":80,"acceleration":4.5},
@@ -61,5 +61,22 @@
     "trigger speed ratio":0.5,
     "max lock ratio":0.7
   }
+}
+
+# balanced_electronic_devices
+{
+  "id": "balanced_electronic_devices",
+  "tag": "balanced electronic devices",
+  "mass": 10,
+  "health": -30,
+  "reliability": 0.1,
+  # "electronic stability"电子稳定系统用于在玩家甩尾时检测玩家速度与方向的角度对主动正打方向进行锁舵限制，注意反打方向不受影响，数值之间线性变化，第一个数值必须为"sensitivity":1
+  "electronic stability":[
+    {"angle":20, "sensitivity":1},
+    {"angle":25, "sensitivity":0.3},
+    {"angle":35, "sensitivity":0.3},
+    {"angle":40, "sensitivity":0.5}
+  ]
+
 }
 

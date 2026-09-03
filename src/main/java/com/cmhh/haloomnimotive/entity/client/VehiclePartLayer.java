@@ -58,8 +58,8 @@ public class VehiclePartLayer extends GeoRenderLayer<VehicleWheelEntity> {
     private void renderPart(PoseStack poseStack, VehicleWheelEntity animatable, GeoBone bone, PartAppearance part,
                             boolean mirror, MultiBufferSource bufferSource, float partialTick,
                             int packedLight, int packedOverlay) {
-        // Skip parts whose model isn't baked (missing/unknown resource) instead of throwing.
-        if (!GeckoLibCache.getBakedModels().containsKey(part.model())) {
+        // Skip parts with no model (appearance-cover-only parts) or whose model isn't baked.
+        if (part.model() == null || !GeckoLibCache.getBakedModels().containsKey(part.model())) {
             return;
         }
         GeoModel<VehicleWheelEntity> partModel = this.modelCache.computeIfAbsent(part, PartGeoModel::new);

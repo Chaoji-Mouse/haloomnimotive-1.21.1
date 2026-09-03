@@ -28,7 +28,9 @@ public final class VehicleCommands {
                                     VehicleWheelEntity vehicle = new VehicleWheelEntity(
                                             HaloOmniMotive.VEHICLE_WHEEL.get(), player.serverLevel());
                                     vehicle.setVehicleId("m12"); // synced before the entity spawns
-                                    vehicle.setParts(Map.of("wheel", "offroad")); // equip the default wheel
+                                    // Equip the full default loadout: wheel + engine + suspension + electronics.
+                                    vehicle.setParts(Map.of("wheel", "wheel_offroad", "engine", "carengine_v8",
+                                            "suspension", "balanced_suspension", "other", "balanced_electronic_devices"));
                                     Vec3 pos = player.position()
                                             .add(player.getLookAngle().scale(2.0))
                                             .add(0.0, 0.5, 0.0); // 2 blocks ahead, slightly up
