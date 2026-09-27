@@ -1,0 +1,54 @@
+{
+  "id": "carengine_l4",
+  "tag": "car engine",
+  "mass": 130,
+  "health": 6,
+  "reliability": -0.05,
+  "acceleration phase": [
+    {
+      "speed": 0,
+      "acceleration": 3.6
+    },
+    {
+      "speed": 40,
+      "acceleration": 3.6
+    },
+    {
+      "speed": 80,
+      "acceleration": 1.8
+    },
+    {
+      "speed": 120,
+      "acceleration": 1.1
+    },
+    {
+      "speed": 160,
+      "acceleration": 0
+    }
+  ],
+  "engine": {
+    "idle rpm": 800,
+    "redline": 5800,
+    "torque": [
+      {
+        "rpm": 1000,
+        "torque": 170
+      },
+      {
+        "rpm": 3400,
+        "torque": 210
+      },
+      {
+        "rpm": 5800,
+        "torque": 165
+      }
+    ]
+  },
+  "fuel": "gasoline",
+  "max fuel consumption": 0.012,
+  "recipe": [
+    "minecraft:iron_block 1",
+    "minecraft:iron_ingot 4",
+    "minecraft:flint_and_steel 1"
+  ]
+}

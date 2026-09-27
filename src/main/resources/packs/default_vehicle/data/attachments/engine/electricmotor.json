@@ -1,0 +1,58 @@
+{
+  "id": "electricmotor",
+  "tag": "car engine",
+  "mass": 500,
+  "health": 20,
+  "reliability": 0.12,
+  "acceleration phase": [
+    {
+      "speed": 0,
+      "acceleration": 8.7
+    },
+    {
+      "speed": 40,
+      "acceleration": 9.3
+    },
+    {
+      "speed": 80,
+      "acceleration": 10.1
+    },
+    {
+      "speed": 120,
+      "acceleration": 0
+    }
+  ],
+  "engine": {
+    "idle rpm": 800,
+    "redline": 12000,
+    "torque": [
+      {
+        "rpm": 1000,
+        "torque": 690
+      },
+      {
+        "rpm": 5000,
+        "torque": 900
+      },
+      {
+        "rpm": 12000,
+        "torque": 375
+      }
+    ]
+  },
+  "requirement": {
+    "attachment tag": "transmission",
+    "attachment condition": "electric"
+  },
+  "incompatible": [
+    "turbocharger"
+  ],
+  "fuel": "electric",
+  "max fuel consumption": 0.03,
+  "recipe": [
+    "minecraft:copper_block 2",
+    "minecraft:iron_ingot 6",
+    "minecraft:redstone 12",
+    "minecraft:gold_ingot 4"
+  ]
+}

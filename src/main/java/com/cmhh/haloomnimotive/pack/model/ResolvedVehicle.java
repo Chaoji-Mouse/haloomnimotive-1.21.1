@@ -3,6 +3,8 @@ package com.cmhh.haloomnimotive.pack.model;
 import java.util.List;
 import java.util.Map;
 
+import javax.annotation.Nullable;
+
 // The fully-resolved vehicle for a vehicle_wheel instance: the chassis (base) + the equipped
 // attachments (with their per-chassis render bindings) + the aggregated final attributes. The
 // physics attributes (maxLateralG/overcomingHeights from the wheel, accelerationPhases/fuel/
@@ -18,6 +20,10 @@ public record ResolvedVehicle(
         double tankSize,
         double maxLateralG,
         double overcomingHeights,
+        // Tyre rolling radius in metres, from the equipped wheel part (0 = none declared, the drivetrain
+        // then falls back to Powertrain.DEFAULT_WHEEL_RADIUS). Feeds the gearing: a bigger tyre is a
+        // taller final drive, so it raises the top speed and softens acceleration.
+        double wheelRadius,
         List<AccelPhase> accelerationPhases,
         String fuel,
         double maxFuelConsumption,
@@ -26,5 +32,9 @@ public record ResolvedVehicle(
         double lockMaxRatio,
         List<StabilityNode> electronicStability,
         double maxSpeed,
-        boolean hasPhysics) {
+        boolean hasPhysics,
+        // The assembled drivetrain (engine curve x gearbox x turbo x chassis efficiency), or null when
+        // the vehicle has no engine+gearbox pair - then the legacy accelerationPhases curve is used and
+        // everything below behaves exactly as before (see docs/powertrain.md §5.1).
+        @Nullable Powertrain powertrain) {
 }

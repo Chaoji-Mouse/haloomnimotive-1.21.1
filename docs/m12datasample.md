@@ -17,7 +17,13 @@
   "turning radius": 8,
   # "tank size"为底盘油箱容量（基础值），供燃料系统使用；最终值同样为底盘 + 配件之和,对于液体燃料来说单位是mb，对于电力燃料来说单位是 ---这个还没想好---
   "tank size": 1000,
-  # "engine efficiency"是指引擎的利用效率，值不能为负，这个值是引擎速度段和燃油消耗量的成倍，比如现在就是引擎速度段速度x1，燃油消耗量x1，这个值适用于区分不同底盘的上限，注意这个值不影响速度段之间的加速度，但是影响速度段范围，假设引擎速度段为"acceleration phase": [{"speed":0,"acceleration":7.5},{"speed":40,"acceleration":6.5},{"speed":80,"acceleration":4.5},],"engine efficiency"为0.5，则最终速度段为"acceleration phase": [{"speed":0,"acceleration":7.5},{"speed":20,"acceleration":6.5},{"speed":40,"acceleration":4.5},]
+  # "engine efficiency"是**传动效率**（值不能为负），最终乘在**轮上力**上：
+  #     轮上力 = 引擎扭矩 × 传动比 × engine efficiency / 轮胎半径
+  # 所以它只影响**加速快慢**，**不再限制极速**——极速由齿比（变速箱 final drive）、引擎红线、轮胎半径共同决定。
+  # 现实中传动系（变速箱齿轮 + 传动轴 + 差速器）大约有 10~15% 的损失，所以合理取值是 0.85~0.90；
+  # 想要"低效率底盘"做差异化可以更低（如 0.7~0.8），同样的引擎装上去会明显更肉。
+  # 注意它**只影响动力总成那条路**；如果这辆车没装变速箱（走 "acceleration phase" 回退曲线），
+  # 它仍按旧语义缩放曲线的速度节点与油耗（见 docs/powertrain.md §5.2 的语义变更说明）。
   "engine efficiency":1,
   # "attachments"中填入此底盘允许的配件与在此底盘上配件的属性
   "attachments": {
@@ -47,7 +53,10 @@
         "extra seats"
       ],
    # "nonessential"标记该配件是否非必需（true = 非必需，缺少不影响载具正常装配/出场）
-      "nonessential":true
+      "nonessential":true,
+   # "index"是该标签在底盘上的**槽位号**（同底盘内唯一）。座位里的 "turret index" 对应这个号，
+   # 决定"坐进哪个座位的人能操作这个槽位的武器"。没有炮塔类武器的底盘可以不填。
+      "index":0
     },
     "extra seats":{
    # 允许多个配件绑定同一个骨骼
@@ -62,6 +71,17 @@
     },
     "car engine":{
       "visibility":false
+    },
+   # 变速箱与涡轮增压器槽位：内部件、无模型，与引擎同型。两者都是**可选**的：
+   # 引擎 + 变速箱同时装备时载具才走扭矩/齿比模型，缺任何一个都回退到引擎的 "acceleration phase" 曲线。
+   # 详见 docs/attachmentsdatasample.md 的 trans_6sp / turbo_std 与 docs/powertrain.md
+    "transmission":{
+      "visibility":false,
+      "nonessential":true
+    },
+    "turbocharger":{
+      "visibility":false,
+      "nonessential":true
     },
    # 这里用到了上文提到的外观覆盖
     "electronic devices":{
@@ -117,9 +137,11 @@
   #  prerequisites 为装配了这些配件标签时该座位才可用（例如需后保险杠才有的尾部搭车位）。
   #  "yaw min"/"yaw max"（度，可选）钳制该座骑手的视线朝向：只在区间内可转头；当 "yaw max" < "yaw min" 时区间
   #    反向（从 min 增到 +180/-180 再回 max），即只允许看"后半圈"（例如搭车兵只能朝车尾看）。
-  #  "use advanced first-person"（bool，可选）+ "advanced first-person offset":{position:[x,y,z], bone:"<骨名>"}：
+  #  "turret index"（可选）：该座可操作的炮塔槽位号，对应底盘 attachments 里炮塔标签的 "index"（缺省 -1 = 不是炮手）。
+  #  "advanced first-person"（bool，可选）+ "advanced first-person offset":{position:[x,y,z], bone:"<骨名>"}：
   #    开启后该座骑手第一人称**不再从自己眼睛看**，而是把镜头绑到车体上——position 为相对指定骨（本例 "base"
-  #    根骨，pivot 在载具原点）的偏移（格），随载具转向且随车体俯仰/滚转倾斜（"advanced first-person"）。
+  #    根骨，pivot 在载具原点）的偏移（格），随载具转向且随车体俯仰/滚转倾斜。
+  #    注：字段名早先是 "use advanced first-person"，解析器仍兼容旧名，但**新数据请用 "advanced first-person"**。
   #  "advanced third-person"（bool，可选）+ "advanced third-person offset":{anchor:[x,y,z], distance:格, bone:"<骨名>"}：
   #    开启后该座骑手**第三人称背面视角**（THIRD_PERSON_BACK）以 anchor 为旋转中心、distance 为中心到相机的距离
   #    （绕 anchor 转动、退 distance 格），且镜头随车体俯仰/滚转倾斜。实现：**Camera Mixin** 在背面视角把相机放到
@@ -129,7 +151,7 @@
   #  按 X 键换到下一个空闲座位（司机座空闲时乘客换入即接管驾驶）。
   "passenger":[
     {"position":[0.5, 1.0, 0.0], "is driver":true,
-     "use advanced first-person":true,
+     "advanced first-person":true,
      "advanced first-person offset":{"position":[0.3, 2.0, 0.3], "bone":"base"},
      "advanced third-person":true,
      "advanced third-person offset":{"anchor":[0, 2, 0], "distance":4, "bone":"base"}},

@@ -48,7 +48,7 @@
 | `Config.java` | 内容包配置 `custom_pack`（默认 `["default_vehicle"]`） |
 | `block/` | 方块：`DesignDeskBlock`（设计台）、`LatheBlock`（车床）、`MultiBlockHorizontalBlock`（多格结构基类）、`CollisionFillerBlock`（隐形填充格） |
 | `block/entity/` | `DesignDeskBlockEntity`、`LatheBlockEntity`（GeckoLib 动画方块实体）及其 `client/` 模型/渲染器 |
-| `command/` | `VehicleCommands`：`/haloomi test` 在你面前生成一辆已装配的 m12 |
+| `command/` | `VehicleCommands`：`/haloomi test [引擎] [变速箱] [涡轮]` 生成一辆已装配的 m12、`/haloomi fire` 试射 |
 | `entity/` | `VehicleWheelEntity`：**通用轮式载具实体**（外观/物理/座位/乘客全在此） |
 | `entity/client/` | `VehicleWheelRenderer`（旋转 yaw+pitch/roll）、`VehicleWheelModel`（选底座模型+动画）、`VehiclePartLayer`（按绑定骨渲染配件外观，含轮胎镜像） |
 | `item/` | `CarKeyItem`（车钥匙：收车/召唤）、`BlueprintItem`（蓝图：存设计）及其 `client/` 物品模型等 |
@@ -57,19 +57,20 @@
 | `mixin/` | **Camera Mixin**：第三人称 advanced 追尾相机（配合 `haloomnimotive.mixins.json` 资源） |
 | `network/` | 自定义 payload（见 §9）：`DismountVehiclePayload`、`SwitchSeatPayload`、`GenerateBlueprintPayload`、`CreateVehiclePayload`、`DesignDeskHintPayload` |
 | `pack/` | `PackManager`：内容包扫描/解析/解析为 `ResolvedVehicle` |
-| `pack/model/` | 数据模型 record：`BaseVehicleData`、`AttachmentDef`、`PartAppearance`、`ResolvedVehicle`、`SeatDef`、`AccelPhase`、`StabilityNode`、`AttachmentBinding`、`PackInfo` |
+| `pack/model/` | 数据模型：底盘/配件/座位 `BaseVehicleData`、`AttachmentDef`、`PartAppearance`、`ResolvedVehicle`、`SeatDef`、`AttachmentBinding`、`PackInfo`；物理曲线 `AccelPhase`（回退）、`StabilityNode`；**动力总成** `EngineCurve`、`TorqueNode`、`Gearbox`、`TurboSpec`、`Powertrain`；武器 `WeaponDef`、`ExplosionDef`、`TurretView`、`TurretTraverse` |
 
 ### 2.3 资源 `src/main/resources/`
 
 | 路径 | 内容 |
 | --- | --- |
 | `assets/haloomnimotive/` | 模组自带资源：`lang/`（en_us/zh_cn）、`geo/`、`textures/`（`entity/` 载具、`gui/` 设计台按钮、`hud/` 速度/血条/G 表、`attachment/` 列表图标）、`models/`、`blockstates/`、`animations/` |
-| `assets/default_vehicle/` | **内置内容包命名空间**：m12 的 `geo/m12.geo.json`、`geo/appearance/*.json`（轮/炮塔/额外座位等配件）、贴图、动画、`lang/part/*.json`（配件显示名） |
-| `packs/default_vehicle/` | **内置包定义**：`info` + `data/base/m12.json` + `data/attachments/**`（纯 JSON，无模型） |
+| `packs/default_vehicle/assets/default_vehicle/` | **内置内容包命名空间**：m12 的 `geo/m12.geo.json`、`geo/appearance/*.json`（轮/炮塔/额外座位等配件）、贴图、动画、`lang/part/*.json`（配件显示名）。**包的资产随包存放**，不再放在模组自带的 `assets/` 下 |
+| `packs/default_vehicle/` | **内置包**：`info` + `pack.mcmeta` + `data/**`（底盘/配件定义）+ `assets/**`（模型贴图动画） |
+| `data/haloomnimotive/` | 模组本体数据：`recipe/`（弹药物品配方）、`damage_type/` |
 | `haloomnimotive.mixins.json` | Mixin 配置（`client:["CameraMixin"]`） |
 | `templates/META-INF/neoforge.mods.toml` | 模组元数据**模板**：`${mod_id}` 等变量由 Gradle 展开，含 `[[mixins]] config=` 与依赖声明 |
 
-> 关键理解：**模组资源与包资源是两个命名空间**。`default_vehicle:geo/m12.geo.json` 里的 `default_vehicle` 是**资源命名空间**（对应 `assets/default_vehicle/`），与 `pack`（default_vehicle 包名）是不同的东西。
+> 关键理解：**包名与资源命名空间是两个东西**，虽然内置包里它们恰好同名。`default_vehicle:geo/m12.geo.json` 里的 `default_vehicle` 是**资源命名空间**（对应包内的 `assets/default_vehicle/`）；`default_vehicle` 作为**包名**则指 `packs/default_vehicle/` 这个目录。
 
 ---
 
@@ -92,7 +93,8 @@
 1. `Config.custom_pack` 列出要加载的包名（`default_vehicle`）。
 2. `PackManager.init()`（懒加载，首次调用时触发）：读**内置（classpath）包**再读**磁盘包**（`config/haloomnimotive/packs/<包名>`），磁盘覆盖同名定义 → 玩家可改包定义。
 3. 每个 `data/base/<id>.json` → `parseBaseFile` → **`BaseVehicleData`**；每个 `data/attachments/<partType>/<id>.json` → `parseAttachmentFile` → **`PartAppearance`**。
-4. 实体需要时调 `PackManager.resolve(vehicleId, parts)`（`parts = {partType: id}`）→ 聚合底盘+配件 → **`ResolvedVehicle`**（质量/血量/引擎曲线/抓地/座位等最终值）。解析结果在实体里缓存（`resolveVehicle()`，id/parts 变了才重算）。
+4. 实体需要时调 `PackManager.resolve(vehicleId, parts)`（`parts = {partType: id}`）→ 聚合底盘+配件 → **`ResolvedVehicle`**（质量/血量/抓地/座位/**动力总成**等最终值）。解析结果在实体里缓存（`resolveVehicle()`，id/parts 变了才重算）。
+   - 动力总成在这里组装：引擎的 `engine` 扭矩曲线 + 变速箱的 `gearbox` 齿比 + 涡轮的 `turbo` + 轮胎的 `wheel radius` + 底盘的 `engine efficiency` → 一个 `Powertrain`；**缺引擎或变速箱就不组装**，回退到 `AccelPhase`。
 
 ### 4.2 游戏内物件是怎么“带配置”的
 
@@ -136,7 +138,7 @@
   "physics": "vehicle_wheel",   // 决定用哪套物理；本模组现只有 vehicle_wheel
   "turning radius": 8, // 转向半径（基础）
   "tank size": 1000,
-  "engine efficiency": 1,   // 引擎曲线速度节点 × 该值（决定极速上限）
+  "engine efficiency": 1,   // 传动效率：只乘在轮上力上（影响加速），【不再封顶极速】
   "attachments": { ... },   // 配件标签目录（见下）
   "default appearance": ["base","decal"],  // 默认显示的骨
   "recipe": ["minecraft:iron_block 3", ...],   // 底盘制作材料
@@ -144,7 +146,7 @@
 }
 ```
 
-`attachments` 里每个键是一个**配件标签**（如 `"medium wheel"`、`"car engine"`、`"vertical turret"`）。可含：
+`attachments` 里每个键是一个**配件标签**（如 `"medium wheel"`、`"car engine"`、`"transmission"`、`"turbocharger"`、`"vertical turret"`）。可含：
 - `bone`：字符串 = 配件外观绑定的骨；或对象 = 轮子 6 骨（`left/right front steering wheel` 前转向轮、`left/right rear steering wheel` 后转向轮、`left/right wheel` 普通轮）。
 - `appearance cover`：恒显示的覆盖骨（配合 `visibility:false` 做“配件不渲染但骨显示”）。
 - `visibility`：配件外观是否渲染（无 bone 默认 false）。
@@ -161,17 +163,25 @@
   "model": "default_vehicle:geo/appearance/wheel_offroad.json",  // 可选
   "texture": "...", "animation": "...",
   "mass": 30, "health": 0, "reliability": 0,
+  // --- 按配件类型出现的物理字段（一个配件通常只带其中一组）---
   "maximum lateral g": 0.8,     // 轮胎：甩尾进入阈值
   "overcoming heights": 2,      // 轮胎：maxUpStep 爬坡高度
-  "acceleration phase": [ {"speed":0,"acceleration":7.5}, {"speed":180,"acceleration":0} ], // 引擎：速度(km/h)→加速度
-  "fuel": "gasoline", "max fuel consumption": 0.017,  // 引擎燃料
+  "wheel radius": 0.35,         // 轮胎：滚动半径（米）→ 参与齿比，换轮胎会改变极速
+  "engine": { "idle rpm":800, "redline":7000, "torque":[...] },   // 引擎：转速→扭矩(N·m) 曲线
+  "acceleration phase": [ {"speed":0,"acceleration":7.5} ],       // 引擎：**无变速箱时的回退曲线**
+  "fuel": "gasoline", "max fuel consumption": 0.017,              // 引擎燃料
+  "gearbox": { "gears":[...], "final drive":6.19, "reverse ratio":-4.8, "shift time":4 }, // 变速箱
+  "turbo": { "boost":0.45, "spin up ratio":0.42, "full boost ratio":0.75, "lag":0.4 }, // 强制进气（起压/满压是红线比例；lag 0 = 无迟滞，即机械增压）
   "turning radius multiplier": 1.0, "high-speed steering lock": {...}, // 悬挂
   "electronic stability": [...],  // 电子设备：甩尾稳定性曲线
+  "weapon": [...], "view": {...}, "muzzle": {...}, "crosshair": "...", // 炮塔
   "tank size": ..., "bones": [...], "mirrorBones": [...], "recipe": [...]
 }
 ```
 
-字段语义与物理解释见 [new-physics.md](new-physics.md)。
+- 字段语义与物理解释见 [new-physics.md](new-physics.md)（整车物理）与 **[powertrain.md](powertrain.md)**（引擎/变速箱/涡轮）。
+- **动力链拆成三个配件**：引擎（扭矩曲线）+ 变速箱（齿比与换挡）+ 涡轮（增压）。**引擎与变速箱必须同时装备**才会走扭矩模型，否则回退到 `acceleration phase` 曲线；换挡转速由引擎的功率峰值自动推导，数据里不填。
+- 逐字段注释版见 **[attachmentsdatasample.md](attachmentsdatasample.md)** —— 写配件 JSON 时以它为准。
 
 ### 5.4 座位 `passenger[]`（重点，近年新增）
 
@@ -184,7 +194,7 @@
   "incompatible": ["vertical turret"],     // 装了这些标签的配件 → 该座失效
   "prerequisites": ["rear bumper"],        // 未装齐这些标签 → 该座不可用
   "yaw min": 90, "yaw max": -90,           // 可选：该座骑手视线钳到该弧；max<min = 后半圈
-  "use advanced first-person": true,       // 可选：第一人称绑到车体
+  "advanced first-person": true,           // 可选：第一人称绑到车体（旧名 "use advanced first-person" 仍兼容）
   "advanced first-person offset": { "position": [0.3,2.0,0.3], "bone": "base" },
   "advanced third-person": true,           // 可选：第三人称背面用追尾相机
   "advanced third-person offset": { "anchor": [0,2,0], "distance": 4, "bone": "base" }
@@ -202,7 +212,7 @@
 
 ## 6. 载具实体：`VehicleWheelEntity` 内部
 
-> 这是全项目最大的类，读它时按区块读。详细物理/动画见 [new-physics.md](new-physics.md)、[physics.md](physics.md)、[m12-animation.md](m12-animation.md)。
+> 这是全项目最大的类，读它时按区块读。详细物理见 [new-physics.md](new-physics.md) 与 [powertrain.md](powertrain.md)，动画见 [m12-animation.md](m12-animation.md)。（`physics.md` 是已归档的 S1-2 早期版。）
 
 ### 6.1 三类职责
 
@@ -249,10 +259,24 @@
 - 载入已写蓝图会还原其设计；无蓝图（副手/主手都没有）不打开 GUI，而是服务端发 `DesignDeskHintPayload` → 客户端物品栏上方提示“需要蓝图”。
 - 3D 预览：`VehicleViewport`（真车渲染，轨道相机，切标签镜头聚焦对应骨）、`ModelViewport`（通用 GeoModel 视口基类）共享 `GuiViewport`（相机/拖拽/缩放）。
 - 信息区 8 行摘要（底盘/引擎/极速/0-100/重量/可靠性/生命值/跨越高度），缺失必选配件黄字提示，可自动换行。
+  其中**极速与 0-100 来自动力总成**（有引擎+变速箱时用 `Powertrain` 算：极速 = 末挡到红线，0-100 是无头仿真且计入整车质量），所以**换轮胎/变速箱/涡轮都会让这两个数字变化**；没装变速箱时回退到旧曲线算法。
 
 ### 7.3 车床 GUI（menu/client/LatheScreen + LatheMenu）
 
 两个格子：**已写蓝图 + 空白车钥匙**；按钮“创造载具”→ `CreateVehiclePayload` 服务端验证蓝图已写、钥匙空白、材料足够 → 扣材料（创造模式免扣）→ 把蓝图设计绑进钥匙。**注意：车床不直接生成实体**，钥匙才是生成器。
+
+### 7.4 炮塔 / 武器
+
+炮塔就是普通配件（tag `vertical turret`），占用底盘的炮塔槽位，其 `"index"` 对应某个座位的 `"turret index"`——**坐进那个座位的人就是炮手**。
+
+- **回转**：`yawspeed`/`pitchspeed`（度/秒）+ `yawlimits`/`pitchlimits`。炮塔按速度转向而不是瞬间跟手，打的是"当前炮口指向"而不是"准心方向"。
+- **相机**：`view` 定义炮手第一/第三人称机位；`crosshair` 是投影准心贴图。
+- **武器**：`weapon` 数组（目前只取第一项驱动开火）——弹药、`rpm`、热量/过热、伤害、初速、散布、射程与伤害衰减，以及：
+  - `magazine size` / `reload time` / `reload amount`：写了 `magazine size` 就变成**弹匣供弹**（开火从弹匣扣、不满自动逐发装填），不写就是弹链（每发直接从背包扣）；
+  - `fire mode`：`automatic` 按住连发；`single`/`semi` 一次扳机一发；
+  - `explosion`：命中时额外爆炸（`radius`/`damage`/`knockback`/`destroy blocks`）。
+- 开火键是**鼠标左键**（硬绑定），弹药品类见术语表与 [content.md](content.md) §1.1。
+- 逐字段注释见 [attachmentsdatasample.md](attachmentsdatasample.md) 的 `m41hmg` 段。
 
 ---
 
@@ -260,7 +284,8 @@
 
 | 命令 | 作用 |
 | --- | --- |
-| `/haloomi test` | 在面前 2 格生成一辆 m12（配 wheel_offroad + v8 引擎 + 悬挂 + 电子设备）。无后保险杠 → 第 4 座不可用 |
+| `/haloomi test [引擎] [变速箱] [涡轮]` | 在面前 2 格生成一辆 m12。不带参数 = `wheel_offroad` + `carengine_v8` + `balanced_suspension` + `balanced_electronic_devices` + `m41hmg`（**旧路径基准，无变速箱**）。带参数可指定配件，例如 `/haloomi test carengine_v8 trans_8sp turbo_std` |
+| `/haloomi fire` | 朝视线方向试射一发大口径子弹（弹道调试） |
 
 > 没有解锁 item 的命令；想解锁直接 `/give @s haloomnimotive:carkey` 等，或用创造标签页“光环全向驱动 / Halo OmniMotive”（图标车钥匙）。
 
@@ -305,7 +330,15 @@
 
 ### 11.2 调驾驶手感
 
-改 `m12.json`/配件 JSON 的数值（`mass`、`turning radius`、`engine efficiency`、轮胎 `maximum lateral g`/`overcoming heights`、引擎 `acceleration phase`……），无需改 Java。极限手感常量在 `VehicleWheelEntity` 顶部。
+改 `m12.json`/配件 JSON 的数值，无需改 Java：
+
+- **动力/极速**：引擎 `engine` 扭矩曲线（`idle rpm`/`redline`/`torque`）、变速箱 `gearbox`（`gears`/`final drive`/`reverse ratio`/`shift time`）、涡轮 `turbo`（`boost`/起压/满压/`lag`）、轮胎 `wheel radius`。**换挡转速不用填**（由引擎功率峰值自动推导）。详见 [powertrain.md](powertrain.md)。
+- **抓地/爬坡**：轮胎 `maximum lateral g`、`overcoming heights`。
+- **转向**：底盘 `turning radius`、悬挂 `turning radius multiplier`、`high-speed steering lock`。
+- **传动效率**：底盘 `engine efficiency`（只影响加速，不封顶极速）。
+- **质量**：底盘 `mass` + 各配件 `mass`（轮胎按 `number` 计 4 个）。
+
+极限手感常量在 `VehicleWheelEntity` 顶部（换挡推力削减 `SHIFT_TORQUE_SCALE`、腾空空转 `AIRBORNE_SPINUP_SECONDS`、刹车/滑行常量等）。
 
 ### 11.3 改座位/乘客/相机
 
@@ -332,7 +365,8 @@
 | [m12datasample.md](m12datasample.md) | 底盘+座位 JSON 逐字段注释示例 | 改底盘/座位/相机时 |
 | [attachmentsdatasample.md](attachmentsdatasample.md) | 配件 JSON 逐字段示例 | 加/改配件时 |
 | [new-physics.md](new-physics.md) | 当前轮式物理详细模型（数据如何进物理） | 调物理 |
-| [physics.md](physics.md) | 早期 M12 驾驶物理设计文档 | 历史/物理沿革 |
+| [powertrain.md](powertrain.md) | **动力总成**：引擎扭矩/变速箱/涡轮/倒挡/空转（现实原理 + 数据 + 代码改法） | 调驾驶手感 / 做引擎变速箱内容 |
+| [physics.md](physics.md) | **已归档**的早期 M12 驾驶物理设计 | 仅历史参考 |
 | [m12-animation.md](m12-animation.md) | 模型动画/渲染/轮胎转向细节 | 改渲染 |
 | [roadmap.md](roadmap.md) | S 阶段进度、待办、待决策 | 规划 |
 | [devlog.md](devlog.md) | 按日期记录的开发日志（含大量“为什么这么改”） | 回溯某改动 |
@@ -373,3 +407,11 @@
 | SEATS 同步字段 | 服务端维护的“座位序号→乘客UUID”，让所有人一致 |
 | CUSTOM_DATA | 蓝图/车钥匙存 `{vehicle, parts}` 的数据组件 |
 | advanced 相机 | 数据驱动的第一/第三人称车体锚点相机（Mixin/事件实现） |
+| 动力总成 / Powertrain | 引擎扭矩曲线 × 变速箱齿比 × 涡轮增压 的组合；由 `resolve` 组装，缺引擎或变速箱则不组装（回退旧曲线） |
+| 延迟点火 / 回退曲线 | 引擎的 `acceleration phase`：**没装变速箱时**才用的速度→加速度曲线 |
+| `transmission` / 变速箱 | 独立配件类型，提供 `gearbox` 齿比与换挡时间；**自动挡**，换挡转速由引擎功率峰值推导 |
+| `turbocharger` / 强制进气 | 独立配件类型（单涡轮 / 双涡轮 / 机械增压三种共用），提供 `turbo` 增压增益与迟滞；是引擎扭矩的倍率，不独立产生动力 |
+| `wheel radius` | 轮胎配件字段（米），动力链最后一环；换轮胎会改变极速 |
+| 弹匣供弹 / 弹链供弹 | 写了 `magazine size` = 弹匣（自动逐发装填）；不写 = 弹链（每发直接从背包扣） |
+| 腾空空转 | 腾空时转速脱离车轮、由油门控制（落地切回）；只喂转速表与涡轮，不参与受力 |
+| 增压表 | `tb0`~`tb30` 映射 boost 0~1，仅**有强制进气时**才画；与转速表用同一条平滑规则 |

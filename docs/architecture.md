@@ -12,15 +12,15 @@
 
 载具通过**物理类型**定义其运动行为。当前规划 5 种物理类型：
 
-| 物理类型 | 说明 | 默认包载具 |
-| --- | --- | --- |
-| 轮胎物理 | 陆地轮式行驶 | 疣猪号、猫鼬号 |
-| 履带物理 | 陆地履带行驶 | 天蝎号 |
-| 直升机物理 | 空中旋翼飞行 | 猎鹰号 |
-| 固定翼物理 | 空中固定翼飞行 | 鹈鹕号 |
-| 幽灵物理 | 地面悬浮 / 反重力 | 幽灵号 |
+| 物理类型 | 说明 | 默认包载具 | 状态 |
+| --- | --- | --- | --- |
+| 轮胎物理 `vehicle_wheel` | 陆地轮式行驶 | 疣猪号、猫鼬号 | **已实现**（[new-physics.md](new-physics.md) / [powertrain.md](powertrain.md)） |
+| 履带物理 | 陆地履带行驶 | 天蝎号 | 未实现 |
+| 直升机物理 | 空中旋翼飞行 | 猎鹰号 | 未实现 |
+| 固定翼物理 | 空中固定翼飞行 | 鹈鹕号 | 未实现 |
+| 幽灵物理 | 地面悬浮 / 反重力 | 幽灵号 | 未实现 |
 
-> 物理类型的具体细分与建模方式**待设计 / 待决策**。
+> 底盘用 `"physics": "<类型>"` 做**物理门控**（当前只认 `"vehicle_wheel"`，其它值会走静态占位符）。其余物理类型的建模方式**待设计**。
 
 ### 2.1 多物理载具
 
@@ -28,19 +28,17 @@
 
 - 示例：鹈鹕号的**垂直起降（VTOL）模式**可在**直升机物理**与**固定翼物理**之间切换。
 
-## 3. 载具框架设计方向
+## 3. 载具框架（已实现）
 
-> 待设计：以下为方向性规划，随开发阶段落地。
+- **物理类型抽象**：底盘 `physics` 字段决定行为差异，当前落地 `vehicle_wheel`；
+- **载具实体**：`VehicleWheelEntity` —— 生成 / 座位与乘客 / 碰撞与破坏 / 载具血量与可靠度 / 客户端预测；
+- **注册体系**：NeoForge `DeferredRegister`（物品 / 方块 / 方块实体 / 实体 / 菜单 / 创造标签 / 伤害类型 / 网络包）；
+- **客户端渲染**：底盘 GeoModel + 按配件绑定骨渲染独立 geo 模型（`VehiclePartLayer`）、炮塔动画、第一/第三人称驾驶摄像机（含座位锚点与炮手视角）；
+- **HUD**：驾驶 HUD（速度/转速表盘、生命值、侧向 G、挡位）与炮手准心（含开火热度着色）。实现见 [HaloOmniMotiveClient.java](../src/main/java/com/cmhh/haloomnimotive/HaloOmniMotiveClient.java) 的 `onRenderGui`。
 
-- **物理类型抽象**：以物理类型决定行为差异（移动约束、重力处理、转向、抓地等）；
-- **载具实体基类**：统一的生成、驾驶/座位、乘客交互、碰撞、销毁生命周期；
-- **注册体系**：沿用 NeoForge `DeferredRegister`（实体、物品等）；
-- **客户端渲染**：模型加载与绑定、第一/第三人称驾驶摄像机；
-  - **待决策**：HUD（速度 / 海拔等）方案。
+## 4. 内容包加载机制（已实现）
 
-## 4. 内容包加载机制
-
-> 已落地 S1-2 框架（通用载具实体 `vehicle_wheel` + 包加载）。载具数值属性（质量/速度/可靠度等）与第三方包 `assets/` 资源加载仍**待设计**。
+> 通用载具实体 `vehicle_wheel` + 包加载、载具数值属性（质量/速度/可靠度/动力总成等）、第三方包 `assets/` 资源加载**均已落地**。
 
 ### 4.1 设计目标
 
@@ -49,27 +47,37 @@
 
 ### 4.2 内容包结构（已实现）
 
-包加载由配置 `custom_pack` 登记包名（默认 `["default_vehicle"]`，内置包）。玩家包放在固定目录 `config/haloomnimotive/packs/<包名>/`；`default_vehicle` 内置在模组 jar 的 `packs/default_vehicle/`（同格式，默认已登记）。**后列包覆盖前列**的同 id 定义。
+包加载由配置 `CUSTOM_PACKS` 登记包名（默认 `["default_vehicle"]`，内置包）。玩家包放在固定目录 `config/haloomnimotive/packs/<包名>/`；`default_vehicle` 内置在模组 jar 的 `packs/default_vehicle/`（同格式，默认已登记）。**后列包覆盖前列**的同 id 定义。
 
 ```
 <pack>/
 ├── info                        # 包元信息：{name, version, author, description}
-└── data/
-    ├── base/<id>.json          # 底盘规格：外观 + 属性(mass/health/reliability/turning radius/
-    │                           #   engine efficiency/high-speed steering lock/physics) + 配件目录(attachments)
-    │                           #   + 配方(recipe) + 座位(passenger，可选，缺省回退单驾驶座)
-    └── attachments/<part>/<id>.json  # 配件：{id, tag, model?, texture?, bones[], mirrorBones[], mass, health,
-                                      #   reliability, tank size, 及按类型的物理字段（轮胎/引擎/悬挂）}
+├── pack.mcmeta                 # 资源包元数据（让本包的 assets/ 能被当成资源包挂载）
+├── data/
+│   ├── base/<id>.json          # 底盘规格：外观 + 属性(mass/health/reliability/turning radius/
+│   │                           #   tank size/engine efficiency/high-speed steering lock/physics)
+│   │                           #   + 配件目录(attachments) + 配方(recipe) + 座位(passenger，可选)
+│   └── attachments/<part>/<id>.json  # 配件：{id, tag, model?, texture?, bones[], mirrorBones[], mass, health,
+│                                     #   reliability, tank size, 及按类型的物理字段}
+│                                     #   类型目录现有：wheel / engine / transmission / turbocharger /
+│                                     #   suspension / front bumper / rear bumper / fuel tank /
+│                                     #   other(电子设备/座位) / turret
+└── assets/<ns>/                # 本包的模型 / 贴图 / 动画 / 配件本地化
+    ├── geo/…  textures/…  animations/…
+    └── lang/part/<id>.json     # 配件显示名 {zh_cn, en_us}
 ```
 
-解析链：实体 NBT `vehicle` + `parts`（`{partType: id}`）→ `PackManager.resolve(vehicleId, parts)` → 底盘 + 已装配配件 → 最终属性（质量/生命/可靠度/转向半径/引擎曲线/抓地极限等）与渲染绑定。完整格式见 [m12datasample.md](m12datasample.md) / [attachmentsdatasample.md](attachmentsdatasample.md)；物理见 [new-physics.md](new-physics.md)。
+解析链：实体 NBT `vehicle` + `parts`（`{partType: id}`）→ `PackManager.resolve(vehicleId, parts)` → 底盘 + 已装配配件 → 最终属性（质量/生命/可靠度/转向半径/抓地极限/**动力总成**等）与渲染绑定。完整格式见 [m12datasample.md](m12datasample.md) / [attachmentsdatasample.md](attachmentsdatasample.md)；物理见 [new-physics.md](new-physics.md)，动力总成见 [powertrain.md](powertrain.md)。
 
-底盘 `data/base/<id>.json` 决定主模型（GeckoLib GeoModel）与**物理门控**（`physics:"vehicle_wheel"` 才跑轮胎物理）；`attachments` 目录定义各配件标签的骨绑定（含轮子 6 骨转向）、外观覆盖、可见性与不兼容。已装配配件由 `VehiclePartLayer` 按其绑定骨渲染独立 geo 模型；`visibility:false` 不渲染配件模型（底盘骨作外观覆盖）。无底盘的 vehicle_wheel → 静态占位符（占位模型、无物理）。
+**动力总成的聚合规则**：引擎配件提供扭矩曲线、变速箱配件提供齿比、涡轮配件提供增压；**必须同时装到引擎与变速箱**，`resolve` 才会组装出一个 `Powertrain`，否则回退到引擎的 `acceleration phase` 曲线。轮胎的 `wheel radius` 也参与其中。
 
-资源路径用标准 ResourceLocation（如 `default_vehicle:geo/m12.geo.json`）。**内置 default_vehicle 的模型/贴图资产位于 mod 内置 `assets/default_vehicle/` 命名空间**（mod 自带资源包恒定加载，保证可用，与 HUD 贴图同机制）；包文件夹只保留 `info` + `data` 定义。首次启动 `PackManager.ensureBundledPacksOnDisk` 把 `info`+`data` 拷贝到 `config/haloomnimotive/packs/<name>/`（定义可编辑、与玩家包一致）。**第三方玩家包**若自带资产，用 `<pack>/assets/` 文件夹（`HaloOmniMotiveClient.onAddPackFinders` 的 `RepositorySource` + `PathPackResources` 注册为客户端资源包，需 `pack.mcmeta`）。GeckoLib 在资源重载时按命名空间烘焙 `geo/` 资源。
+底盘 `data/base/<id>.json` 决定主模型（GeckoLib GeoModel）与**物理门控**（`physics:"vehicle_wheel"` 才跑轮胎物理）；`attachments` 目录定义各配件标签的骨绑定（含轮子 6 骨转向）、外观覆盖、可见性与不兼容。**设计台与车床的槽位直接由这张目录生成**，所以新增一个配件标签就自动多一个槽位，不需要改 UI 代码。已装配配件由 `VehiclePartLayer` 按其绑定骨渲染独立 geo 模型；`visibility:false` 不渲染配件模型（底盘骨作外观覆盖，引擎/变速箱/涡轮这类内部件就是这样）。无底盘的 vehicle_wheel → 静态占位符（占位模型、无物理）。
+
+资源路径用标准 ResourceLocation（如 `default_vehicle:geo/m12.geo.json`）。**内置包的模型/贴图资产随包放在 `<pack>/assets/<ns>/`**，由 `HaloOmniMotiveClient.onAddPackFinders` 注册为客户端资源包（`RepositorySource` + `PathPackResources`，需要 `pack.mcmeta`）——所以内置包与第三方玩家包的资产机制是同一套。首次启动 `PackManager.ensureBundledPacksOnDisk` 把内置包的 `info` + `data` + `assets` 同步到 `config/haloomnimotive/packs/<name>/`（**内容有差异就覆盖**，所以改了源文件重启即生效；定义因此可以直接在磁盘上改）。GeckoLib 在资源重载时按命名空间烘焙 `geo/` 资源。
 
 ### 4.3 待设计 / 待决策项
 
-- [ ] 载具定义 JSON Schema 的数值属性（质量、速度、可靠度等——S1-3 改装系统）
-- [ ] 缺失资源 / 格式错误时的降级与报错策略（当前缺失外观会 warn + 占位）
-- [ ] 是否支持运行时热加载（TACZ 相关机制参考）
+- [x] 载具定义格式与数值属性 —— 已落地（[m12datasample.md](m12datasample.md) / [attachmentsdatasample.md](attachmentsdatasample.md)）
+- [x] 第三方包自带资产的加载 —— 与内置包同一套（`<pack>/assets/` + `pack.mcmeta`）
+- [ ] 缺失资源 / 格式错误时的降级与报错策略（当前缺失外观会 warn + 占位；坏数据会记错误并回退）
+- [ ] 是否支持运行时热加载（TACZ 相关机制参考）—— 目前需重启

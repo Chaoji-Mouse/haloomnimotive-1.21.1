@@ -1,0 +1,67 @@
+{
+  "id": "m68gau",
+  "tag": "vertical turret",
+  "model": "default_vehicle:geo/appearance/turret_gau.json",
+  "texture": "default_vehicle:textures/appearance/turret_gau.png",
+  "crosshair": "default_vehicle:textures/hud/crosshair_gau.png",
+  "animation": "default_vehicle:animations/turret_gau.animation.json",
+  "mass": 100,
+  "health": 20,
+  "reliability": -0.2,
+  "yawspeed":180,
+  "pitchspeed":180,
+  "yawlimits":[-180,180],
+  "pitchlimits":[-30,60],
+  "obb":[
+    {"position":[0,0,0],"size":[1.5,2,1.5]}
+  ],
+  "weapon":[
+    {
+      "ammo":"ap_bullet_core",
+      "rpm": 600,
+      "heat per shot": 100,
+      "heat": 100,
+      "cooldown": 3,
+      "damage": 50,
+      "initial speed":2000,
+      "spread": 0.3,
+      "range": 256,
+      "decay start": 128,
+      "magazine type": "chain",
+      "fire mode": "single",
+      "life":1,
+      "explosion":{
+        "radius": 1,
+        "damage": 10,
+        "knockback": 1,
+        "destroy blocks": true
+      }
+    }
+  ],
+  "view":{
+    "first-person offset":{
+      "position":[0,2.2,1.3],
+      "canzoom":true,
+      "zoom distance":1.5,
+      "axial rotation":true,
+      "axial yaw":[0,0,0],
+      "axial pitch":[0,1.25,1]
+    },
+    "third-person offset":{
+      "anchor":[0,2.5,0],
+      "distance":3
+    }
+  },
+  "muzzle":{
+    "position":[0,2,1.5],
+    "axial rotation":true,
+    "axial yaw":[0,0,0],
+    "axial pitch":[0,1.25,1]
+  },
+  "recipe":[
+    "minecraft:iron_ingot 27",
+    "minecraft:slime_ball 6",
+    "minecraft:leather 1",
+    "minecraft:redstone 32"
+  ]
+}

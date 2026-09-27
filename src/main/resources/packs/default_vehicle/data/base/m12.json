@@ -11,6 +11,9 @@
   "turning radius": 8,
   "tank size": 1000,
   "engine efficiency":1,
+  "obb":[
+    {"position":[0,0,0],"size":[3.0,2.5,5.0]}
+  ],
   "attachments": {
     "medium wheel":{
       "bone":{
@@ -31,7 +34,8 @@
       "incompatible":[
         "extra seats"
       ],
-      "nonessential":true
+      "nonessential":true,
+      "index":0
     },
     "extra seats":{
       "bone":"turret",
@@ -39,12 +43,22 @@
       "visibility":true,
       "incompatible":[
         "vertical turret",
-        "balanced electronic devices"
+        "electronic devices"
       ],
-      "nonessential":true
+      "nonessential":true,
+      "obb":[
+        {"position":[0,1,-2],"size":[3,1,2]}
+      ]
     },
     "car engine":{
       "visibility":false
+    },
+    "transmission":{
+      "visibility":false
+    },
+    "turbocharger":{
+      "visibility":false,
+      "nonessential":true
     },
     "electronic devices":{
       "bone":"electronic_devices",
@@ -59,19 +73,28 @@
       "bone":"extra_gas",
       "appearance cover":"extra_gas",
       "visibility":false,
-      "nonessential":true
+      "nonessential":true,
+      "obb":[
+        {"position":[0,1,-3],"size":[2,0.5,0.3]}
+      ]
     },
     "front bumper":{
       "bone":"front_bumper",
       "appearance cover":"front_bumper",
       "visibility":true,
-      "nonessential":true
+      "nonessential":true,
+      "obb":[
+        {"position":[0,0.7,2],"size":[2,0.5,0.5]}
+      ]
     },
     "rear bumper":{
       "bone":"rear_bumper",
       "appearance cover":"rear_bumper",
       "visibility":true,
-      "nonessential":true
+      "nonessential":true,
+      "obb":[
+        {"position":[0,0.7,-3],"size":[3,0.5,0.5]}
+      ]
     },
     "tail wing":{
       "nonessential":true
@@ -92,17 +115,23 @@
     {
       "position":[0.5, 1.0, 0.0],
       "is driver":true,
-      "use advanced first-person":true,
+      "advanced first-person":true,
       "advanced first-person offset":{
-        "position":[0.3, 2.0, 0.3],
-        "bone":"base"
+        "position":[0.3, 2.0, 0.3]
       },
       "advanced third-person":true,
       "advanced third-person offset":{
         "anchor":[0, 2, 0],
-        "distance":4,
-        "bone":"base"
+        "distance":4
       }
+    },
+    {
+      "position":[0, 1.5, -2],
+      "is driver":false,
+      "prerequisites":[
+        "vertical turret"
+      ],
+      "turret index":0
     },
     {
       "position":[-0.7, 1.6, -0.5],
@@ -126,28 +155,28 @@
       "yaw max":-90
     },
     {
-      "position":[0.5, 1, -3],
+      "position":[0.5, 1, -1],
       "is driver":false,
       "prerequisites":[
         "extra seats"
       ]
     },
     {
-      "position":[-0.5, 1, -3],
+      "position":[-0.5, 1, -1],
       "is driver":false,
       "prerequisites":[
         "extra seats"
       ]
     },
     {
-      "position":[0.5, 1, -3.5],
+      "position":[0.5, 1, -2],
       "is driver":false,
       "prerequisites":[
         "extra seats"
       ]
     },
     {
-      "position":[-0.5, 1, -3.5],
+      "position":[-0.5, 1, -2],
       "is driver":false,
       "prerequisites":[
         "extra seats"

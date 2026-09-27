@@ -1,0 +1,18 @@
+{
+  "id": "turbo_std",
+  "tag": "turbocharger",
+  "mass": 35,
+  "health": 5,
+  "reliability": -0.1,
+  "turbo": {
+    "boost": 0.45,
+    "spin up ratio": 0.42,
+    "full boost ratio": 0.75,
+    "lag": 0.4
+  },
+  "recipe": [
+    "minecraft:iron_ingot 4",
+    "minecraft:redstone 6",
+    "minecraft:hopper 1"
+  ]
+}

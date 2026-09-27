@@ -3,15 +3,25 @@ package com.cmhh.haloomnimotive;
 import com.cmhh.haloomnimotive.block.entity.client.DesignDeskRenderer;
 import com.cmhh.haloomnimotive.block.entity.client.LatheRenderer;
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
+import com.cmhh.haloomnimotive.entity.client.GunnerCrosshair;
+import com.cmhh.haloomnimotive.entity.client.LargeCaliberBulletRenderer;
+import com.cmhh.haloomnimotive.entity.client.SeatCameraAnchor;
 import com.cmhh.haloomnimotive.entity.client.VehicleWheelRenderer;
 import com.cmhh.haloomnimotive.menu.client.DesignDeskScreen;
 import com.cmhh.haloomnimotive.menu.client.LatheScreen;
+import com.cmhh.haloomnimotive.pack.PackManager;
+import com.cmhh.haloomnimotive.pack.model.PartAppearance;
+import com.cmhh.haloomnimotive.pack.model.SeatDef;
+import com.cmhh.haloomnimotive.pack.model.TurretView;
 import com.cmhh.haloomnimotive.network.DismountVehiclePayload;
+import com.cmhh.haloomnimotive.network.GunnerAimPayload;
 import com.cmhh.haloomnimotive.network.SwitchSeatPayload;
+import com.cmhh.haloomnimotive.network.VehicleFirePayload;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.systems.RenderSystem;
 
+import net.minecraft.client.CameraType;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
@@ -44,6 +54,7 @@ import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.EntityRenderersEvent;
 import net.neoforged.neoforge.client.event.RegisterKeyMappingsEvent;
 import net.neoforged.neoforge.client.event.RenderGuiEvent;
+import net.neoforged.neoforge.client.event.RenderGuiLayerEvent;
 import net.neoforged.neoforge.client.event.RegisterMenuScreensEvent;
 import net.neoforged.neoforge.client.event.ViewportEvent;
 import net.neoforged.neoforge.event.AddPackFindersEvent;
@@ -52,6 +63,7 @@ import net.neoforged.neoforge.network.PacketDistributor;
 import org.lwjgl.glfw.GLFW;
 import net.neoforged.neoforge.client.gui.ConfigurationScreen;
 import net.neoforged.neoforge.client.gui.IConfigScreenFactory;
+import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
 
 // This class will not load on dedicated servers. Accessing client side code from here is safe.
 @Mod(value = HaloOmniMotive.MODID, dist = Dist.CLIENT)
@@ -80,6 +92,7 @@ public class HaloOmniMotiveClient {
         event.registerBlockEntityRenderer(HaloOmniMotive.DESIGN_DESK_BE.get(), DesignDeskRenderer::new);
         event.registerBlockEntityRenderer(HaloOmniMotive.LATHE_BE.get(), LatheRenderer::new);
         event.registerEntityRenderer(HaloOmniMotive.VEHICLE_WHEEL.get(), VehicleWheelRenderer::new);
+        event.registerEntityRenderer(HaloOmniMotive.LARGE_CALIBER_BULLET_ENTITY.get(), LargeCaliberBulletRenderer::new);
     }
 
     // Register content-pack asset folders (<pack>/assets) as client resource packs, so the pack's
@@ -92,6 +105,10 @@ public class HaloOmniMotiveClient {
         if (event.getPackType() != PackType.CLIENT_RESOURCES) {
             return; // geo/texture loading is client-side
         }
+        // Ensure every bundled pack (incl. its pack.mcmeta + geo/textures) is on disk BEFORE the pack
+        // repository is discovered - commonSetup also syncs, but this guards the event ordering so the
+        // default_vehicle namespace assets always resolve on the very first launch.
+        PackManager.ensureBundledPacksOnDisk();
         event.addRepositorySource(onLoad -> {
             for (String packName : Config.CUSTOM_PACKS.get()) {
                 Path assets = Paths.get("config", "haloomnimotive", "packs", packName, "assets");
@@ -128,6 +145,28 @@ public class HaloOmniMotiveClient {
     private static final int HUD_SCALE = 2; // 32px gauge frame -> HUD_SCALE*32 px on screen
     private static boolean hudTexturesPreloaded;
 
+    // Animated tachometer needle, in dial FRAMES (0..56). A tacho reading is anything but smooth - a
+    // shift, a wheel landing or the idle clamp moves the rpm in one step - so the frame index is eased
+    // towards its target once per client TICK instead of being snapped. Stepping it in the tick (not in
+    // the render) keeps the sweep speed identical no matter the frame rate. Visual only: nothing here
+    // touches the physics or the synced RPM.
+    private static final float GAUGE_FRAME_EASE = 0.45f; // fraction of the remaining gap closed per tick
+    private static float tachFrame;                      // eased tacho needle position (dial frames 0..56)
+    private static int tachFrameVehicleId = -1;          // which vehicle tachFrame belongs to
+    // Same treatment for the boost gauge (tb0..tb30): boost is even jumpier than rpm - a shift or a
+    // lift drops it a long way in one tick - so it sweeps through the frames too, by the SAME rule.
+    private static float boostFrame;                     // eased boost needle position (tb frames 0..30)
+    private static int boostFrameVehicleId = -1;         // which vehicle boostFrame belongs to
+    private static final int BOOST_FRAMES = 30;          // tb0..tb30
+
+    // Gunner's FIXED centre reticle: shown at screen centre in both POVs while the player mans a turret
+    // (third-person vanilla draws no crosshair at all; the first-person vanilla one is cancelled by
+    // onVanillaCrosshairLayer so the two never overlap). 16x16 PNG in the mod's own assets.
+    private static final ResourceLocation GUNNER_CROSSHAIR = ResourceLocation.fromNamespaceAndPath(
+            HaloOmniMotive.MODID, "textures/hud/center_dot.png");
+    private static final int GUNNER_CROSSHAIR_SIZE = 16;
+    private static final int GUNNER_CROSSHAIR_HALF = GUNNER_CROSSHAIR_SIZE / 2;
+
     // Load every HUD frame into the TextureManager up-front so a frame referenced for the first
     // time mid-render can never flash the purple missing-texture tile.
     private static void preloadHudTextures() {
@@ -148,6 +187,10 @@ public class HaloOmniMotiveClient {
         for (String s : new String[]{"r", "d", "n"}) {
             tm.getTexture(ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/" + s + ".png"));
         }
+        for (int i = 0; i <= BOOST_FRAMES; i++) { // forced-induction gauge (tb0..tb30)
+            tm.getTexture(ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/tb" + i + ".png"));
+        }
+        tm.getTexture(GUNNER_CROSSHAIR); // gunner's fixed centre reticle (16x16)
     }
 
     @SubscribeEvent
@@ -165,7 +208,15 @@ public class HaloOmniMotiveClient {
         }
 
         double speedKmh = vehicle.getDisplaySpeed() * 3.6;
-        int frame = (int) Math.round(Mth.clamp(speedKmh / vehicle.getMaxSpeedKmh() * 56.0, 0, 56));
+        double rpm = vehicle.getDisplayRpm();
+        double redline = vehicle.getRedlineRpm();
+        boolean tacho = vehicle.hasDrivetrain() && redline > 0.0;
+        // The dial is the TACHOMETER on a geared vehicle - the 0..56 frame set is remapped to
+        // rpm/redline instead of speed/max speed - and stays a speedometer on legacy vehicles, so
+        // both kinds keep a meaningful full-scale sweep. On a geared vehicle the frame comes from the
+        // needle eased in onClientTick, so an abrupt rpm change sweeps through the frames instead of
+        // jumping straight to the target one; a legacy speedometer keeps its instant mapping.
+        int frame = tacho ? (int) Math.round(tachFrame) : dialFrame(vehicle);
         ResourceLocation tex = ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/" + frame + ".png");
         int gFrame = (int) Math.round(Mth.clamp(-vehicle.getDisplayLatG() / 2.0 * 6.0, -6, 6));
         ResourceLocation gTex = ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/g" + gFrame + ".png");
@@ -203,6 +254,20 @@ public class HaloOmniMotiveClient {
         gui.blit(hpTex, 0, 0, 0, 0.0f, 0.0f, 64, 32, 64, 32);
         gui.pose().popPose();
 
+        // Boost gauge (forced induction only): tb0..tb30 map to boost 0..1, the same 64x32 frame size and
+        // the same centre-on-the-dial offset as the health bar above. Its frame comes from the needle
+        // eased in updateTachNeedle, swept by the same rule as the tacho, so a shift or a lift - both of
+        // which drop boost in one tick - glides down the frames instead of snapping.
+        if (vehicle.hasForcedInduction()) {
+            int tbFrame = (int) Math.round(Mth.clamp(boostFrame, 0.0f, (float) BOOST_FRAMES));
+            ResourceLocation tbTex = ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/tb" + tbFrame + ".png");
+            gui.pose().pushPose();
+            gui.pose().translate(x - hpOffsetX, y, 0);
+            gui.pose().scale(HUD_SCALE, HUD_SCALE, 1.0f);
+            gui.blit(tbTex, 0, 0, 0, 0.0f, 0.0f, 64, 32, 64, 32);
+            gui.pose().popPose();
+        }
+
         // Lateral-G indicator layered on the dial face (same position): frames g-6..g6 map to
         // -2..+2 G (left max grip G x2 .. right max lateral G x2).
         gui.pose().pushPose();
@@ -211,24 +276,35 @@ public class HaloOmniMotiveClient {
         gui.blit(gTex, 0, 0, 0, 0.0f, 0.0f, 32, 32, 32, 32);
         gui.pose().popPose();
 
-        // Gear indicator layered on the dial face (same position): R = reverse, D = drive (moving),
-        // N = neutral (stopped).
-        String gear = "d";
-        if (vehicle.isReversing()) {
-            gear = "r";
-        } else if (vehicle.getDisplaySpeed() < 0.5) {
-            gear = "n";
+        // Dial-face plate: R = reverse, N = neutral (stopped), D = drive. A geared vehicle in a FORWARD
+        // gear draws no plate at all - its gear NUMBER is drawn as text in the same spot (below) - while
+        // a vehicle with no drivetrain keeps the plain "d" it always had (docs/powertrain.md §7.1).
+        int gearCode = vehicle.getDisplayGear();
+        String plate = vehicle.isReversing() ? "r"
+                : vehicle.getDisplaySpeed() < 0.5 ? "n"
+                : (!tacho || gearCode < 1) ? "d" : null;
+        if (plate != null) {
+            ResourceLocation gearTex = ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/" + plate + ".png");
+            gui.pose().pushPose();
+            gui.pose().translate(x, y, 0);
+            gui.pose().scale(HUD_SCALE, HUD_SCALE, 1.0f);
+            gui.blit(gearTex, 0, 0, 0, 0.0f, 0.0f, 32, 32, 32, 32);
+            gui.pose().popPose();
+        } else {
+            // Gear number drawn as TEXT where the plate would sit: the plate glyphs live on texture rows
+            // 6..10, so HUD_SCALE * 6 lands the text on the same line.
+            String gearText = String.valueOf(gearCode);
+            gui.drawString(mc.font, gearText, x + (size - mc.font.width(gearText)) / 2,
+                    y + 6 * HUD_SCALE, 0xFFFFFFFF);
         }
-        ResourceLocation gearTex = ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/" + gear + ".png");
-        gui.pose().pushPose();
-        gui.pose().translate(x, y, 0);
-        gui.pose().scale(HUD_SCALE, HUD_SCALE, 1.0f);
-        gui.blit(gearTex, 0, 0, 0, 0.0f, 0.0f, 32, 32, 32, 32);
-        gui.pose().popPose();
 
-        // Speed number centered on the dial; above 80% of max speed it flashes red/white every 2 ticks.
+        // Road speed centered on the dial. The dial SWEEP is engine speed on a geared vehicle (it is a
+        // tacho) while the number stays the speed, so the two readings complement each other. The flash
+        // follows the sweep: the redline on a geared vehicle, 80% of top speed on a legacy one.
+        boolean atRedline = tacho && rpm >= redline * 0.92;
         int color = 0xFFFFFFFF;
-        if (speedKmh >= vehicle.getMaxSpeedKmh() * 0.8 && (mc.level.getGameTime() / 2 & 1) == 0) {
+        if ((tacho ? atRedline : speedKmh >= vehicle.getMaxSpeedKmh() * 0.8)
+                && (mc.level.getGameTime() / 2 & 1) == 0) {
             color = 0xFFFF3030;
         }
         String text = String.valueOf((int) Math.round(speedKmh));
@@ -237,10 +313,198 @@ public class HaloOmniMotiveClient {
         gui.drawString(mc.font, text, tx, ty, color);
     }
 
+    // Gunner reticles HUD, on top of the frame. Independent of onRenderGui (that one returns early for
+    // non-drivers): the fixed centre crosshair draws whenever the local player mans a turret seat (both
+    // POVs), and the projected ballistic crosshair draws where the round would land (GunnerCrosshair
+    // gates itself on the part's `crosshair` texture field).
+    @SubscribeEvent
+    static void onRenderGunnerCrosshair(RenderGuiEvent.Post event) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.level == null) {
+            return;
+        }
+        float pt = event.getPartialTick().getGameTimeDeltaPartialTick(false);
+        if (playerIsGunner(mc)) {
+            // Fixed reticle at screen centre (the vanilla one was cancelled for gunners, so this is the
+            // only centre crosshair in first person; in third person vanilla draws none either).
+            GuiGraphics gui = event.getGuiGraphics();
+            int cx = mc.getWindow().getGuiScaledWidth() / 2;
+            int cy = mc.getWindow().getGuiScaledHeight() / 2;
+            RenderSystem.enableBlend();
+            RenderSystem.defaultBlendFunc();
+            gui.blit(GUNNER_CROSSHAIR, cx - GUNNER_CROSSHAIR_HALF, cy - GUNNER_CROSSHAIR_HALF,
+                    0, 0.0f, 0.0f, GUNNER_CROSSHAIR_SIZE, GUNNER_CROSSHAIR_SIZE,
+                    GUNNER_CROSSHAIR_SIZE, GUNNER_CROSSHAIR_SIZE);
+            RenderSystem.disableBlend();
+        }
+        GunnerCrosshair.render(event.getGuiGraphics(), pt);
+    }
+
+    // Drop the vanilla centre crosshair while the local player mans a turret: the gunner reticle HUD
+    // draws the mod's centre reticle instead, and the two overlapping in first person would look wrong.
+    @SubscribeEvent
+    static void onVanillaCrosshairLayer(RenderGuiLayerEvent.Pre event) {
+        if (!event.getName().equals(VanillaGuiLayers.CROSSHAIR)) {
+            return;
+        }
+        if (playerIsGunner(Minecraft.getInstance())) {
+            event.setCanceled(true);
+        }
+    }
+
+    private static boolean playerIsGunner(Minecraft mc) {
+        return mc.player != null && mc.player.getVehicle() instanceof VehicleWheelEntity vehicle
+                && vehicle.turretIndexOf(mc.player) >= 0;
+    }
+
+    // TEMP debug: round a coordinate to 3 decimals for the [aim] diagnostics log.
+    private static double r(double v) {
+        return (double) Math.round(v * 1000.0) / 1000.0;
+    }
+
+    // The zoomable turret view for the local gunner (equipped part `view` with canZoom + a zoom
+    // distance), or null. Right-click "aim down sight" is only offered when this is present.
+    private static TurretView gunnerZoomView(Minecraft mc) {
+        if (mc.player == null) {
+            return null;
+        }
+        if (!(mc.player.getVehicle() instanceof VehicleWheelEntity vehicle)) {
+            return null;
+        }
+        if (vehicle.turretIndexOf(mc.player) < 0) {
+            return null;
+        }
+        SeatDef seat = vehicle.seatDefOf(mc.player);
+        if (seat == null) {
+            return null;
+        }
+        PartAppearance part = SeatCameraAnchor.weaponPartFor(vehicle, seat.turretIndex());
+        if (part == null) {
+            return null;
+        }
+        TurretView view = part.view();
+        if (view == null || !view.canZoom() || view.zoomDistance() <= 0.0) {
+            return null;
+        }
+        return view;
+    }
+
+    // Per-tick RMB zoom state: while a zoomable gunner holds right-click the camera is forced to first
+    // person (so it also zooms in from third person), snapping back out and restoring the camera type
+    // active before the press when released / the seat or weapon is left. The FOV snap itself is applied
+    // in onComputeFov while gunnerZoomWasActive.
+    private static void updateGunnerZoom(Minecraft mc) {
+        boolean active = mc.options.keyUse.isDown() && gunnerZoomView(mc) != null;
+        if (active) {
+            if (!gunnerZoomWasActive) {
+                gunnerZoomSavedType = mc.options.getCameraType();
+            }
+            if (mc.options.getCameraType() != CameraType.FIRST_PERSON) {
+                mc.options.setCameraType(CameraType.FIRST_PERSON);
+            }
+        } else if (gunnerZoomWasActive) {
+            if (gunnerZoomSavedType != null) {
+                mc.options.setCameraType(gunnerZoomSavedType);
+            }
+            gunnerZoomSavedType = null;
+        }
+        gunnerZoomWasActive = active;
+    }
+
+    // Send the gunner's current ACTUAL centre-crosshair aim (world point under the real eye for this
+    // camera mode) to the server every tick while it mans a muzzle-rig turret, so fired rounds are zeroed
+    // on the fixed crosshair (VehicleWheelEntity.fireWeapon aims at this point).
+    // Last muzzle/target sent to the server; used to skip redundant aim packets (only resend when they
+    // actually moved, or while firing / every so often as a heartbeat).
+    private static Vec3 lastAimMuzzle;
+    private static Vec3 lastAimTarget;
+    private static Vec3 lastAimDir;
+
+    private static void updateGunnerAim(Minecraft mc) {
+        if (mc.player == null || mc.level == null) {
+            lastAimMuzzle = null;
+            lastAimTarget = null;
+            return;
+        }
+        if (!(mc.player.getVehicle() instanceof VehicleWheelEntity vehicle)) {
+            lastAimMuzzle = null;
+            lastAimTarget = null;
+            return;
+        }
+        if (mc.level.getGameTime() % 20 == 0) { // TEMP debug: report where the rider sits, once/sec
+            int ti = vehicle.turretIndexOf(mc.player);
+            SeatDef debugSeat = vehicle.seatDefOf(mc.player);
+            HaloOmniMotive.LOGGER.info("[ride] seated={} turretIndex={} controlling={} vehicleY={}",
+                    debugSeat != null, ti, vehicle.getControllingPassenger() == mc.player, r(vehicle.getY()));
+        }
+        int turretIndex = vehicle.turretIndexOf(mc.player);
+        if (turretIndex < 0) {
+            lastAimMuzzle = null;
+            lastAimTarget = null;
+            return;
+        }
+        SeatDef seat = vehicle.seatDefOf(mc.player);
+        if (seat == null) {
+            lastAimMuzzle = null;
+            lastAimTarget = null;
+            return;
+        }
+        PartAppearance part = SeatCameraAnchor.weaponPartFor(vehicle, seat.turretIndex());
+        if (part == null || part.muzzle() == null || part.muzzle().cameraOffset() == null
+                || part.weapons().isEmpty()) {
+            lastAimMuzzle = null; // only muzzle-rig weapons use the zeroed aim
+            lastAimTarget = null;
+            return;
+        }
+        double maxDist = part.weapons().get(0).range() > 0.0 ? part.weapons().get(0).range() : 256.0;
+        // What the gunner is REQUESTING (the centre crosshair's ray = the camera's forward, whose tilt the
+        // raw entity look lacks - the turret traverses toward this, clamped by the part's arc/elevation
+        // limits) versus where the barrel ACTUALLY points right now (the synced turret aim, trailing the
+        // request by `yawspeed`/`pitchspeed`). The round follows the barrel, so the zeroed target is taken
+        // along the ACTUAL aim; the request only steers the turret.
+        Vec3 request = GunnerCrosshair.aimDirection(mc);
+        Vec3 actual = SeatCameraAnchor.turretAimDirection(vehicle, 0.0f);
+        Vec3 eye = GunnerCrosshair.actualAimOrigin(mc, vehicle, mc.player, 0.0f);
+        Vec3 target = GunnerCrosshair.surfaceTarget(mc.level, mc.player, eye, actual, maxDist);
+        // True barrel tip from the TURRET origin (mount bone pivot), not the gunner seat.
+        Vec3 muzzle = SeatCameraAnchor.muzzleWorld(vehicle, seat.turretIndex(), part.muzzle(), 0.0f);
+        if (muzzle == null) {
+            return;
+        }
+        // Resend only when the aim actually moved (>0.25 m) or while firing, plus a 10 Hz heartbeat so a
+        // fresh seat always reaches the server quickly. (surfaceTarget is a short bounded ray now, so the
+        // per-tick recompute is cheap; this just trims the packet stream.)
+        // Resend when the barrel or its zeroed target moved (>0.25 m), when the REQUESTED direction moved
+        // (the turret must keep traversing toward it even once the barrel is pinned at a limit), or while
+        // firing, plus a 10 Hz heartbeat so a fresh seat reaches the server quickly. (surfaceTarget is a
+        // short bounded ray now, so the per-tick recompute is cheap; this just trims the packet stream.)
+        boolean firing = mc.options.keyAttack.isDown();
+        boolean moved = lastAimTarget == null || lastAimMuzzle == null || lastAimDir == null
+                || lastAimTarget.distanceToSqr(target) > 0.25 * 0.25
+                || lastAimMuzzle.distanceToSqr(muzzle) > 0.25 * 0.25
+                || lastAimDir.distanceToSqr(request) > 1.0e-4;
+        boolean heartbeat = mc.level.getGameTime() % 10 == 0;
+        if (!(firing || moved || heartbeat)) {
+            return;
+        }
+        lastAimMuzzle = muzzle;
+        lastAimTarget = target;
+        lastAimDir = request;
+        if (mc.level.getGameTime() % 20 == 0) { // TEMP debug: once per second
+            HaloOmniMotive.LOGGER.info("[aim] eye=({},{},{}) target=({},{},{}) muzzle=({},{},{}) req=({},{},{})",
+                    r(eye.x), r(eye.y), r(eye.z),
+                    r(target.x), r(target.y), r(target.z),
+                    r(muzzle.x), r(muzzle.y), r(muzzle.z),
+                    r(request.x), r(request.y), r(request.z));
+        }
+        PacketDistributor.sendToServer(new GunnerAimPayload(muzzle, target, request));
+    }
+
     private static boolean cameraWasFollowing; // whether the velocity-follow was active last tick
     private static KeyMapping dismountKey;     // hold J for 3s to dismount
     private static int dismountHoldTicks;
     private static KeyMapping switchSeatKey;   // press X to move to the next free seat
+    private static boolean fireKeyWasDown;     // last sent LEFT-mouse hold state (edge -> VehicleFirePayload)
 
     // First-person tilt of a rider's view with the vehicle (advanced first-person): the camera banks
     // with the vehicle's visual roll and pitches with its visual pitch. Positive visualPitch = nose up
@@ -248,6 +512,18 @@ public class HaloOmniMotiveClient {
     // Flip the sign constant if the corresponding direction feels inverted in-game.
     private static final float FP_TILT_PITCH = -1.0f;
     private static final float FP_TILT_ROLL = 1.0f;
+
+    // Gunner RMB "aim down sight": right-click (keyUse) is otherwise unused for gunners (interactions
+    // are blocked by the input mixins), so holding it while in a zoomable turret (part view canZoom)
+    // snaps the camera to first person and snaps the FOV to base / zoomDistance (no animation). On
+    // release the camera returns to the type that was active before the press.
+    private static boolean gunnerZoomWasActive;           // RMB zoom held last tick
+    private static CameraType gunnerZoomSavedType;        // camera type to restore on release (null = none)
+
+    // The final vertical FOV (degrees) the CURRENT frame was rendered with, captured in onComputeFov.
+    // The gunner projected crosshair projects with this so it stays aligned with the world under the RMB
+    // zoom (its base fov option would drift from the real zoomed projection).
+    public static double currentFrameFov = 70.0;
 
     @SubscribeEvent
     static void onRegisterKeyMappings(RegisterKeyMappingsEvent event) {
@@ -264,6 +540,55 @@ public class HaloOmniMotiveClient {
         event.register(switchSeatKey);
     }
 
+    // Ease the tachometer needle towards this tick's reading. A tacho jumps: a gear shift drops the rpm
+    // by thousands in one tick, the idle clamp pins it, landing after a jump snaps it. Snapping the dial
+    // frame to match reads as a glitch, so the needle sweeps through the frames in between instead.
+    // Exponential easing: a big jump is crossed in a fast blur, a small one settles in a couple of ticks,
+    // and a steady reading stops moving entirely (the gap rounds to the same frame).
+    private static void updateTachNeedle(VehicleWheelEntity vehicle) {
+        if (!vehicle.hasDrivetrain() || vehicle.getRedlineRpm() <= 0.0) {
+            tachFrameVehicleId = -1;
+        } else {
+            float target = dialFrame(vehicle);
+            if (vehicle.getId() != tachFrameVehicleId) {
+                // Mounting, or switching vehicles: start AT the reading. Sweeping up from the last
+                // vehicle's needle would be nonsense.
+                tachFrameVehicleId = vehicle.getId();
+                tachFrame = target;
+            } else {
+                tachFrame += (target - tachFrame) * GAUGE_FRAME_EASE;
+            }
+        }
+        // Boost gauge, same easing rule. It simply has no needle at all on a vehicle without forced
+        // induction (the gauge is not drawn then either).
+        if (!vehicle.hasForcedInduction()) {
+            boostFrameVehicleId = -1;
+            return;
+        }
+        float target = boostDialFrame(vehicle);
+        if (vehicle.getId() != boostFrameVehicleId) {
+            boostFrameVehicleId = vehicle.getId();
+            boostFrame = target;
+        } else {
+            boostFrame += (target - boostFrame) * GAUGE_FRAME_EASE;
+        }
+    }
+
+    // The boost-gauge frame a reading maps to (0..30 = tb0..tb30), from the 0..1 boost level. Shared by
+    // the eased needle and the instant path, like dialFrame.
+    private static int boostDialFrame(VehicleWheelEntity vehicle) {
+        return (int) Math.round(Mth.clamp(vehicle.getDisplayBoost(), 0.0, 1.0) * BOOST_FRAMES);
+    }
+
+    // The dial frame a reading maps to (0..56), shared by the eased needle and the instant path.
+    private static int dialFrame(VehicleWheelEntity vehicle) {
+        double rpm = vehicle.getDisplayRpm();
+        double redline = vehicle.getRedlineRpm();
+        boolean tacho = vehicle.hasDrivetrain() && redline > 0.0;
+        double frac = tacho ? rpm / redline : vehicle.getDisplaySpeed() * 3.6 / vehicle.getMaxSpeedKmh();
+        return (int) Math.round(Mth.clamp(frac * 56.0, 0.0, 56.0));
+    }
+
     // The driver's camera follows the vehicle's velocity direction above 15 km/h. The mouse input
     // becomes a free-look offset (view still rotates with the velocity), and after ~1s of no mouse
     // input the view smoothly re-centers onto the velocity direction. Below 15 km/h / parked = free
@@ -274,11 +599,16 @@ public class HaloOmniMotiveClient {
         if (mc.player == null) {
             return;
         }
+        updateFireState(mc);
+        updateGunnerZoom(mc);
+        updateGunnerAim(mc);
         if (!(mc.player.getVehicle() instanceof VehicleWheelEntity vehicle)) {
             cameraWasFollowing = false; // dismounted: reset so the next mount re-baselines
             dismountHoldTicks = 0;
+            tachFrameVehicleId = -1;    // and drop the tacho needle so the next mount re-baselines
             return;
         }
+        updateTachNeedle(vehicle);
         // X: move to the next free seat (driver and passengers alike - e.g. a passenger takes over the
         // driver seat after the driver left). The server re-binds and syncs the new seating.
         if (switchSeatKey != null && switchSeatKey.consumeClick()) {
@@ -318,7 +648,12 @@ public class HaloOmniMotiveClient {
         if (!mc.options.getCameraType().isFirstPerson()) {
             return;
         }
-        Vec3 eye = vehicle.firstPersonCameraAnchor(mc.player);
+        // Gunner/turret view anchor (turret-local rig) when the turret part provides one; otherwise the
+        // plain vehicle-local "advanced first-person offset" anchor (e.g. the driver cockpit).
+        Vec3 eye = SeatCameraAnchor.firstPersonWorld(vehicle, mc.player, 0.0f);
+        if (eye == null) {
+            eye = vehicle.firstPersonCameraAnchor(mc.player);
+        }
         if (eye == null) {
             return;
         }
@@ -326,18 +661,38 @@ public class HaloOmniMotiveClient {
         mc.player.setPos(eye.x, feetY, eye.z);
     }
 
-    // Hold J for 3 seconds to dismount (Shift-dismount is blocked by VehicleWheelEntity.removePassenger
-    // for every rider). Runs for the driver AND any passenger, since passengers can't get out any
-    // other way.
+    // Turret fire trigger: while the local player rides a vehicle in a weapon seat (turretIndexOf >= 0),
+    // holding the fire key sends one start/stop packet per press/release edge; the server-authoritative
+    // weapon tick (VehicleWheelEntity.updateWeapons) then fires at the data-driven rate while held. Not
+    // in a gunner seat (or not riding) the key is treated as released, so a dismount / seat switch while
+    // holding cannot leave the gun "stuck" firing on the server.
+    private static void updateFireState(Minecraft mc) {
+        // Fire is hard-bound to the LEFT mouse button, read RAW (not via a KeyMapping - its saved
+        // options.txt binding would override a default change). The vanilla left-click is consumed by
+        // MinecraftVehicleInputMixin while seated, so this is the only action the button drives.
+        boolean down = mc.player != null && mc.player.getVehicle() instanceof VehicleWheelEntity vehicle
+                && vehicle.turretIndexOf(mc.player) >= 0
+                && GLFW.glfwGetMouseButton(mc.getWindow().getWindow(), GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS;
+        if (down != fireKeyWasDown) {
+            fireKeyWasDown = down;
+            PacketDistributor.sendToServer(new VehicleFirePayload(down));
+        }
+    }
+
+    // Hold J for 1 second (DISMOUNT_HOLD_TICKS) to dismount (Shift-dismount is blocked by
+    // VehicleWheelEntity.removePassenger for every rider). Runs for the driver AND any passenger, since
+    // passengers can't get out any other way.
+    private static final int DISMOUNT_HOLD_TICKS = 20; // 1 s at 20 tps
+
     private static void updateDismountHold(Minecraft mc) {
         if (dismountKey != null && dismountKey.isDown()) {
             dismountHoldTicks++;
-            if (dismountHoldTicks >= 60) {
+            if (dismountHoldTicks >= DISMOUNT_HOLD_TICKS) {
                 dismountHoldTicks = 0;
                 PacketDistributor.sendToServer(new DismountVehiclePayload());
             } else {
                 // Item-bar hint: 长按 {bound key} 离开 {remaining seconds}
-                double remaining = 3.0 - dismountHoldTicks / 20.0;
+                double remaining = 1.0 - dismountHoldTicks / 20.0;
                 mc.gui.setOverlayMessage(
                         Component.translatable("haloomnimotive.dismount.hint",
                                 dismountKey.getTranslatedKeyMessage(),
@@ -386,21 +741,31 @@ public class HaloOmniMotiveClient {
         event.setRoll((float) (event.getRoll() + kr)); // tilt the view too
     }
 
-    // FOV scales with speed while driving (+0 at rest .. +30 at max speed); off the vehicle (or
-    // any non-driving state) the event is untouched, so the original FOV is restored naturally.
+    // FOV modifiers: gunners ease their FOV to base / zoomDistance while RMB-zoom is active (the camera
+    // is forced first-person by updateGunnerZoom, so this works from third person too); drivers scale
+    // FOV with speed (+0 at rest .. +30 at max speed). Off the vehicle (or any other state) the event is
+    // untouched, so the original FOV is restored naturally.
     @SubscribeEvent
     static void onComputeFov(ViewportEvent.ComputeFov event) {
         Minecraft mc = Minecraft.getInstance();
-        if (mc.player == null) {
-            return;
+        double fov = event.getFOV();
+        if (mc.player != null && mc.player.getVehicle() instanceof VehicleWheelEntity vehicle) {
+            if (playerIsGunner(mc)) {
+                // Gunner RMB zoom: snap to base / zoomDistance (no animation). Gunners never get the
+                // driver's speed FOV.
+                if (gunnerZoomWasActive) {
+                    TurretView view = gunnerZoomView(mc);
+                    if (view != null) {
+                        fov = fov / view.zoomDistance();
+                    }
+                }
+            } else if (vehicle.getControllingPassenger() == mc.player) {
+                // Driver speed FOV: +0 at rest .. +30 at max speed.
+                double ratio = Mth.clamp(vehicle.getDisplaySpeed() / (vehicle.getMaxSpeedKmh() / 3.6), 0.0, 1.0);
+                fov += ratio * 30.0;
+            }
         }
-        if (!(mc.player.getVehicle() instanceof VehicleWheelEntity vehicle)) {
-            return;
-        }
-        if (vehicle.getControllingPassenger() != mc.player) {
-            return;
-        }
-        double ratio = Mth.clamp(vehicle.getDisplaySpeed() / (vehicle.getMaxSpeedKmh() / 3.6), 0.0, 1.0);
-        event.setFOV(event.getFOV() + ratio * 30.0);
+        event.setFOV(fov);
+        currentFrameFov = fov; // captured for the gunner projected crosshair's world->screen projection
     }
 }

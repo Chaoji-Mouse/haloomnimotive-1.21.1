@@ -132,22 +132,36 @@ public class VehicleViewport extends GuiViewport {
             return;
         }
         Optional<GeoBone> bone = baked.getBone(targetName);
-        if (bone.isPresent()) {
-            Vector3f c = boneCentroid(bone.get());
-            if (c != null) {
-                orbitToBone(c);
-            }
+        if (bone.isEmpty()) {
+            // The catalog names a bone the model does not have (a typo in the pack data, most likely):
+            // say so rather than silently leaving the camera where it was.
+            HaloOmniMotive.LOGGER.warn("Vehicle preview: tag '{}' binds bone '{}' which is not in {}",
+                    tag, targetName, this.dummy.getModelLocation());
+            orbitToDefault();
+            return;
+        }
+        Vector3f c = boneCentroid(bone.get());
+        if (c != null) {
+            orbitToBone(c);
         }
     }
 
     // AABB center of a bone's geometry (its cubes + child cubes), in the same baked block space as
     // the bbox - unlike GeoBone.getModelPosition this stays consistent with the rendered model.
+    //
+    // An EMPTY bone (no cubes anywhere in its subtree) falls back to its own pivot: those are the
+    // chassis's bare MOUNTS, whose geometry ships in the PART's model instead - the turret and every
+    // wheel bone are exactly this. Returning null there used to make focusTag do nothing at all, so
+    // switching to the turret (or a wheel) slot left the camera where it was; the bumpers worked only
+    // because they happen to carry geometry in the base model. The pivot is in the model's own units,
+    // i.e. the same space as the baked cube vertices once divided by 16 (the same UNIT_SCALE
+    // SeatCameraAnchor uses for bone pivots).
     private static Vector3f boneCentroid(GeoBone bone) {
         float[] acc = {Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE,
                 -Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE};
         collectBoneCubes(bone, acc);
         if (acc[0] > acc[3]) {
-            return null; // the bone has no geometry
+            return new Vector3f(bone.getPivotX() / 16.0f, bone.getPivotY() / 16.0f, bone.getPivotZ() / 16.0f);
         }
         return new Vector3f((acc[0] + acc[3]) / 2.0f, (acc[1] + acc[4]) / 2.0f, (acc[2] + acc[5]) / 2.0f);
     }

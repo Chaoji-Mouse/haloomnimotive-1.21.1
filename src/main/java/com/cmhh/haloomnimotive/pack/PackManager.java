@@ -6,10 +6,20 @@ import com.cmhh.haloomnimotive.pack.model.AccelPhase;
 import com.cmhh.haloomnimotive.pack.model.AttachmentBinding;
 import com.cmhh.haloomnimotive.pack.model.AttachmentDef;
 import com.cmhh.haloomnimotive.pack.model.BaseVehicleData;
+import com.cmhh.haloomnimotive.pack.model.EngineCurve;
+import com.cmhh.haloomnimotive.pack.model.ExplosionDef;
+import com.cmhh.haloomnimotive.pack.model.Gearbox;
+import com.cmhh.haloomnimotive.pack.model.Powertrain;
+import com.cmhh.haloomnimotive.pack.model.TorqueNode;
+import com.cmhh.haloomnimotive.pack.model.TurboSpec;
 import com.cmhh.haloomnimotive.pack.model.PartAppearance;
+import com.cmhh.haloomnimotive.pack.model.PartRequirement;
 import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
 import com.cmhh.haloomnimotive.pack.model.SeatDef;
 import com.cmhh.haloomnimotive.pack.model.StabilityNode;
+import com.cmhh.haloomnimotive.pack.model.TurretTraverse;
+import com.cmhh.haloomnimotive.pack.model.TurretView;
+import com.cmhh.haloomnimotive.pack.model.WeaponDef;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -32,11 +42,15 @@ import java.nio.file.Paths;
 import java.util.Enumeration;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 // Content-pack registry + loader (see docs/architecture.md §4, docs/design.md §4 and the vehicle
 // data spec docs/m12datasample.md).
@@ -52,49 +66,11 @@ public final class PackManager {
     private static final Path DISK_ROOT = Paths.get("config", "haloomnimotive", "packs");
 
     // Packs bundled in the mod jar. On first run they are COPIED to config/haloomnimotive/packs/<name>/
-    // (ensureBundledPacksOnDisk) so the definitions are editable like a player pack. The bundled
-    // pack's MODEL/TEXTURE assets ship in the mod jar's built-in assets under the pack namespace.
+    // (ensureBundledPacksOnDisk) so the definitions are editable like a player pack. The pack carries
+    // its OWN assets (`<pack>/assets/<ns>/`, registered as a client resource pack), so everything a
+    // pack needs lives under `packs/`.
     private static final List<String> BUNDLED_PACK_NAMES = List.of("default_vehicle");
 
-    private static final String[] BUNDLED_PACK_FILES = {
-            "info",
-            "data/base/m12.json",
-            "data/attachments/wheel/wheel_offroad.json",
-            "data/attachments/engine/carengine_v8.json",
-            "data/attachments/engine/carengine_L6.json",
-            "data/attachments/suspension/balanced_suspension.json",
-            "data/attachments/suspension/sensitive_suspension.json",
-            "data/attachments/suspension/stable_suspension.json",
-            "data/attachments/front bumper/balanced_front_bumper.json",
-            "data/attachments/front bumper/heavy_front_bumper.json",
-            "data/attachments/front bumper/lite_front_bumper.json",
-            "data/attachments/rear bumper/balanced_rear_bumper.json",
-            "data/attachments/rear bumper/heavy_rear_bumper.json",
-            "data/attachments/rear bumper/lite_rear_bumper.json",
-            "data/attachments/other/balanced_electronic_devices.json",
-            "data/attachments/other/sensitive_electronic_devices.json",
-            "data/attachments/other/stable_electronic_devices.json",
-            "data/attachments/fuel tank/extra_gas_tank.json",
-            "data/attachments/fuel tank/extra_tank.json",
-            // per-part localization files (pack assets: display names for each language)
-            "assets/default_vehicle/lang/part/wheel_offroad.json",
-            "assets/default_vehicle/lang/part/carengine_v8.json",
-            "assets/default_vehicle/lang/part/carengine_L6.json",
-            "assets/default_vehicle/lang/part/balanced_suspension.json",
-            "assets/default_vehicle/lang/part/sensitive_suspension.json",
-            "assets/default_vehicle/lang/part/stable_suspension.json",
-            "assets/default_vehicle/lang/part/balanced_front_bumper.json",
-            "assets/default_vehicle/lang/part/heavy_front_bumper.json",
-            "assets/default_vehicle/lang/part/lite_front_bumper.json",
-            "assets/default_vehicle/lang/part/balanced_rear_bumper.json",
-            "assets/default_vehicle/lang/part/heavy_rear_bumper.json",
-            "assets/default_vehicle/lang/part/lite_rear_bumper.json",
-            "assets/default_vehicle/lang/part/balanced_electronic_devices.json",
-            "assets/default_vehicle/lang/part/sensitive_electronic_devices.json",
-            "assets/default_vehicle/lang/part/stable_electronic_devices.json",
-            "assets/default_vehicle/lang/part/extra_gas_tank.json",
-            "assets/default_vehicle/lang/part/extra_tank.json",
-    };
 
     private static Map<String, BaseVehicleData> baseVehicles;        // id -> chassis spec
     private static Map<String, Map<String, PartAppearance>> attachments; // partType -> (id -> part)
@@ -122,9 +98,12 @@ public final class PackManager {
     }
 
     // Sync every bundled pack from the mod classpath into config/haloomnimotive/packs/<name>/. The whole
-    // pack is enumerated (dev: the resources dir; packaged: the mod jar entries), so newly added data /
-    // asset files sync automatically without a code change. On later runs only NEW files are copied
-    // (missing on disk) so the player's edits to existing files are preserved.
+    // pack is ENUMERATED (dev: the resources dir; packaged: the mod jar entries), so newly added data /
+    // asset files sync automatically and there is no file list to maintain. A file that differs from the
+    // bundled copy is overwritten, so the disk copy tracks the shipped jar (edits belong in the source
+    // under packs/, or in a separately-named player pack). If the classpath cannot be enumerated the
+    // sync is refused outright with an error - see the else branch: it used to fall back to a hardcoded
+    // file list, which silently synced a PARTIAL pack once that list drifted out of date.
     public static void ensureBundledPacksOnDisk() {
         for (String packName : BUNDLED_PACK_NAMES) {
             Path dest = DISK_ROOT.resolve(packName);
@@ -139,7 +118,11 @@ public final class PackManager {
             if (files != null && !files.isEmpty()) {
                 for (Map.Entry<String, byte[]> e : files.entrySet()) {
                     Path out = dest.resolve(e.getKey());
-                    if (Files.exists(out)) {
+                    // Overwrite when missing OR different from the bundled copy: a bundled pack's data
+                    // must track the shipped jar (edits should go to the source under packs/, or to a
+                    // separately-named player pack). Copy-only-if-missing silently left stale content
+                    // behind after pack changes (broken data/models until the folder was deleted by hand).
+                    if (Files.exists(out) && filesMatch(out, e.getValue())) {
                         continue;
                     }
                     try {
@@ -151,7 +134,13 @@ public final class PackManager {
                     }
                 }
             } else {
-                copied = copyWhitelist(packName, dest);
+                // No whitelist fallback any more (it drifted out of date and silently synced a PARTIAL
+                // pack). If the classpath cannot be enumerated the pack has to be copied by hand; say so
+                // loudly rather than shipping half a pack that looks fine.
+                HaloOmniMotive.LOGGER.error(
+                        "Cannot enumerate the bundled pack '{}' on the classpath, so it could not be synced to {}. "
+                                + "Copy src/main/resources/packs/{} there manually.", packName, dest, packName);
+                continue;
             }
             HaloOmniMotive.LOGGER.info("Bundled pack '{}' synced {} new file(s) -> {}", packName, copied, dest);
         }
@@ -335,28 +324,6 @@ public final class PackManager {
         return files;
     }
 
-    // Last-resort sync from the hardcoded whitelist (used when the classpath can't be walked).
-    private static int copyWhitelist(String packName, Path dest) {
-        int copied = 0;
-        for (String file : BUNDLED_PACK_FILES) {
-            byte[] bytes = readClasspath(BUNDLED_ROOT + packName + "/" + file);
-            if (bytes == null) {
-                continue;
-            }
-            Path out = dest.resolve(file);
-            if (Files.exists(out)) {
-                continue;
-            }
-            try {
-                Files.createDirectories(out.getParent());
-                Files.write(out, bytes);
-                copied++;
-            } catch (IOException e) {
-                HaloOmniMotive.LOGGER.error("Failed to copy bundled pack file {} from pack {}", file, packName, e);
-            }
-        }
-        return copied;
-    }
 
 
 
@@ -498,19 +465,6 @@ public final class PackManager {
     }
 
 
-
-    private static byte[] readClasspath(String path) {
-        try (InputStream in = PackManager.class.getResourceAsStream(path)) {
-            if (in == null) {
-                return null;
-            }
-            return in.readAllBytes();
-        } catch (IOException e) {
-            HaloOmniMotive.LOGGER.error("Failed to read bundled resource {}", path, e);
-            return null;
-        }
-    }
-
     private static void parseBaseFile(String source, byte[] bytes) {
         try {
             JsonObject o = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject();
@@ -556,7 +510,10 @@ public final class PackManager {
                     List<String> incompatible = stringList(def, "incompatible");
                     int number = def.has("number") ? def.get("number").getAsInt() : 1;
                     boolean nonessential = def.has("nonessential") && def.get("nonessential").getAsBoolean();
-                    attachments.put(tag, new AttachmentDef(tag, bone, wheelBones, cover, visibility, incompatible, number, nonessential));
+                    // Slot index of this attachment tag: seats with a matching "turret index" operate
+                    // a weapon of this tag's part (docs/m12datasample.md).
+                    int index = def.has("index") ? def.get("index").getAsInt() : 0;
+                    attachments.put(tag, new AttachmentDef(tag, bone, wheelBones, cover, visibility, incompatible, number, nonessential, index));
                 }
             }
             List<String> recipe = stringList(o, "recipe");
@@ -567,8 +524,9 @@ public final class PackManager {
                 // "incompatible":[tags] (equipped attachments removing the seat), "prerequisites":[tags]
                 // (attachments that must all be equipped for the seat), "yaw min"/"yaw max" (degrees,
                 // clamps the seated rider's look; yaw max < yaw min = the back half),
-                // "use advanced first-person":bool + "advanced first-person offset":{position:[x,y,z],
-                // bone:"<name>"} (first person is bound to that vehicle-local point instead of the eye),
+                // "advanced first-person":bool (was "use advanced first-person", kept as a fallback) +
+                // "advanced first-person offset":{position:[x,y,z], bone:"<name>"} (first person is bound
+                // to that point instead of the eye; bone = a model bone to follow, see SeatCameraAnchor),
                 // "advanced third-person":bool + "advanced third-person offset":{anchor:[x,y,z],
                 // distance:num, bone:"<name>"} (third-person back camera orbits the anchor, `distance`
                 // blocks away)}. See docs/m12datasample.md.
@@ -579,9 +537,13 @@ public final class PackManager {
                         if (pos.size() >= 3) {
                             Double yawMin = s.has("yaw min") ? s.get("yaw min").getAsDouble() : null;
                             Double yawMax = s.has("yaw max") ? s.get("yaw max").getAsDouble() : null;
-                            boolean advanced = s.has("use advanced first-person")
-                                    && s.get("use advanced first-person").getAsBoolean();
+                            boolean advanced = s.has("advanced first-person")
+                                    ? s.get("advanced first-person").getAsBoolean()
+                                    : (s.has("use advanced first-person") && s.get("use advanced first-person").getAsBoolean());
                             Vec3 cameraOffset = null;
+                            boolean axialRotation = false;
+                            Vec3 axialYaw = null;
+                            Vec3 axialPitch = null;
                             if (s.has("advanced first-person offset") && s.get("advanced first-person offset").isJsonObject()) {
                                 JsonObject off = s.getAsJsonObject("advanced first-person offset");
                                 if (off.has("position") && off.get("position").isJsonArray()) {
@@ -591,6 +553,10 @@ public final class PackManager {
                                                 op.get(1).getAsDouble(), op.get(2).getAsDouble());
                                     }
                                 }
+                                // Two-axis camera rig ("camera -> pitch -> yaw"), vehicle-local pivots.
+                                axialRotation = off.has("axial rotation") && off.get("axial rotation").getAsBoolean();
+                                axialYaw = vec3Array(off, "axial yaw");
+                                axialPitch = vec3Array(off, "axial pitch");
                             }
                             boolean advancedThird = s.has("advanced third-person")
                                     && s.get("advanced third-person").getAsBoolean();
@@ -609,13 +575,16 @@ public final class PackManager {
                                     thirdDistance = off.get("distance").getAsDouble();
                                 }
                             }
+                            // Weapon-slot this seat's rider operates (-1 = operates no weapon).
+                            int turretIndex = s.has("turret index") ? s.get("turret index").getAsInt() : -1;
                             seats.add(new SeatDef(pos.get(0).getAsDouble(), pos.get(1).getAsDouble(),
                                     pos.get(2).getAsDouble(),
                                     s.has("is driver") && s.get("is driver").getAsBoolean(),
                                     stringList(s, "incompatible"),
                                     stringList(s, "prerequisites"),
                                     yawMin, yawMax, advanced, cameraOffset,
-                                    advancedThird, thirdAnchor, thirdDistance));
+                                    advancedThird, thirdAnchor, thirdDistance, turretIndex,
+                                    axialRotation, axialYaw, axialPitch));
                         }
                     }
                 }
@@ -648,6 +617,9 @@ public final class PackManager {
             double reliability = o.has("reliability") ? o.get("reliability").getAsDouble() : 0.0;
             double maxLateralG = o.has("maximum lateral g") ? o.get("maximum lateral g").getAsDouble() : 0.0;
             double overcomingHeights = o.has("overcoming heights") ? o.get("overcoming heights").getAsDouble() : 0.0;
+            // Tyre rolling radius (metres, wheels only): the gearing's last link, so it belongs on the
+            // tyre rather than the gearbox (docs/powertrain.md §2.2). 0 = not declared.
+            double wheelRadius = o.has("wheel radius") ? o.get("wheel radius").getAsDouble() : 0.0;
             double tankSize = o.has("tank size") ? o.get("tank size").getAsDouble() : 0.0;
             List<AccelPhase> phases = new ArrayList<>();
             if (o.has("acceleration phase")) {
@@ -676,14 +648,245 @@ public final class PackManager {
                 }
             }
             List<String> recipe = stringList(o, "recipe");
+            List<WeaponDef> weapons = parseWeapons(o);
+            TurretView view = parseTurretViewKey(o, "view");
+            TurretView muzzle = parseTurretViewKey(o, "muzzle");
+            // Optional gunner-HUD crosshair texture RL (drawn verbatim - a bad path shows the purple tile).
+            ResourceLocation crosshair = o.has("crosshair") ? ResourceLocation.parse(o.get("crosshair").getAsString()) : null;
+            // Turret traverse (weapon parts): degrees/second + arc/elevation limits, see TurretTraverse.
+            TurretTraverse traverse = parseTurretTraverse(o);
+            // Modern drivetrain (docs/powertrain.md): at most one of these is present per part - an
+            // engine carries `engine`, a transmission `gearbox`, a turbocharger `turbo`.
+            // Part pairing rule: `requirement` (what this part needs elsewhere) and `condition`
+            // (what this part offers). Optional on both sides.
+            PartRequirement requirement = parseRequirement(o, id);
+            String condition = o.has("condition") ? o.get("condition").getAsString() : "";
+            // Part-level `incompatible`: tags this part refuses to coexist with (see PartAppearance).
+            List<String> incompatibleTags = stringList(o, "incompatible");
+            EngineCurve engine = parseEngine(o, id);
+            Gearbox gearbox = parseGearbox(o, id);
+            TurboSpec turbo = parseTurbo(o, id);
             PartAppearance app = new PartAppearance(partType, id, model, texture, animation,
                     bones, mirrorBones, tag, mass, health, reliability, maxLateralG, overcomingHeights,
-                    phases, fuel, maxFuelConsumption, turnRadiusMultiplier, lockTrigger, lockMax, tankSize,
-                    stability, recipe);
+                    wheelRadius, phases, engine, gearbox, turbo,
+                    fuel, maxFuelConsumption, turnRadiusMultiplier, lockTrigger, lockMax, tankSize,
+                    stability, recipe, weapons, view, muzzle, crosshair, traverse, requirement, condition,
+                    incompatibleTags);
             attachments.computeIfAbsent(partType, k -> new LinkedHashMap<>()).put(id, app);
         } catch (Exception e) {
             HaloOmniMotive.LOGGER.error("Failed to parse attachment file {}: {}", source, e.getMessage());
         }
+    }
+
+    // A weapon part's `weapon` array -> WeaponDefs. Each entry carries the ammo id, rate and ballistic
+    // spec (see WeaponDef); fields are optional and default sensibly. An ammo id without a namespace is
+    // resolved under this mod's namespace (e.g. "large_caliber_bullet" -> haloomnimotive:...).
+    private static List<WeaponDef> parseWeapons(JsonObject o) {
+        List<WeaponDef> out = new ArrayList<>();
+        if (!o.has("weapon") || !o.get("weapon").isJsonArray()) {
+            return out;
+        }
+        for (JsonElement el : o.getAsJsonArray("weapon")) {
+            if (!el.isJsonObject()) {
+                continue;
+            }
+            JsonObject w = el.getAsJsonObject();
+            String ammo = w.has("ammo") ? normalizeAmmoId(w.get("ammo").getAsString()) : "";
+            int rpm = w.has("rpm") ? Math.max(0, w.get("rpm").getAsInt()) : 0;
+            int heatPerShot = w.has("heat per shot") ? Math.max(0, w.get("heat per shot").getAsInt()) : 1;
+            int heat = w.has("heat") ? Math.max(0, w.get("heat").getAsInt()) : 0;
+            int cooldownTicks = w.has("cooldown") ? Math.max(0, w.get("cooldown").getAsInt()) : 0;
+            double damage = w.has("damage") ? w.get("damage").getAsDouble() : 0.0;
+            double initialSpeed = w.has("initial speed") ? w.get("initial speed").getAsDouble() : 0.0;
+            double spread = w.has("spread") ? w.get("spread").getAsDouble() : 0.0;
+            double range = w.has("range") ? w.get("range").getAsDouble() : 0.0;
+            double decayStart = w.has("decay start") ? w.get("decay start").getAsDouble() : 0.0;
+            int lifeTicks = w.has("life") ? Math.max(1, (int) Math.round(w.get("life").getAsDouble() * 20.0)) : 200;
+            String magazineType = w.has("magazine type") ? w.get("magazine type").getAsString() : "";
+            // Magazine feed: `magazine size` is what actually turns the gun into a magazine feeder;
+            // `magazine type` stays a descriptive label. `reload time` is in TICKS (unlike `life`).
+            int magazineSize = w.has("magazine size") ? Math.max(0, w.get("magazine size").getAsInt()) : 0;
+            int reloadTimeTicks = w.has("reload time") ? Math.max(0, w.get("reload time").getAsInt()) : 0;
+            int reloadAmount = w.has("reload amount") ? Math.max(1, w.get("reload amount").getAsInt()) : 1;
+            String fireMode = w.has("fire mode") ? w.get("fire mode").getAsString() : "";
+            ExplosionDef explosion = parseExplosion(w);
+            out.add(new WeaponDef(ammo, rpm, heatPerShot, heat, cooldownTicks, damage, initialSpeed,
+                    spread, range, decayStart, lifeTicks, magazineType, magazineSize, reloadTimeTicks,
+                    reloadAmount, fireMode, explosion));
+        }
+        return out;
+    }
+
+    // A part's optional `requirement` object -> PartRequirement: {"attachment tag": <tag>,
+    // "attachment condition": <string>}. Absent or malformed means the part requires nothing.
+    private static PartRequirement parseRequirement(JsonObject o, String id) {
+        if (!o.has("requirement") || !o.get("requirement").isJsonObject()) {
+            return null;
+        }
+        JsonObject r = o.getAsJsonObject("requirement");
+        String tag = r.has("attachment tag") ? r.get("attachment tag").getAsString() : "";
+        String condition = r.has("attachment condition") ? r.get("attachment condition").getAsString() : "";
+        if (tag.isEmpty() || condition.isEmpty()) {
+            HaloOmniMotive.LOGGER.error("Part '{}': `requirement` needs both \"attachment tag\" and \"attachment condition\" - ignored", id);
+            return null;
+        }
+        return new PartRequirement(tag, condition);
+    }
+
+    // An engine part's `engine` block -> EngineCurve (docs/powertrain.md §1). Null when absent, and null
+    // (with an error logged) when malformed, so bad data falls back to the legacy acceleration-phase
+    // path instead of driving the physics with nonsense numbers.
+    private static EngineCurve parseEngine(JsonObject o, String id) {
+        if (!o.has("engine") || !o.get("engine").isJsonObject()) {
+            return null;
+        }
+        JsonObject e = o.getAsJsonObject("engine");
+        double idle = e.has("idle rpm") ? e.get("idle rpm").getAsDouble() : 800.0;
+        double redline = e.has("redline") ? e.get("redline").getAsDouble() : 0.0;
+        List<TorqueNode> nodes = new ArrayList<>();
+        if (e.has("torque") && e.get("torque").isJsonArray()) {
+            for (JsonElement el : e.getAsJsonArray("torque")) {
+                JsonObject n = el.getAsJsonObject();
+                nodes.add(new TorqueNode(n.get("rpm").getAsDouble(), n.get("torque").getAsDouble()));
+            }
+        }
+        EngineCurve curve = new EngineCurve(idle, redline, nodes);
+        String err = curve.validate();
+        if (err != null) {
+            HaloOmniMotive.LOGGER.error("Part '{}': ignoring `engine` block - {}", id, err);
+            return null;
+        }
+        return curve;
+    }
+
+    // A transmission part's `gearbox` block -> Gearbox (docs/powertrain.md §2). No `shift up` (derived
+    // from the engine's power peak) and no `wheel radius` (a tyre property) live here any more.
+    private static Gearbox parseGearbox(JsonObject o, String id) {
+        if (!o.has("gearbox") || !o.get("gearbox").isJsonObject()) {
+            return null;
+        }
+        JsonObject g = o.getAsJsonObject("gearbox");
+        List<Double> gears = new ArrayList<>();
+        if (g.has("gears") && g.get("gears").isJsonArray()) {
+            for (JsonElement el : g.getAsJsonArray("gears")) {
+                gears.add(el.getAsDouble());
+            }
+        }
+        Gearbox box = new Gearbox(gears,
+                g.has("final drive") ? g.get("final drive").getAsDouble() : 0.0,
+                g.has("reverse ratio") ? g.get("reverse ratio").getAsDouble() : -4.8,
+                g.has("shift time") ? Math.max(0, g.get("shift time").getAsInt()) : 4);
+        String err = box.validate();
+        if (err != null) {
+            HaloOmniMotive.LOGGER.error("Part '{}': ignoring `gearbox` block - {}", id, err);
+            return null;
+        }
+        return box;
+    }
+
+    // A turbocharger part's `turbo` block -> TurboSpec (docs/powertrain.md §3). The spool points are
+    // fractions of the engine's redline (not absolute rpm), so one turbo suits any engine.
+    private static TurboSpec parseTurbo(JsonObject o, String id) {
+        if (!o.has("turbo") || !o.get("turbo").isJsonObject()) {
+            return null;
+        }
+        JsonObject t = o.getAsJsonObject("turbo");
+        TurboSpec spec = new TurboSpec(
+                t.has("boost") ? t.get("boost").getAsDouble() : 0.0,
+                t.has("spin up ratio") ? t.get("spin up ratio").getAsDouble() : 0.0,
+                t.has("full boost ratio") ? t.get("full boost ratio").getAsDouble() : 1.0,
+                t.has("lag") ? t.get("lag").getAsDouble() : 0.4);
+        String err = spec.validate();
+        if (err != null) {
+            HaloOmniMotive.LOGGER.error("Part '{}': ignoring `turbo` block - {}", id, err);
+            return null;
+        }
+        return spec;
+    }
+
+    // A weapon entry's optional `explosion` object -> ExplosionDef: the round detonates on impact with
+    // this radius / flat damage / knockback, destroying terrain only when `destroy blocks` is set.
+    // Absent or malformed means NONE (plain kinetic impact).
+    private static ExplosionDef parseExplosion(JsonObject w) {
+        if (!w.has("explosion") || !w.get("explosion").isJsonObject()) {
+            return ExplosionDef.NONE;
+        }
+        JsonObject e = w.getAsJsonObject("explosion");
+        float radius = e.has("radius") ? Math.max(0.0f, e.get("radius").getAsFloat()) : 0.0f;
+        float damage = e.has("damage") ? Math.max(0.0f, e.get("damage").getAsFloat()) : 0.0f;
+        float knockback = e.has("knockback") ? Math.max(0.0f, e.get("knockback").getAsFloat()) : 0.0f;
+        boolean destroyBlocks = e.has("destroy blocks") && e.get("destroy blocks").getAsBoolean();
+        return new ExplosionDef(radius, damage, knockback, destroyBlocks);
+    }
+
+    // A weapon part's turret traverse spec (optional): `yawspeed` / `pitchspeed` in degrees per second,
+    // `yawlimits` / `pitchlimits` as [min, max] arrays. Returns null when none of the keys is present, so
+    // parts that don't declare speeds keep snapping to the gunner's aim (see TurretTraverse).
+    private static TurretTraverse parseTurretTraverse(JsonObject o) {
+        if (!o.has("yawspeed") && !o.has("pitchspeed") && !o.has("yawlimits") && !o.has("pitchlimits")) {
+            return null;
+        }
+        double yawSpeed = o.has("yawspeed") ? Math.max(0.0, o.get("yawspeed").getAsDouble()) : 0.0;
+        double pitchSpeed = o.has("pitchspeed") ? Math.max(0.0, o.get("pitchspeed").getAsDouble()) : 0.0;
+        double[] yaw = limitPair(o, "yawlimits", -180.0, 180.0);
+        double[] elev = limitPair(o, "pitchlimits", -90.0, 90.0);
+        return new TurretTraverse(yawSpeed, pitchSpeed, yaw[0], yaw[1], elev[0], elev[1]);
+    }
+
+    // A [min, max] limits array; missing/malformed falls back to the given defaults, and a reversed pair is
+    // sorted so pack authors can write either order.
+    private static double[] limitPair(JsonObject o, String key, double defMin, double defMax) {
+        if (!o.has(key) || !o.get(key).isJsonArray() || o.getAsJsonArray(key).size() < 2) {
+            return new double[]{defMin, defMax};
+        }
+        JsonArray arr = o.getAsJsonArray(key);
+        double lo = arr.get(0).getAsDouble();
+        double hi = arr.get(1).getAsDouble();
+        return lo <= hi ? new double[]{lo, hi} : new double[]{hi, lo};
+    }
+
+    // A weapon part's `view` / `muzzle` object (optional): a turret-local rig (camera or muzzle point,
+    // coordinates relative to the turret's own origin, see TurretView). Null when absent.
+    private static TurretView parseTurretViewKey(JsonObject o, String key) {
+        if (!o.has(key) || !o.get(key).isJsonObject()) {
+            return null;
+        }
+        JsonObject view = o.getAsJsonObject(key);
+        // A `view` rig wraps its camera data under "first-person offset" / "third-person offset"; a
+        // `muzzle` rig (e.g. the turret m41hmg) puts "position" and the axial pivots directly at its top
+        // level. Accept both shapes: read from the first-person wrapper when present, else from the block
+        // itself, so `muzzle` actually resolves to a cameraOffset instead of staying null.
+        JsonObject fp = view.has("first-person offset") && view.get("first-person offset").isJsonObject()
+                ? view.getAsJsonObject("first-person offset") : null;
+        JsonObject tp = view.has("third-person offset") && view.get("third-person offset").isJsonObject()
+                ? view.getAsJsonObject("third-person offset") : null;
+        JsonObject rig = fp != null ? fp : view;
+        Vec3 cameraOffset = vec3Array(rig, "position");
+        boolean canZoom = fp != null && fp.has("canzoom") && fp.get("canzoom").getAsBoolean();
+        double zoomDistance = fp != null && fp.has("zoom distance") ? fp.get("zoom distance").getAsDouble() : 4.0;
+        boolean axialRotation = rig.has("axial rotation") && rig.get("axial rotation").getAsBoolean();
+        Vec3 axialYaw = vec3Array(rig, "axial yaw");
+        Vec3 axialPitch = vec3Array(rig, "axial pitch");
+        Vec3 thirdAnchor = tp == null ? null : vec3Array(tp, "anchor");
+        double thirdDistance = tp != null && tp.has("distance") ? tp.get("distance").getAsDouble() : 4.0;
+        return new TurretView(cameraOffset, canZoom, zoomDistance, axialRotation,
+                axialYaw, axialPitch, thirdAnchor, thirdDistance);
+    }
+
+    // Resolve a bare ammo id under the mod namespace (kept local: the bundle's ammo ids are mod items).
+    private static String normalizeAmmoId(String ammo) {
+        return ammo.contains(":") ? ammo : HaloOmniMotive.MODID + ":" + ammo;
+    }
+
+    // A [x,y,z] array field as a Vec3 (null when absent/short).
+    private static Vec3 vec3Array(JsonObject o, String key) {
+        if (o.has(key) && o.get(key).isJsonArray()) {
+            JsonArray a = o.getAsJsonArray(key);
+            if (a.size() >= 3) {
+                return new Vec3(a.get(0).getAsDouble(), a.get(1).getAsDouble(), a.get(2).getAsDouble());
+            }
+        }
+        return null;
     }
 
     private static List<String> stringList(JsonObject o, String key) {
@@ -695,6 +898,16 @@ public final class PackManager {
             }
         }
         return out;
+    }
+
+    // Whether an on-disk pack file already matches the bundled bytes (false on any read error so the
+    // file gets re-written).
+    private static boolean filesMatch(Path file, byte[] bundled) {
+        try {
+            return Arrays.equals(Files.readAllBytes(file), bundled);
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     // Names of the packs bundled in the mod jar.
@@ -743,6 +956,88 @@ public final class PackManager {
 
     // Whether two part tags conflict (either direction's `incompatible` list contains the other).
     // Used by the design desk to mark conflicting parts red.
+    // --- The mutual requirement/condition pairing rule (docs/attachmentsdatasample.md) --------------
+    // A part may declare a `requirement` ({"attachment tag": T, "attachment condition": C}: "I need a
+    // part under tag T carrying condition C") and/or a `condition` (what this part offers). The two are
+    // MUTUAL: a requirement is only ever answered by a matching condition, so
+    //   - a part with NO requirement never pairs with a part that declares a condition, and
+    //   - a part WITH a requirement never pairs with a part that declares none.
+    // A declaration on one side must be answered by a declaration on the other; parts that declare
+    // nothing stay free to pair with anything.
+    //
+    // Checked per part against the whole equipped set, NOT pairwise: a requirement names the tag it
+    // points at, so unrelated slots are never dragged in (an engine requiring a transmission must not
+    // be flagged for the wheels that happen to be equipped alongside it).
+    public static boolean requirementSatisfied(PartAppearance part, Collection<PartAppearance> equipped) {
+        PartRequirement req = part.requirement();
+        if (req != null) {
+            boolean answered = false;
+            for (PartAppearance other : equipped) {
+                if (other != part && req.tag().equals(other.tag())
+                        && req.condition().equals(conditionOf(other))) {
+                    answered = true;
+                    break;
+                }
+            }
+            if (!answered) {
+                return false;
+            }
+        }
+        String cond = conditionOf(part);
+        if (!cond.isEmpty()) {
+            boolean answered = false;
+            for (PartAppearance other : equipped) {
+                PartRequirement back = other == part ? null : other.requirement();
+                if (back != null && back.tag().equals(part.tag()) && back.condition().equals(cond)) {
+                    answered = true;
+                    break;
+                }
+            }
+            if (!answered) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String conditionOf(PartAppearance part) {
+        return part.condition() == null ? "" : part.condition();
+    }
+
+    // The design's tags whose SELECTED part fails the rule above (tag -> part id, "" = none). The design
+    // desk paints those rows red; resolve() applies the same rule to actually drop the part.
+    public static Set<String> unsatisfiedRequirementTags(Map<String, String> selection) {
+        Set<String> bad = new HashSet<>();
+        Map<String, PartAppearance> byTag = selectedParts(selection);
+        for (Map.Entry<String, PartAppearance> e : byTag.entrySet()) {
+            if (!requirementSatisfied(e.getValue(), byTag.values())) {
+                bad.add(e.getKey());
+            }
+        }
+        return bad;
+    }
+
+    // The selected part of every tag in a design ({tag -> part id} -> {tag -> part}).
+    public static Map<String, PartAppearance> selectedParts(Map<String, String> selection) {
+        Map<String, PartAppearance> byTag = new LinkedHashMap<>();
+        if (selection == null) {
+            return byTag;
+        }
+        for (Map.Entry<String, String> e : selection.entrySet()) {
+            String id = e.getValue();
+            if (id == null || id.isEmpty()) {
+                continue;
+            }
+            for (PartAppearance app : partsForTag(e.getKey())) {
+                if (app.id().equals(id)) {
+                    byTag.put(e.getKey(), app);
+                    break;
+                }
+            }
+        }
+        return byTag;
+    }
+
     public static boolean tagsConflict(BaseVehicleData base, String tagA, String tagB) {
         if (base == null || tagA == null || tagB == null || tagA.equals(tagB)) {
             return false;
@@ -824,11 +1119,19 @@ public final class PackManager {
         double reliability = base.reliability();
         double tankSize = base.tankSize();
         double maxLateralG = 0.0, overcomingHeights = 0.0, maxFuelConsumption = 0.0;
+        double wheelRadius = 0.0; // from the wheel part; 0 = none declared (Powertrain falls back)
         double turnRadiusMultiplier = 1.0;
         List<AccelPhase> phases = List.of();
         String fuel = "";
         Double lockTrigger = null, lockMax = null;
         List<StabilityNode> stability = List.of(); // electronic stability (off by default)
+        EngineCurve engineCurve = null;             // drivetrain pieces, assembled into a Powertrain below
+        Gearbox gearbox = null;
+        TurboSpec turbo = null;
+        // Pass 1: resolve every entry to a part, dropping what cannot coexist - the chassis's own
+        // `incompatible` rules first (those are order-dependent, so they stay in this pass) ...
+        Map<String, PartAppearance> candidates = new LinkedHashMap<>();
+        Map<String, String> tagsByType = new LinkedHashMap<>(); // partType -> attachment tag
         if (parts != null) {
             for (Map.Entry<String, String> e : parts.entrySet()) {
                 PartAppearance app = getAttachment(e.getKey(), e.getValue());
@@ -838,11 +1141,38 @@ public final class PackManager {
                 }
                 String tag = app.tag();
                 AttachmentDef def = tag == null ? null : base.attachments().get(tag);
-                if (def != null && isConflicting(def, tag, equipped, base)) {
+                if (isConflicting(app, def, tag, candidates, base)) {
                     HaloOmniMotive.LOGGER.warn("Vehicle '{}': attachment {}:{} (tag '{}') conflicts with an equipped attachment - skipped",
                             vehicleId, e.getKey(), e.getValue(), tag);
                     continue;
                 }
+                candidates.put(e.getKey(), app);
+                tagsByType.put(e.getKey(), tag);
+            }
+        }
+        // Pass 2: the mutual requirement/condition pairing, which can only be judged on the WHOLE set -
+        // a requirement may be answered by a part that appears later in the map. Re-run until stable,
+        // because dropping one part can leave another part's requirement unanswered.
+        for (boolean dropped = true; dropped; ) {
+            dropped = false;
+            for (Map.Entry<String, PartAppearance> e : new ArrayList<>(candidates.entrySet())) {
+                if (!requirementSatisfied(e.getValue(), candidates.values())) {
+                    HaloOmniMotive.LOGGER.warn(
+                            "Vehicle '{}': attachment {}:{} (tag '{}') does not match its required counterpart - skipped",
+                            vehicleId, e.getKey(), e.getValue().id(), tagsByType.get(e.getKey()));
+                    candidates.remove(e.getKey());
+                    tagsByType.remove(e.getKey());
+                    dropped = true;
+                    break;
+                }
+            }
+        }
+        // Pass 3: aggregate the survivors (nothing is added or removed past this point).
+        for (Map.Entry<String, PartAppearance> e : candidates.entrySet()) {
+            PartAppearance app = e.getValue();
+            String tag = tagsByType.get(e.getKey());
+            AttachmentDef def = tag == null ? null : base.attachments().get(tag);
+            {
                 equipped.put(e.getKey(), app);
                 bindings.put(e.getKey(), buildBinding(app, def));
                 // Mass of a counted part (e.g. wheels) is per-unit x the chassis attachment's number.
@@ -856,8 +1186,20 @@ public final class PackManager {
                 if (app.overcomingHeights() > 0) {
                     overcomingHeights = app.overcomingHeights();
                 }
+                if (app.wheelRadius() > 0) {
+                    wheelRadius = app.wheelRadius();
+                }
                 if (!app.accelerationPhases().isEmpty()) {
                     phases = app.accelerationPhases();
+                }
+                if (app.engine() != null) {
+                    engineCurve = app.engine();
+                }
+                if (app.gearbox() != null) {
+                    gearbox = app.gearbox();
+                }
+                if (app.turbo() != null) {
+                    turbo = app.turbo();
                 }
                 if (!app.fuel().isEmpty()) {
                     fuel = app.fuel();
@@ -903,31 +1245,90 @@ public final class PackManager {
         }
         double lockTriggerRatio = lockTrigger != null ? lockTrigger : base.lockTriggerRatio();
         double lockMaxRatio = lockMax != null ? lockMax : base.lockMaxRatio();
-        double maxSpeed = getMaxSpeedFromPhases(phases);
+        // Modern drivetrain: only when BOTH an engine torque curve and a gearbox are equipped, so
+        // vehicles built from legacy parts (or missing the transmission) keep the acceleration-phase
+        // behaviour untouched (docs/powertrain.md §5.1).
+        Powertrain powertrain = null;
+        if (engineCurve != null && gearbox != null) {
+            Powertrain candidate = new Powertrain(engineCurve, gearbox,
+                    wheelRadius > 0 ? wheelRadius : Powertrain.DEFAULT_WHEEL_RADIUS, turbo, engineEfficiency);
+            String err = candidate.validate();
+            if (err != null) {
+                HaloOmniMotive.LOGGER.error("Vehicle '{}': ignoring drivetrain - {} (falling back to the acceleration curve)",
+                        vehicleId, err);
+            } else {
+                powertrain = candidate;
+                HaloOmniMotive.LOGGER.info("Vehicle '{}': drivetrain {}", vehicleId, candidate.describe());
+                if (candidate.topSpeedKmh() > Powertrain.TOP_SPEED_WARN_KMH) {
+                    HaloOmniMotive.LOGGER.warn("Vehicle '{}': top speed {} km/h is above the {} km/h target for a ground vehicle (docs/powertrain.md §5.4)",
+                            vehicleId, String.format("%.1f", candidate.topSpeedKmh()), Powertrain.TOP_SPEED_WARN_KMH);
+                }
+            }
+        }
+        // Top speed comes from the gearing when there is a drivetrain, otherwise from the legacy curve's
+        // last node. Everything downstream (HUD dial scale, steer damping, body clamp) reads this.
+        double maxSpeed = powertrain != null ? powertrain.topSpeedMs() : getMaxSpeedFromPhases(phases);
         reliability = Math.min(reliability, 1.0);
         boolean hasPhysics = "vehicle_wheel".equals(base.physics());
         return new ResolvedVehicle(base, equipped, bindings, mass, health, reliability, tankSize,
-                maxLateralG, overcomingHeights, phases, fuel, maxFuelConsumption, turnRadiusMultiplier,
-                lockTriggerRatio, lockMaxRatio, stability, maxSpeed, hasPhysics);
+                maxLateralG, overcomingHeights, wheelRadius, phases, fuel, maxFuelConsumption,
+                turnRadiusMultiplier, lockTriggerRatio, lockMaxRatio, stability, maxSpeed, hasPhysics,
+                powertrain);
     }
 
     // A new part (tag T, def D) conflicts if any already-equipped part's tag is in D.incompatible,
     // or if T is in an already-equipped part's def incompatible list.
-    private static boolean isConflicting(AttachmentDef def, String tag, Map<String, PartAppearance> equipped,
-                                         BaseVehicleData base) {
+    // Two independent sources of "these two cannot coexist", checked in both directions:
+    //   1. the CHASSIS catalog's `incompatible` - a rule about the SLOT the attachment occupies
+    //      (AttachmentDef.incompatible), and
+    //   2. the PART's own `incompatible` list - a rule about the PART itself, e.g. an electric motor
+    //      against any forced-induction part, which no slot knows anything about.
+    // Either side declaring the other's tag is enough to reject the pair.
+    private static boolean isConflicting(PartAppearance app, AttachmentDef def, String tag,
+                                         Map<String, PartAppearance> equipped, BaseVehicleData base) {
+        List<String> ownList = app.incompatible() == null ? List.of() : app.incompatible();
         for (PartAppearance existing : equipped.values()) {
             String existingTag = existing.tag();
-            if (existingTag != null) {
-                if (def.incompatible().contains(existingTag)) {
-                    return true;
-                }
-                AttachmentDef existingDef = base.attachments().get(existingTag);
-                if (existingDef != null && existingDef.incompatible().contains(tag)) {
-                    return true;
-                }
+            if (existingTag == null) {
+                continue;
+            }
+            if (def != null && def.incompatible().contains(existingTag)) {
+                return true;
+            }
+            AttachmentDef existingDef = base.attachments().get(existingTag);
+            if (existingDef != null && existingDef.incompatible().contains(tag)) {
+                return true;
+            }
+            if (ownList.contains(existingTag)) {
+                return true;
+            }
+            if (existing.incompatible() != null && existing.incompatible().contains(tag)) {
+                return true;
             }
         }
         return false;
+    }
+
+    // The design's tags whose SELECTED part declares an `incompatible` tag that another selected part
+    // occupies, or is named by one - the PART-level counterpart of tagsConflict (which is the chassis
+    // catalog's rule). The design desk paints both sides of such a pair red.
+    public static Set<String> incompatiblePartTags(Map<String, String> selection) {
+        Set<String> bad = new HashSet<>();
+        Map<String, PartAppearance> byTag = selectedParts(selection);
+        for (Map.Entry<String, PartAppearance> e : byTag.entrySet()) {
+            PartAppearance mine = e.getValue();
+            List<String> ownList = mine.incompatible() == null ? List.of() : mine.incompatible();
+            for (PartAppearance other : byTag.values()) {
+                if (other == mine || other.tag() == null) {
+                    continue;
+                }
+                List<String> otherList = other.incompatible() == null ? List.of() : other.incompatible();
+                if (ownList.contains(other.tag()) || (mine.tag() != null && otherList.contains(mine.tag()))) {
+                    bad.add(e.getKey());
+                }
+            }
+        }
+        return bad;
     }
 
     // The engine curve's top speed = the last node's speed (km/h -> m/s); where the curve ends the

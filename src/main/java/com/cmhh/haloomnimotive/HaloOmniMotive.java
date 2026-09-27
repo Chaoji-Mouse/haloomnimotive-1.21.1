@@ -10,6 +10,7 @@ import com.cmhh.haloomnimotive.block.LatheBlock;
 import com.cmhh.haloomnimotive.block.entity.DesignDeskBlockEntity;
 import com.cmhh.haloomnimotive.block.entity.LatheBlockEntity;
 import com.cmhh.haloomnimotive.command.VehicleCommands;
+import com.cmhh.haloomnimotive.entity.LargeCaliberBulletEntity;
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
 import com.cmhh.haloomnimotive.item.BlueprintItem;
 import com.cmhh.haloomnimotive.item.CarKeyItem;
@@ -19,12 +20,17 @@ import com.cmhh.haloomnimotive.network.CreateVehiclePayload;
 import com.cmhh.haloomnimotive.network.DesignDeskHintPayload;
 import com.cmhh.haloomnimotive.network.DismountVehiclePayload;
 import com.cmhh.haloomnimotive.network.GenerateBlueprintPayload;
+import com.cmhh.haloomnimotive.network.GunnerAimPayload;
 import com.cmhh.haloomnimotive.network.SwitchSeatPayload;
+import com.cmhh.haloomnimotive.network.VehicleFirePayload;
 import com.cmhh.haloomnimotive.pack.PackManager;
 
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.damagesource.DamageType;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.flag.FeatureFlags;
@@ -68,6 +74,14 @@ public class HaloOmniMotive {
     // gunpowder form the primer, the primer is then built into a large-caliber cartridge.
     public static final DeferredItem<Item> PRIMER = ITEMS.register("primer", () -> new Item(new Item.Properties().stacksTo(64)));
     public static final DeferredItem<Item> LARGE_CALIBER_BULLET = ITEMS.register("large_caliber_bullet", () -> new Item(new Item.Properties().stacksTo(64)));
+    // Armor-piercing round: the core is the lathe-turned penetrator, the finished round is
+    // core + propellant + primer. Both are plain materials, no custom behaviour.
+    public static final DeferredItem<Item> AP_BULLET_CORE = ITEMS.register("ap_bullet_core", () -> new Item(new Item.Properties().stacksTo(64)));
+    public static final DeferredItem<Item> AP_BULLET = ITEMS.register("ap_bullet", () -> new Item(new Item.Properties().stacksTo(64)));
+    // Rocket round: the fuse is the impact trigger, the rocket itself is fuse + TNT warhead +
+    // propellant + primer. Plain materials too - the blast comes from the weapon's `explosion` spec.
+    public static final DeferredItem<Item> FUSE = ITEMS.register("fuse", () -> new Item(new Item.Properties().stacksTo(64)));
+    public static final DeferredItem<Item> ROCKET = ITEMS.register("rocket", () -> new Item(new Item.Properties().stacksTo(64)));
 
     // Deferred Register to hold Blocks, registered under the "haloomnimotive" namespace
     public static final DeferredRegister.Blocks BLOCKS = DeferredRegister.createBlocks(MODID);
@@ -124,6 +138,22 @@ public class HaloOmniMotive {
                             .updateInterval(1)
                             .build("vehicle_wheel"));
 
+    // Large-caliber bullet projectile (S1-4 turret ammunition, see entity/LargeCaliberBulletEntity).
+    // Tiny, high update rate; the turret code spawns it via LargeCaliberBulletEntity.shoot(...).
+    public static final DeferredHolder<EntityType<?>, EntityType<LargeCaliberBulletEntity>> LARGE_CALIBER_BULLET_ENTITY =
+            ENTITY_TYPES.register("large_caliber_bullet",
+                    () -> EntityType.Builder.<LargeCaliberBulletEntity>of(LargeCaliberBulletEntity::new, MobCategory.MISC)
+                            .sized(0.2f, 0.2f)
+                            .clientTrackingRange(8)
+                            .updateInterval(2)
+                            .build("large_caliber_bullet"));
+
+    // Data-driven damage type for the large-caliber round (data/haloomnimotive/damage_type/
+    // large_caliber_bullet.json): credits the gunner as the killer and interacts like a projectile.
+    public static final ResourceKey<DamageType> LARGE_CALIBER_BULLET_DAMAGE =
+            ResourceKey.create(Registries.DAMAGE_TYPE,
+                    ResourceLocation.fromNamespaceAndPath(MODID, "large_caliber_bullet"));
+
     // Deferred Register to hold creative mode tabs, registered under the "haloomnimotive" namespace.
     public static final DeferredRegister<CreativeModeTab> CREATIVE_TABS = DeferredRegister.create(Registries.CREATIVE_MODE_TAB, MODID);
 
@@ -139,6 +169,10 @@ public class HaloOmniMotive {
                         output.accept(LATHE_BLOCK_ITEM.get());
                         output.accept(PRIMER.get());
                         output.accept(LARGE_CALIBER_BULLET.get());
+                        output.accept(AP_BULLET_CORE.get());
+                        output.accept(AP_BULLET.get());
+                        output.accept(FUSE.get());
+                        output.accept(ROCKET.get());
                     })
                     .build());
 
@@ -186,6 +220,14 @@ public class HaloOmniMotive {
                 SwitchSeatPayload.TYPE,
                 SwitchSeatPayload.STREAM_CODEC,
                 SwitchSeatPayload::handle);
+        event.registrar("1").playToServer(
+                VehicleFirePayload.TYPE,
+                VehicleFirePayload.STREAM_CODEC,
+                VehicleFirePayload::handle);
+        event.registrar("1").playToServer(
+                GunnerAimPayload.TYPE,
+                GunnerAimPayload.STREAM_CODEC,
+                GunnerAimPayload::handle);
         event.registrar("1").playToClient(
                 DesignDeskHintPayload.TYPE,
                 DesignDeskHintPayload.STREAM_CODEC,

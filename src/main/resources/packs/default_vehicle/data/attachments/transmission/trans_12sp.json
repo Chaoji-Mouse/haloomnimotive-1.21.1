@@ -1,0 +1,32 @@
+{
+  "id": "trans_12sp",
+  "tag": "transmission",
+  "mass": 150,
+  "health": 5,
+  "reliability": -0.1,
+  "gearbox": {
+    "gears": [
+      3.5,
+      3.03,
+      2.63,
+      2.27,
+      1.97,
+      1.71,
+      1.48,
+      1.28,
+      1.11,
+      0.96,
+      0.83,
+      0.72
+    ],
+    "final drive": 6.94,
+    "reverse ratio": -4.56,
+    "shift time": 4
+  },
+  "recipe": [
+    "minecraft:iron_block 4",
+    "minecraft:redstone 12",
+    "minecraft:iron_ingot 8",
+    "minecraft:gold_ingot 4"
+  ]
+}

@@ -9,6 +9,7 @@ import com.cmhh.haloomnimotive.pack.model.AccelPhase;
 import com.cmhh.haloomnimotive.pack.model.AttachmentDef;
 import com.cmhh.haloomnimotive.pack.model.BaseVehicleData;
 import com.cmhh.haloomnimotive.pack.model.PartAppearance;
+import com.cmhh.haloomnimotive.pack.model.Powertrain;
 import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
 
 import net.minecraft.client.Minecraft;
@@ -23,8 +24,10 @@ import net.neoforged.neoforge.network.PacketDistributor;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 // Design desk GUI: a full design flow. Pick a chassis type and chassis (right column, ↑/↓ vertical
 // controls) -> cycle the tags (row 1 "《 标签 》") -> pick a part per tag (row 2 "《 配件 》") -> the
@@ -89,9 +92,17 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
     private int currentTagIndex;     // index of the currently edited tag in `tags`
     private final List<String> tags = new ArrayList<>();
     private final Map<String, String> selection = new LinkedHashMap<>(); // tag -> selected part id ("" = none)
+    // Tags whose selected part fails the mutual requirement/condition rule (PackManager). Cached with
+    // the other design caches; see unsatisfiedTags().
+    private Set<String> cachedUnsatisfiedTags;
+    // Tags whose selected part declares the part-level `incompatible` against another selected part.
+    private Set<String> cachedIncompatibleTags;
 
     // Button rects for the current frame (rebuilt in renderBg, used by mouse hit-testing).
     private final List<DesignButton> buttons = new ArrayList<>();
+    // Screen-pixel bounds of the part-name label drawn this frame (w == 0 = not drawn), for the hover
+    // tooltip that explains a part-level incompatibility.
+    private int partNameX, partNameY, partNameW, partNameH;
 
     // The held blueprint's design is loaded on first open only (not on resize).
     private boolean blueprintLoaded;
@@ -307,7 +318,9 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
         return Component.literal(sel);
     }
 
-    // Red: a required tag still on "none", or a selected part conflicting with another selected tag.
+    // Red: a required tag still on "none", a selected part conflicting with another selected tag, or a
+    // selected part whose requirement/condition is not answered by the rest of the design (see
+    // PackManager.requirementSatisfied - e.g. an electric motor that has no matching transmission).
     private boolean isTagRed(String tag) {
         BaseVehicleData base = selectedBase();
         if (base == null) {
@@ -326,6 +339,12 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
                 if (PackManager.tagsConflict(base, tag, e.getKey())) {
                     return true;
                 }
+            }
+            if (unsatisfiedTags().contains(tag)) {
+                return true; // requirement/condition pairing not answered by the current design
+            }
+            if (incompatibleTags().contains(tag)) {
+                return true; // this part declares another selected part incompatible
             }
         }
         return false;
@@ -366,6 +385,27 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
         this.cachedDesignParts = null;
         this.cachedResolved = null;
         this.cachedSummary = null;
+        this.cachedUnsatisfiedTags = null;
+        this.cachedIncompatibleTags = null;
+    }
+
+    // Tags whose SELECTED part refuses another SELECTED part by tag (PartAppearance.incompatible, e.g.
+    // the electric motor against any forced-induction part). The part-level counterpart of
+    // PackManager.tagsConflict, which is the chassis catalog's per-slot rule.
+    private Set<String> incompatibleTags() {
+        if (this.cachedIncompatibleTags == null) {
+            this.cachedIncompatibleTags = PackManager.incompatiblePartTags(this.selection);
+        }
+        return this.cachedIncompatibleTags;
+    }
+
+    // Tags whose SELECTED part has an unanswered requirement/condition - the desk paints those rows red
+    // and blocks generation, the same way it treats a missing required part or an `incompatible` clash.
+    private Set<String> unsatisfiedTags() {
+        if (this.cachedUnsatisfiedTags == null) {
+            this.cachedUnsatisfiedTags = PackManager.unsatisfiedRequirementTags(this.selection);
+        }
+        return this.cachedUnsatisfiedTags;
     }
 
     private void selectChassis(int index) {
@@ -441,6 +481,8 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
         this.cachedDesignParts = null;
         this.cachedResolved = null;
         this.cachedSummary = null;
+        this.cachedUnsatisfiedTags = null;
+        this.cachedIncompatibleTags = null;
         this.vehicleViewport.updateParts(designParts());
     }
 
@@ -466,6 +508,7 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
     @Override
     protected void renderBg(GuiGraphics gg, float partialTick, int mouseX, int mouseY) {
         this.buttons.clear();
+        this.partNameW = 0;
 
         // The 3D model (workbench, or the live vehicle when a chassis is picked) is the bottom layer
         // / background; the panels are flat text over it, no backdrop fills.
@@ -574,23 +617,31 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
                     .append(Component.translatable("haloomnimotive.tag.car engine")));
         }
 
-        // 极速: "极速 120km/h" (机密 when the engine doesn't cap the speed)
+        // 极速: "极速 120km/h" (机密 when the engine doesn't cap the speed).
+        // With a geared drivetrain the top speed is ALWAYS defined (top gear at redline), so the "机密"
+        // rule - which exists to hide a curve that never reaches zero acceleration - only applies to the
+        // legacy acceleration-phase path (docs/powertrain.md §7.3).
+        Powertrain powertrain = resolved == null ? null : resolved.powertrain();
         boolean engineCapsSpeed = resolved != null && !resolved.accelerationPhases().isEmpty()
                 && resolved.accelerationPhases().get(resolved.accelerationPhases().size() - 1).acceleration() == 0.0;
         String speed;
-        if (engineSel.isEmpty() || resolved == null || !engineCapsSpeed) {
+        if (engineSel.isEmpty() || resolved == null || (powertrain == null && !engineCapsSpeed)) {
             speed = Component.translatable("haloomnimotive.design.speed_secret").getString();
         } else {
             speed = (int) Math.round(resolved.maxSpeed() * 3.6) + "km/h";
         }
         lines.add(Component.translatable("haloomnimotive.design.speed").copy().append(" ").append(Component.literal(speed)));
 
-        // 0-100 加速: "0-100km/h 5s" (— when unreachable)
+        // 0-100 加速: "0-100km/h 5s" (— when unreachable).
+        // Drivetrain: replay the real model (gear shifts, boost lag, F/m) through the shared Powertrain,
+        // so this number matches what the vehicle actually does. Legacy: the old curve integrator.
         String accel;
         if (engineSel.isEmpty() || resolved == null) {
             accel = Component.translatable("haloomnimotive.design.speed_secret").getString();
         } else {
-            double t = timeToSpeedKmh(resolved.accelerationPhases(), 100.0);
+            double t = powertrain != null
+                    ? powertrain.timeToSpeed(100.0 / 3.6, resolved.mass())
+                    : timeToSpeedKmh(resolved.accelerationPhases(), 100.0);
             accel = t < 0.0 ? "-" : (int) Math.round(t) + "s";
         }
         lines.add(Component.translatable("haloomnimotive.design.accel").copy().append(" ").append(Component.literal(accel)));
@@ -736,6 +787,13 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
         drawCentered(gg, ARROW_LEFT, left.x(), left.y(), left.w(), left.h(), TEXT_WHITE);
         drawCentered(gg, ARROW_RIGHT, right.x(), right.y(), right.w(), right.h(), TEXT_WHITE);
         gg.drawString(this.font, label, groupL + btnW + gap, y + (btnH - this.font.lineHeight) / 2, color);
+        if (action == BtnAction.CYCLE_PART) {
+            // Remember where the part name sits so render() can offer a hover tooltip on it.
+            this.partNameX = groupL + btnW + gap;
+            this.partNameY = y;
+            this.partNameW = textW;
+            this.partNameH = btnH;
+        }
     }
 
     // Generate button, centered just above the parts bar - hidden until the design can actually be
@@ -799,6 +857,53 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
                         Component.translatableWithFallback("haloomnimotive.base." + base.id(), base.id()), mouseX, mouseY);
             }
         }
+
+        // Hovering the selected part's NAME spells out what it clashes with - the row is red either way,
+        // this says why. Only SELECTED parts count: an `incompatible` tag nothing is equipped under is
+        // not a conflict (and does not turn the row red either).
+        if (this.partNameW > 0 && mouseX >= this.partNameX && mouseX < this.partNameX + this.partNameW
+                && mouseY >= this.partNameY && mouseY < this.partNameY + this.partNameH) {
+            Set<String> clashes = conflictingTags(currentTag());
+            if (!clashes.isEmpty()) {
+                gg.renderTooltip(this.font,
+                        Component.translatable("haloomnimotive.design.incompatible", String.join("、", clashes)),
+                        mouseX, mouseY);
+            }
+        }
+    }
+
+    // Tags of the parts SELECTED in this design that clash with the part selected under `tag` - either
+    // direction of the part-level `incompatible`, or the chassis catalog's per-slot rule. Only SELECTED
+    // parts count: an `incompatible` tag nothing is equipped under is not a conflict, and does not turn
+    // the row red either (isTagRed uses the same conditions). Reported as TAGS, matching the values the
+    // data itself declares.
+    private Set<String> conflictingTags(String tag) {
+        BaseVehicleData base = selectedBase();
+        if (base == null || tag == null) {
+            return Set.of();
+        }
+        Map<String, PartAppearance> parts = PackManager.selectedParts(this.selection);
+        PartAppearance mine = parts.get(tag);
+        if (mine == null) {
+            return Set.of();
+        }
+        Set<String> out = new LinkedHashSet<>();
+        for (Map.Entry<String, PartAppearance> e : parts.entrySet()) {
+            if (e.getKey().equals(tag)) {
+                continue;
+            }
+            PartAppearance other = e.getValue();
+            if (other.tag() == null) {
+                continue;
+            }
+            boolean partRule = (mine.incompatible() != null && mine.incompatible().contains(other.tag()))
+                    || (other.incompatible() != null
+                            && other.incompatible().contains(mine.tag()));
+            if (partRule || PackManager.tagsConflict(base, tag, e.getKey())) {
+                out.add(other.tag());
+            }
+        }
+        return out;
     }
 
     private boolean chassisNameClipped() {

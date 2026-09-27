@@ -8,6 +8,7 @@
   "reliability": 0,
   "maximum lateral g":0.8,
   "overcoming heights":2,
+  "wheel radius": 0.35,
   "recipe":[
     "minecraft:iron_ingot 5",
     "minecraft:leather 2",

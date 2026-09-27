@@ -1,0 +1,338 @@
+package com.cmhh.haloomnimotive.entity;
+
+import com.cmhh.haloomnimotive.HaloOmniMotive;
+import com.cmhh.haloomnimotive.pack.model.ExplosionDef;
+
+import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.syncher.SynchedEntityData;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.tags.FluidTags;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.projectile.Projectile;
+import net.minecraft.world.entity.projectile.ProjectileUtil;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.Explosion;
+import net.minecraft.world.level.ExplosionDamageCalculator;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+
+// Ammunition projectile for the S1-4 turret system (haloomnimotive:large_caliber_bullet). The turret
+// code spawns it from the barrel via LargeCaliberBulletEntity.shoot(...). Flight follows the pack's
+// weapon spec: gravity (no drag in air), optional damage falloff from `decay start` metres to zero at
+// `range`, and a hard `life`/`range` timeout on top of dying on impact. The pack's optional `explosion`
+// object (ExplosionDef) turns the impact into a blast as well - see detonate(). Sub-classes of Projectile own
+// their whole tick - Projectile.tick() only fires game events and tracks when the round left its
+// owner. Collision resolution (raycast of the whole per-tick move, so even a multi-block-per-tick
+// muzzle velocity can't tunnel) runs identically on every side, while damage is server-authoritative.
+//
+// Owner safety is vanilla Projectile behaviour: canHitEntity() excludes anything that shares the
+// owner's root vehicle until the round has left that vehicle (leftOwner), so a gunner riding the
+// firing vehicle can never shoot their own car or its riders - including the muzzle-on-the-hood case.
+public class LargeCaliberBulletEntity extends Projectile {
+    private static final float DEFAULT_DAMAGE = 8.0f;      // HP per hit (no-falloff fallback)
+    private static final int DEFAULT_LIFE_TICKS = 200;     // hard lifetime fallback: 10 s
+    private static final double WATER_DRAG = 0.9;          // per-tick velocity retention while submerged
+    private static final double GRAVITY = 9.81;            // m/s^2 (bullets drop; vehicle physics uses the same)
+    private static final double DT = 1.0 / 20.0;           // seconds per tick
+
+    private float damage = DEFAULT_DAMAGE;                 // point-blank / no-falloff damage
+    private double decayStart;                             // metres flown before damage starts falling off (0 = none)
+    private double rangeM;                                 // metres flown before the round vanishes (0 = unlimited)
+    private double distanceFlown;                          // metres travelled from the muzzle
+    private int maxLifeTicks = DEFAULT_LIFE_TICKS;
+    private ExplosionDef explosion = ExplosionDef.NONE;    // optional impact blast (pack `explosion` object)
+
+    public LargeCaliberBulletEntity(EntityType<? extends LargeCaliberBulletEntity> type, Level level) {
+        super(type, level);
+    }
+
+    // --- Config (the turret sets these before/after shooting) ---
+    public float getDamage() {
+        return this.damage;
+    }
+
+    public void setDamage(float damage) {
+        this.damage = Math.max(0.0f, damage);
+    }
+
+    // Damage falloff + max range (metres): full damage up to `decayStart`, linear down to 0 at `range`.
+    public void setBallistics(double decayStart, double rangeM) {
+        this.decayStart = Math.max(0.0, decayStart);
+        this.rangeM = Math.max(0.0, rangeM);
+    }
+
+    public void setMaxLifeTicks(int maxLifeTicks) {
+        this.maxLifeTicks = Math.max(1, maxLifeTicks);
+    }
+
+    // The blast this round leaves on impact (null -> none). See detonate().
+    public void setExplosion(ExplosionDef explosion) {
+        this.explosion = explosion == null ? ExplosionDef.NONE : explosion;
+    }
+
+    // Convenience spawn + fire (no falloff / default lifetime - e.g. the /haloomi fire debug command).
+    // Adds a bullet owned by `owner` at `muzzle`, flying along `dir` at `speed` m/s dealing `damage` HP.
+    // Caller is the server (level.addFreshEntity).
+    public static LargeCaliberBulletEntity shoot(Level level, Entity owner, Vec3 muzzle, Vec3 dir,
+            double speed, float damage) {
+        return shoot(level, owner, muzzle, dir, speed, damage, 0.0, 0.0, DEFAULT_LIFE_TICKS, ExplosionDef.NONE);
+    }
+
+    // Full ballistic spawn used by the turret firing system (see VehicleWheelEntity.updateWeapons).
+    public static LargeCaliberBulletEntity shoot(Level level, Entity owner, Vec3 muzzle, Vec3 dir,
+            double speed, float damage, double decayStart, double rangeM, int lifeTicks,
+            ExplosionDef explosion) {
+        LargeCaliberBulletEntity bullet = new LargeCaliberBulletEntity(HaloOmniMotive.LARGE_CALIBER_BULLET_ENTITY.get(), level);
+        bullet.setOwner(owner);
+        bullet.setPos(muzzle.x, muzzle.y, muzzle.z);
+        Vec3 v = dir.normalize();
+        if (!Double.isFinite(v.x) || !Double.isFinite(v.y) || !Double.isFinite(v.z)) {
+            v = new Vec3(1.0, 0.0, 0.0); // degenerate direction: never let NaN into the motion
+        }
+        bullet.setDeltaMovement(v.scale(Math.max(0.0, speed)));
+        bullet.setDamage(damage);
+        bullet.setBallistics(decayStart, rangeM);
+        bullet.setMaxLifeTicks(lifeTicks);
+        bullet.setExplosion(explosion);
+        level.addFreshEntity(bullet);
+        return bullet;
+    }
+
+    // No entity-data payload: position/velocity/owner are all carried by the spawn packet (Projectile
+    // encodes the initial velocity and the owner id, so every client can mirror the flight locally).
+    @Override
+    protected void defineSynchedData(SynchedEntityData.Builder builder) {
+    }
+
+    @Override
+    protected void addAdditionalSaveData(CompoundTag tag) {
+        super.addAdditionalSaveData(tag);
+        tag.putFloat("damage", this.damage);
+        tag.putDouble("decayStart", this.decayStart);
+        tag.putDouble("range", this.rangeM);
+        tag.putDouble("distanceFlown", this.distanceFlown);
+        tag.putInt("maxLifeTicks", this.maxLifeTicks);
+        tag.putFloat("explRadius", this.explosion.radius());
+        tag.putFloat("explDamage", this.explosion.damage());
+        tag.putFloat("explKnockback", this.explosion.knockback());
+        tag.putBoolean("explDestroyBlocks", this.explosion.destroyBlocks());
+    }
+
+    @Override
+    protected void readAdditionalSaveData(CompoundTag tag) {
+        super.readAdditionalSaveData(tag);
+        if (tag.contains("damage")) {
+            this.damage = tag.getFloat("damage");
+        }
+        if (tag.contains("decayStart")) {
+            this.decayStart = tag.getDouble("decayStart");
+        }
+        if (tag.contains("range")) {
+            this.rangeM = tag.getDouble("range");
+        }
+        if (tag.contains("distanceFlown")) {
+            this.distanceFlown = tag.getDouble("distanceFlown");
+        }
+        if (tag.contains("maxLifeTicks")) {
+            this.maxLifeTicks = Math.max(1, tag.getInt("maxLifeTicks"));
+        }
+        if (tag.contains("explRadius")) {
+            this.explosion = new ExplosionDef(tag.getFloat("explRadius"), tag.getFloat("explDamage"),
+                    tag.getFloat("explKnockback"), tag.getBoolean("explDestroyBlocks"));
+        }
+    }
+
+    // Flight. `initial speed` is m/s, so each tick the round travels vel*DT metres (vel = m/s velocity,
+    // DT = seconds/tick) - NOT the whole velocity as one giant per-tick step. The per-tick move is also
+    // capped to the remaining effective range, so an airborne round stops at `range` exactly instead of
+    // teleporting ~1000 m in a tick. Each tick the (short) move is swept BEFORE travelling (bounded
+    // block + entity raycast), so a fast round still cannot pass through a wall or a target. On a hit the
+    // vanilla chain routes into onHitEntity/onHitBlock below (which discard us); a deflectable target
+    // (shield) instead bounces the round and it keeps flying next tick.
+    @Override
+    public void tick() {
+        super.tick(); // Projectile.tick -> fires shoot game event once, updates leftOwner; Entity.tick -> baseTick()
+        Vec3 vel = this.getDeltaMovement(); // m/s
+        // The round moves by setPos (no physical move/collision), so water is checked directly at its
+        // position rather than via the movement collision flag.
+        if (this.level().getFluidState(this.blockPosition()).is(FluidTags.WATER)) {
+            vel = vel.scale(WATER_DRAG); // submerged: heavy drag, no gravity (the round stops shortly)
+        } else {
+            vel = vel.add(0.0, -GRAVITY * DT, 0.0); // airborne: ballistic drop
+        }
+        this.setDeltaMovement(vel);
+        if (vel.lengthSqr() < 1.0e-8) {
+            this.discard(); // stopped (e.g. water drag bled the speed off): done
+            return;
+        }
+
+        // Per-tick travel (metres) = vel * DT; clamp to the remaining range so range kills land exactly.
+        Vec3 move = vel.scale(DT);
+        double remaining = this.rangeM > 0.0 ? this.rangeM - this.distanceFlown : Double.MAX_VALUE;
+        double moveLen = Math.sqrt(move.lengthSqr());
+        if (moveLen > remaining) {
+            move = move.scale(remaining / moveLen);
+        }
+        if (move.lengthSqr() < 1.0e-10) {
+            this.discard(); // already at the range cap
+            return;
+        }
+
+        Vec3 pos = this.position();
+        HitResult hit = sweptHit(pos, pos.add(move));
+        if (hit.getType() != HitResult.Type.MISS) {
+            this.hitTargetOrDeflectSelf(hit);
+            if (this.isRemoved()) {
+                return; // impacted: onHit discarded us
+            }
+            return; // deflected (shield): next tick follows the replaced motion
+        }
+
+        this.distanceFlown += move.length(); // metres travelled (drives the damage falloff + range kill)
+        this.setPos(pos.x + move.x, pos.y + move.y, pos.z + move.z);
+        this.checkInsideBlocks();
+
+        // Ran out of flight before hitting anything: fired into the sky / past its effective range.
+        // Evaluated on both sides so the client mirrors the server's removal (same simulation).
+        if ((this.maxLifeTicks > 0 && this.tickCount >= this.maxLifeTicks)
+                || (this.rangeM > 0.0 && this.distanceFlown >= this.rangeM)) {
+            this.discard();
+            return;
+        }
+
+        if (!this.level().isClientSide && (this.tickCount & 1) == 0) {
+            // Faint crit spark tracer (placeholder - the turret pass swaps in a real tracer).
+            ((ServerLevel) this.level()).sendParticles(ParticleTypes.CRIT,
+                    this.getX(), this.getY(), this.getZ(), 1, 0.0, 0.0, 0.0, 0.0);
+        }
+    }
+
+    // Swept hit test over the (short, range-bounded) [from, to] move: nearest block via level.clip and
+    // nearest hittable entity via the vanilla entity search (excludes the owner's vehicle/riders through
+    // canHitEntity), block wins ties so rounds never pass through walls to hit something behind them.
+    private HitResult sweptHit(Vec3 from, Vec3 to) {
+        BlockHitResult block = this.level().clip(new ClipContext(from, to,
+                ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, this));
+        boolean blockMiss = block.getType() == HitResult.Type.MISS;
+        AABB box = new AABB(from, from).inflate(0.2).expandTowards(to.subtract(from)).inflate(1.0);
+        EntityHitResult entity = ProjectileUtil.getEntityHitResult(this.level(), this, from, to, box, this::canHitEntity);
+        if (entity != null) {
+            double eDist = from.distanceToSqr(entity.getLocation());
+            double bDist = blockMiss ? Double.MAX_VALUE : from.distanceToSqr(block.getLocation());
+            if (eDist <= bDist) {
+                return entity;
+            }
+        }
+        return block;
+    }
+
+    // Damage at the current distance: full until `decayStart`, then linear down to 0 at `range`.
+    private float effectiveDamage() {
+        if (this.decayStart <= 0.0 || this.rangeM <= this.decayStart) {
+            return this.damage;
+        }
+        if (this.distanceFlown <= this.decayStart) {
+            return this.damage;
+        }
+        double t = (this.distanceFlown - this.decayStart) / (this.rangeM - this.decayStart);
+        return this.damage * (float) Math.max(0.0, 1.0 - t);
+    }
+
+    // The round's impact blast, when the pack gave it one (see ExplosionDef). Routed through the vanilla
+    // explosion so particles, the boom and the client-side knockback sync come for free, but with a
+    // custom calculator that replaces vanilla's radius-scaled damage curve with the authored FLAT
+    // `damage` (the pack asks for a fixed hit, not a big blast that grazes harder than it hits) and its
+    // own `knockback` multiplier.
+    private void detonate(Vec3 at) {
+        if (!this.explosion.active()) {
+            return;
+        }
+        ExplosionDef def = this.explosion;
+        DamageSource source = this.damageSources().source(
+                HaloOmniMotive.LARGE_CALIBER_BULLET_DAMAGE, this, this.getOwner());
+        ExplosionDamageCalculator calculator = new ExplosionDamageCalculator() {
+            @Override
+            public boolean shouldDamageEntity(Explosion explosion, Entity entity) {
+                return !isFriendly(entity);
+            }
+
+            @Override
+            public float getEntityDamageAmount(Explosion explosion, Entity entity) {
+                return def.damage(); // flat: no distance falloff inside the blast
+            }
+
+            @Override
+            public float getKnockbackMultiplier(Entity entity) {
+                return def.knockback();
+            }
+        };
+        // `this` is the explosion's source entity, so the round itself is left out of the entity sweep.
+        // `destroy blocks` picks the vanilla BLOCK interaction (terrain carved, drops spawned) over NONE
+        // (damage and knockback only, world untouched).
+        this.level().explode(this, source, calculator, at.x, at.y, at.z, def.radius(), false,
+                def.destroyBlocks() ? Level.ExplosionInteraction.BLOCK : Level.ExplosionInteraction.NONE,
+                ParticleTypes.EXPLOSION, ParticleTypes.EXPLOSION_EMITTER, SoundEvents.GENERIC_EXPLODE);
+    }
+
+    // Who the blast must not touch: the gunner who fired it and everyone sharing their root vehicle.
+    // Mirrors canHitEntity's owner safety (Projectile spares the owner's vehicle while the round is
+    // still aboard), so a point-blank round cannot blow up the car and crew that fired it.
+    private boolean isFriendly(Entity entity) {
+        Entity owner = this.getOwner();
+        if (owner == null) {
+            return false;
+        }
+        return entity == owner || entity.getRootVehicle() == owner.getRootVehicle();
+    }
+
+    @Override
+    protected void onHitEntity(EntityHitResult result) {
+        super.onHitEntity(result);
+        Entity target = result.getEntity();
+        if (!this.level().isClientSide) {
+            float hitDamage = this.effectiveDamage(); // distance falloff applied at the impact point
+            if (hitDamage > 0.0f) {
+                // Direct = the round itself, causing = the shooter (gunner) - so kill credit and the
+                // "was shot by" death message point at the player, and VehicleWheelEntity.hurt's
+                // reliability damage reduction sees a Projectile direct entity.
+                DamageSource source = this.damageSources().source(
+                        HaloOmniMotive.LARGE_CALIBER_BULLET_DAMAGE, this, this.getOwner());
+                if (target.hurt(source, hitDamage) && target instanceof LivingEntity living
+                        && !living.isDeadOrDying()) {
+                    // Gentle impact knockback away from the shot (magnitude fixed for now).
+                    Vec3 dir = this.getDeltaMovement().normalize();
+                    living.knockback(0.6, dir.x, dir.z);
+                }
+            }
+            this.detonate(result.getLocation());
+            // Incendiary impact: a burst of lava sparks off the target at the hit point.
+            ((ServerLevel) this.level()).sendParticles(ParticleTypes.LAVA,
+                    result.getLocation().x, result.getLocation().y, result.getLocation().z,
+                    8, 0.2, 0.2, 0.2, 0.15);
+        }
+        this.discard();
+    }
+
+    @Override
+    protected void onHitBlock(BlockHitResult result) {
+        super.onHitBlock(result); // lets hit-block behaviours react (Projectile base hook)
+        if (!this.level().isClientSide) {
+            this.detonate(result.getLocation());
+            // Incendiary impact: a bigger lava-spark burst where the round strikes the block (the
+            // block stays intact - armour damage is a later system).
+            ((ServerLevel) this.level()).sendParticles(ParticleTypes.LAVA,
+                    result.getLocation().x, result.getLocation().y, result.getLocation().z,
+                    10, 0.3, 0.3, 0.3, 0.18);
+        }
+        this.discard();
+    }
+}

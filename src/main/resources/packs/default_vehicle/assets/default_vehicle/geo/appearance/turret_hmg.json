@@ -12,7 +12,7 @@
 			},
 			"bones": [
 				{
-					"name": "turret_hmg",
+					"name": "turret",
 					"pivot": [0, 1.79203, 0],
 					"cubes": [
 						{
@@ -72,8 +72,8 @@
 					]
 				},
 				{
-					"name": "barrel3",
-					"parent": "turret_hmg",
+					"name": "barrel",
+					"parent": "turret",
 					"pivot": [0, 20, -16],
 					"cubes": [
 						{
@@ -334,7 +334,7 @@
 				},
 				{
 					"name": "barrel4",
-					"parent": "barrel3",
+					"parent": "barrel",
 					"pivot": [-0.04289, 25.16426, -28.3],
 					"cubes": [
 						{
@@ -411,7 +411,7 @@
 				},
 				{
 					"name": "flare2",
-					"parent": "barrel3",
+					"parent": "barrel",
 					"pivot": [-0.05953, 25.20237, -42.33333],
 					"cubes": [
 						{

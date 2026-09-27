@@ -74,10 +74,24 @@ public class VehiclePartLayer extends GeoRenderLayer<VehicleWheelEntity> {
         // to land the part pivot on P its pose-local position (T + partPivot) must equal P, giving
         // T = P - partPivot. (Derivation carried over from the original M12WheelLayer.)
         GeoBone partRoot = baked.topLevelBones().get(0);
-        // Mirror: rotate the PART model's own root bone 180° about its pivot (left wheels: hub faces
-        // inboard, tread outboard). The baked model is shared/global, so the rotation is reset on
-        // every matching render.
-        partRoot.setRotY(mirror ? (float) Math.PI : 0.0f);
+        // Weapon turrets: drive the part's own idle/fire clips (data-driven mini player, see
+        // TurretPartAnimation) and the gunner's aim - yaw on the top-level bone, pitch on its "barrel"
+        // child. Turrets are never mirrored (the mirror flag only applies to wheels/parts).
+        if (!part.weapons().isEmpty()) {
+            float yaw = animatable.getTurretYaw(partialTick);
+            float pitch = animatable.getBarrelPitch(partialTick);
+            TurretPartAnimation anim = part.animation() == null ? null : TurretPartAnimation.of(part.animation());
+            if (anim != null) {
+                anim.apply(animatable, partRoot, partialTick, animatable.isTurretFiring(), yaw, pitch);
+            } else {
+                TurretPartAnimation.applyAim(partRoot, yaw, pitch);
+            }
+        } else {
+            // Mirror: rotate the PART model's own root bone 180° about its pivot (left wheels: hub faces
+            // inboard, tread outboard). The baked model is shared/global, so the rotation is reset on
+            // every matching render.
+            partRoot.setRotY(mirror ? (float) Math.PI : 0.0f);
+        }
 
         poseStack.pushPose();
         poseStack.translate((bone.getPivotX() - partRoot.getPivotX()) / 16f,

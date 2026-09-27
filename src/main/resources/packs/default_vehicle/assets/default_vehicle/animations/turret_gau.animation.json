@@ -1,0 +1,25 @@
+{
+	"format_version": "1.8.0",
+	"animations": {
+		"idle": {
+			"loop": true,
+			"bones": {
+				"flare": {
+					"scale": 0
+				}
+			}
+		},
+		"fire": {
+			"animation_length": 0.1667,
+			"bones": {
+				"flare": {
+					"scale": {
+						"0.0": [1, 1, 1],
+						"0.0333": [2, 2, 2],
+						"0.1667": [0, 0, 0]
+					}
+				}
+			}
+		}
+	}
+}

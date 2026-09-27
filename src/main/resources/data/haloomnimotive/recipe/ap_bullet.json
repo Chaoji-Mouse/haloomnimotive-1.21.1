@@ -1,0 +1,24 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    " C ",
+    " G ",
+    " P "
+  ],
+  "key": {
+    "C": {
+      "item": "haloomnimotive:ap_bullet_core"
+    },
+    "G": {
+      "item": "minecraft:gunpowder"
+    },
+    "P": {
+      "item": "haloomnimotive:primer"
+    }
+  },
+  "result": {
+    "id": "haloomnimotive:ap_bullet",
+    "count": 1
+  }
+}

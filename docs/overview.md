@@ -26,19 +26,18 @@
 
 ## 当前状态
 
-> 状态时间：2026-08-19
+> 状态时间：2026-09-16
 
-- **工程初始化已完成**：modid / 包名 / 主类 / 协议配置，NeoForge 构建通过（产物 `build/libs/haloomnimotive-1.0.0.jar`）；
-- **开发处于 S1-1 基础开发阶段，主体已完成**：
-  - `carkey` 车钥匙物品（物品模型、占位贴图、双语翻译）；
-  - **GeckoLib 4.8.1** 动画库前置依赖；
-  - `design_desk`（设计台）与 `lathe`（车床）方块实体（GeckoLib 动画，模型 / 纹理为占位待替换）；
-  - 两个方块支持**水平 4 朝向**（FACING）；
-  - **多格碰撞结构**：lathe 2×2×1、design_desk 主格 + 左格上下两层，隐形填充方块覆盖非主格；
-  - 物品栏图标采用**扁平物品贴图**（`item/generated`）；
-- **待办**：正式模型 / 纹理替换、创造标签统一处理；
-- **S1-2 主体已完成**：疣猪号（M12）实体 + 早期驾驶物理**已实现并持续调参**（加减速 / 转向 / 甩尾惯性 / 侧向损耗 / 攀爬贴地 / 客户端预测，见 [physics.md](physics.md)），待游戏内整体验证；**已泛化为通用载具实体 `vehicle_wheel` + 内容包框架**——m12 内容移入内置 `default_vehicle` 包，`custom_pack` 配置加载，`/haloomi test` 生成测试车（见 [architecture.md](architecture.md) §4）；
-- **S1-3**：两个方块 GUI 与疣猪号 3 项改装、车钥匙系统（GUI 需渲染疣猪号模型）。
+- **工程初始化已完成**：modid / 包名 / 主类 / 协议配置，NeoForge 构建通过（产物 `build/libs/haloomnimotive-1.0.0.jar`）。
+- **内容包框架已完成**：模组本体只实现机制，载具内容全部由包提供。内置 `default_vehicle` 包（首次运行拷贝到 `config/haloomnimotive/packs/`，之后可像玩家包一样编辑），载具/配件/本地化/模型贴图都由包的数据驱动（[architecture.md](architecture.md) §4）。
+- **通用载具实体 `vehicle_wheel` + 全数据驱动物理已完成**：质量、转向半径、高速锁舵、抓地极限、爬坡高度、电子稳定、可靠度全部由"底盘 + 已装配件"聚合而来。子系统见 [new-physics.md](new-physics.md)。
+- **动力总成已完成**：引擎**扭矩曲线**（转速 → N·m）× **变速箱齿比**（独立配件，自动换挡、换挡转速由引擎功率峰值推导）× **涡轮增压器**（独立配件，带迟滞/起压/掉压）三者自由组合；轮胎半径参与齿比（换轮胎会改变极速）；倒挡走真实齿比；**腾空时给油会空转**（转速脱离车轮由油门控制）。完整原理与公式见 **[powertrain.md](powertrain.md)**。
+- **炮塔/武器系统已完成**：数据驱动的炮塔回转（速度 + 角度限制）、炮手相机与投影准心、弹药消耗、弹匣/装填、单发与全自动、命中爆炸（可破坏地形）。见 [attachmentsdatasample.md](attachmentsdatasample.md) 的 `m41hmg` 段。
+- **两个方块 GUI 已完成**：设计台（选底盘/配件、实时显示重量/极速/0-100/可靠性/生命值/爬坡、生成蓝图）与车床（按蓝图与材料造车）。
+- **车钥匙与蓝图物品已完成**：蓝图记录配置，车床产出绑定数据的车钥匙，右键放出/收回载具。
+- **驾驶 HUD**：速度表盘（有动力总成时复用同一套贴图作**转速表**，表针平滑扫过）、生命值、侧向 G、挡位（R/N 用贴图、前进挡用文字数字）、炮手准心与开火热度着色。
+- **物品**：`carkey`、`blue_print`、`primer`（底火）、`large_caliber_bullet`、`ap_bullet_core`（穿甲弹芯）、`ap_bullet`（穿甲弹）、`fuse`（引信）、`rocket`（火箭弹）。
+- **待办**：正式模型 / 纹理替换（含 HUD 与物品占位图）、m12 的 `engine efficiency` 调值与极速平衡复核、`docs/new-physics.md` 之外的旧文档同步。
 
 开发阶段进度见 [roadmap.md](roadmap.md)。
 
@@ -63,31 +62,48 @@ haloomnimotive-1.21.1/
 ├── LICENSE                            # ARR 协议
 ├── src/main/
 │   ├── java/com/cmhh/haloomnimotive/
-│   │   ├── HaloOmniMotive.java        # 主类（@Mod，物品 / 方块 / 方块实体注册）
-│   │   ├── HaloOmniMotiveClient.java  # 客户端类（方块实体渲染器、配置界面）
-│   │   ├── Config.java                # ModConfig 配置骨架
+│   │   ├── HaloOmniMotive.java        # 主类（@Mod，物品 / 方块 / 方块实体 / 实体 / 菜单 / 创造标签 / 伤害类型注册）
+│   │   ├── HaloOmniMotiveClient.java  # 客户端：方块实体渲染器、驾驶 HUD、键位、瞄准/开火发送、相机与 FOV
+│   │   ├── Config.java                # ModConfig（含注册内容包的 CUSTOM_PACKS）
+│   │   ├── VehicleRiderInputEvents.java # 骑乘时的原版输入拦截
 │   │   ├── block/                     # 方块：design_desk / lathe / 多格基类 / 填充方块
-│   │   ├── block/entity/              # 方块实体（GeckoLib GeoBlockEntity）
-│   │   └── block/entity/client/       # 客户端模型与渲染器（GeoModel / GeoBlockRenderer）
+│   │   ├── block/entity/              # 方块实体（GeckoLib GeoBlockEntity）+ client/ 模型与渲染器
+│   │   ├── command/                   # 调试命令：/haloomi test [engine] [transmission] [turbo]、/haloomi fire
+│   │   ├── entity/                    # VehicleWheelEntity（载具物理与全部子系统）、弹丸实体
+│   │   │   └── client/                # 载具渲染、炮塔动画、炮手准心、弹丸渲染
+│   │   ├── item/                      # 车钥匙、蓝图 + client/ 物品渲染
+│   │   ├── menu/                      # 设计台 / 车床 容器菜单 + client/ 界面
+│   │   ├── mixin/                     # 原版输入与相机相关 mixin
+│   │   ├── network/                   # 全部 C2S/S2C 包（开火、瞄准、换座、下车、造车、蓝图…）
+│   │   └── pack/                      # 内容包加载与解析（PackManager）+ model/ 全部数据记录
 │   ├── resources/assets/haloomnimotive/
 │   │   ├── lang/                      # 语言文件 en_us.json / zh_cn.json
-│   │   ├── geo/                       # Blockbench 模型（design_desk / lathe，用户提供）
-│   │   ├── textures/                  # 方块 / 物品贴图（部分占位待替换）
-│   │   ├── animations/                # GeckoLib 动画（空占位）
-│   │   ├── models/                    # 物品栏图标 / 方块模型
-│   │   └── blockstates/               # 方块状态
-│   └── templates/META-INF/
-│       └── neoforge.mods.toml         # 模组元数据模板（${} 变量由 Gradle 展开，含 geckolib 前置）
+│   │   ├── geo/ animations/ blockstates/ models/   # 方块与物品的模型 / 动画 / 状态
+│   │   ├── textures/                  # 方块 / 物品 / HUD 贴图（部分占位待替换）
+│   │   └── particles/                 # 自定义粒子
+│   ├── resources/data/haloomnimotive/ # 配方（recipe/）、伤害类型（damage_type/）
+│   └── resources/packs/default_vehicle/   # 内置内容包
+│       ├── data/base/<id>.json            # 底盘：属性 + 附件槽位表 + 座位 + 配方
+│       ├── data/attachments/<类型>/<id>.json  # 配件：轮胎/引擎/变速箱/涡轮/悬挂/炮塔/电子设备…
+│       └── assets/default_vehicle/        # 载具模型 / 贴图 / 动画 / 配件本地化
 └── docs/                              # 项目文档（本目录）
 ```
 
 ## 文档导航
 
+完整导航见 [README.md](README.md)，这里只列主干：
+
 | 文档 | 职责 |
 | --- | --- |
-| [README.md](README.md) | 导航、术语表、给 AI 的导读 |
+| [README.md](README.md) | 导航、术语表、按任务查表、给 AI 的导读 |
+| [GUIDE.md](GUIDE.md) | 新手全面指南：目录、数据流、各系统、修改速查 |
 | [architecture.md](architecture.md) | 架构：平台 + 拓展包、物理类型系统、载具框架 |
+| [new-physics.md](new-physics.md) | **现行物理总览**：数据驱动属性、模块化子系统 |
+| [powertrain.md](powertrain.md) | **动力总成**：引擎扭矩 / 变速箱 / 涡轮 / 倒挡 / 空转 |
+| [attachmentsdatasample.md](attachmentsdatasample.md) | **配件数据规范**（写配件 JSON 必读） |
+| [m12datasample.md](m12datasample.md) | **底盘数据规范**（写底盘 JSON 必读） |
 | [content.md](content.md) | 内容规划：载具清单、疣猪号系统 |
 | [roadmap.md](roadmap.md) | 开发阶段：S0–S7、待办 |
 | [design.md](design.md) | 设计规范：命名、分层、注册、包格式 |
 | [dev-guide.md](dev-guide.md) | 开发指南：环境、构建、网络问题 |
+| [physics.md](physics.md) | 已归档的 S1-2 早期物理（仅历史参考） |

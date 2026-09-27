@@ -14,9 +14,21 @@ import net.minecraft.resources.ResourceLocation;
 // The part model renders on the chassis's base bones (see AttachmentDef / AttachmentBinding); `tag`
 // links it to the chassis attachment catalog. mass/health/reliability/tankSize contribute to the
 // vehicle's final values (base + sum of equipped attachments). The remaining fields carry that
-// part's PHYSICS attributes: wheels (maxLateralG / overcomingHeights), engines (accelerationPhases /
-// fuel / maxFuelConsumption), suspension (turnRadiusMultiplier / high-speed steering lock) and
-// electronic devices (electronicStability - the drift slide-angle -> with-turn steering sensitivity curve).
+// part's PHYSICS attributes: wheels (maxLateralG / overcomingHeights / wheelRadius), engines
+// (accelerationPhases / fuel / maxFuelConsumption), suspension (turnRadiusMultiplier / high-speed
+// steering lock) and electronic devices (electronicStability - the drift slide-angle -> with-turn
+// steering sensitivity curve).
+// The modern drivetrain splits across three parts (see docs/powertrain.md): an engine carries `engine`
+// (a torque curve), a transmission carries `gearbox` (ratios + shift points) and a turbocharger carries
+// `turbo` (forced induction). Any of them absent means the vehicle keeps the legacy acceleration-phase
+// behaviour; PackManager.resolve only builds a Powertrain when an engine AND a gearbox are both present.
+// Turret/weapon parts additionally carry their `weapon` list (ammo + ballistic + heat spec, see
+// WeaponDef), which drives the firing system (see VehicleWheelEntity.updateWeapons), and a `view` rig
+// (see TurretView) that anchors a gunner's first/third-person camera to the turret. `crosshair` is the
+// top-level `crosshair` texture RL drawn at the gunner's predicted impact point on the HUD (drawn verbatim
+// when present - no vanilla fallback, so a bad path shows the missing-texture tile). Weapon parts may also
+// declare how fast and how far their turret can traverse (`yawspeed` / `pitchspeed` / `yawlimits` /
+// `pitchlimits`, see TurretTraverse) - absent means the turret snaps straight to the gunner's aim.
 // model/texture are nullable - parts with visibility=false (e.g. an engine with no bone) need none.
 public record PartAppearance(
         String partType,
@@ -32,7 +44,11 @@ public record PartAppearance(
         double reliability,
         double maxLateralG,
         double overcomingHeights,
+        double wheelRadius,
         List<AccelPhase> accelerationPhases,
+        @Nullable EngineCurve engine,
+        @Nullable Gearbox gearbox,
+        @Nullable TurboSpec turbo,
         String fuel,
         double maxFuelConsumption,
         double turnRadiusMultiplier,
@@ -40,7 +56,21 @@ public record PartAppearance(
         @Nullable Double lockMaxRatio,
         double tankSize,
         List<StabilityNode> electronicStability,
-        List<String> recipe) {
+        List<String> recipe,
+        List<WeaponDef> weapons,
+        @Nullable TurretView view,
+        @Nullable TurretView muzzle,
+        @Nullable ResourceLocation crosshair,
+        @Nullable TurretTraverse traverse,
+        // MUTUAL pairing rule (see PartRequirement): `requirement` is the counterpart this part needs
+        // in another slot, `condition` is what this part offers to such a requirement. A part with
+        // neither pairs freely; a part with one only pairs with a part carrying the matching other.
+        @Nullable PartRequirement requirement,
+        String condition,
+        // This PART's own `incompatible` list: tags it refuses to coexist with (e.g. an electric motor
+        // against any forced-induction part). Distinct from the CHASSIS catalog's `incompatible`, which
+        // is a rule about a SLOT rather than about a part. Empty = declares nothing.
+        List<String> incompatible) {
 
     // Localized display name: resolved from the pack's per-part localization file
     // (<pack>/assets/<ns>/lang/part/<id>.json, {langCode: name}) for the current game language.

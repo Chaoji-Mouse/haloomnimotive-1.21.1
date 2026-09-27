@@ -1,0 +1,23 @@
+{
+  "id": "trans_4sp",
+  "tag": "transmission",
+  "mass": 70,
+  "health": 5,
+  "reliability": -0.1,
+  "gearbox": {
+    "gears": [
+      3.4,
+      2.22,
+      1.45,
+      0.95
+    ],
+    "final drive": 5.26,
+    "reverse ratio": -6.02,
+    "shift time": 4
+  },
+  "recipe": [
+    "minecraft:iron_block 1",
+    "minecraft:redstone 4",
+    "minecraft:iron_ingot 2"
+  ]
+}

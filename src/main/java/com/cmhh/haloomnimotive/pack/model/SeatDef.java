@@ -18,6 +18,13 @@ import net.minecraft.world.phys.Vec3;
 //   back camera orbits = the local avatar's eye) and `thirdPersonDistance` is the distance from that
 //   center to the camera. Under MC's own detached-back-camera mechanics this means moving the local
 //   avatar to sit at the anchor and setting the retreat distance.
+// - turretIndex: the chassis weapon-slot (attachment `index`) this seat's rider operates; -1 = this
+//   seat operates no weapon (see AttachmentDef.index / VehicleWheelEntity.updateWeapons).
+// - axialRotation + axialYaw + axialPitch: a two-axis camera rig for an advanced first-person seat
+//   (declared inside its "advanced first-person offset"). The camera follows the mounted turret as a
+//   "camera -> pitch pivot -> yaw pivot" chain: the camera offset swings around the pitch pivot, the
+//   whole pitch rig orbits the yaw pivot, both with the synced turret aim (see SeatCameraAnchor).
+//   axialYaw/axialPitch are vehicle-local points (default vehicle origin when absent).
 public record SeatDef(
         double x,
         double y,
@@ -31,12 +38,16 @@ public record SeatDef(
         @Nullable Vec3 cameraOffset,
         boolean advancedThirdPerson,
         @Nullable Vec3 thirdPersonAnchor,
-        double thirdPersonDistance) {
+        double thirdPersonDistance,
+        int turretIndex,
+        boolean axialRotation,
+        @Nullable Vec3 axialYaw,
+        @Nullable Vec3 axialPitch) {
 
     // Legacy single-driver fallback for a chassis with no `passenger` data: the pre-seats hardcoded
     // driver seat at the m12 cabin (left side, near center; see VehicleWheelEntity).
     public static final SeatDef DRIVER_DEFAULT = new SeatDef(0.5, 0.9, 0.0, true, List.of(), List.of(),
-            null, null, false, null, false, null, 4.0);
+            null, null, false, null, false, null, 4.0, -1, false, null, null);
 
     // Whether this seat binds the first-person camera to its own vehicle-local point.
     public boolean hasAdvancedFirstPerson() {

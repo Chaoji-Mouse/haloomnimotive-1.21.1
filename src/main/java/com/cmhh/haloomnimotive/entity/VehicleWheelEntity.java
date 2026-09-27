@@ -5,10 +5,15 @@ import com.cmhh.haloomnimotive.item.CarKeyItem;
 import com.cmhh.haloomnimotive.pack.PackManager;
 import com.cmhh.haloomnimotive.pack.model.AccelPhase;
 import com.cmhh.haloomnimotive.pack.model.AttachmentBinding;
+import com.cmhh.haloomnimotive.pack.model.AttachmentDef;
 import com.cmhh.haloomnimotive.pack.model.PartAppearance;
+import com.cmhh.haloomnimotive.pack.model.Powertrain;
 import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
 import com.cmhh.haloomnimotive.pack.model.SeatDef;
 import com.cmhh.haloomnimotive.pack.model.StabilityNode;
+import com.cmhh.haloomnimotive.pack.model.TurretTraverse;
+import com.cmhh.haloomnimotive.pack.model.TurretView;
+import com.cmhh.haloomnimotive.pack.model.WeaponDef;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.particles.BlockParticleOption;
@@ -19,7 +24,9 @@ import net.minecraft.network.syncher.EntityDataSerializers;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.util.Mth;
+import net.minecraft.util.RandomSource;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.damagesource.DamageSource;
@@ -30,23 +37,33 @@ import net.minecraft.world.entity.EntityDimensions;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.MoverType;
+import net.minecraft.world.ContainerHelper;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 import net.neoforged.fml.util.ObfuscationReflectionHelper;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Optional;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 
 import software.bernie.geckolib.animatable.GeoEntity;
 import software.bernie.geckolib.animatable.instance.AnimatableInstanceCache;
@@ -90,6 +107,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private static final double STEER_COUNTER_RAMP_RATE = 3.0; // rad/s^2, ramp when counter-steering (wheel not back to center yet; same as base for now, tunable separately)
     private static final double GRAVITY = 9.81;            // m/s^2
     private static final double SLIP_DECAY_RATE = 0.8;     // 1/s, accumulated steering load bleeds off when the wheel is released (slow: rapid taps keep it climbing)
+    private static final double CLIMB_STEP = 0.125;        // blocks: airborne step-up search increment (see airborneClimbLift)
     private static final double SLIP_CAP = 4.0;            // G, clamp on the accumulated steering load
     private static final double DRIFT_MIN_TIME = 0.4;      // s, a fresh drift cannot exit until the slide has had time to develop
     private static final double DRIFT_SLIDE_FULL_G_DEG = 50.0; // slide angle that counts as 1.0 slide-G
@@ -162,6 +180,24 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private double maxFuelConsumption;         // engine max fuel use (mb/tick)
     private double maxSpeed = MAX_SPEED;       // m/s, engine curve top speed
 
+    // --- Drivetrain (docs/powertrain.md) ---
+    // Non-null only when the vehicle has BOTH an engine torque curve and a gearbox; otherwise every
+    // path below falls back to the legacy accelerationPhases curve, byte-for-byte as before.
+    private Powertrain powertrain;
+    // Derived per tick, not synced-by-authority: the gear is a pure function of speed (Gearbox.gearFor)
+    // so the client's prediction and the server's simulation agree by construction (docs §2.3). `gear`
+    // caches that value for the HUD/sync, `shiftTimer` counts the torque cut of a shift in progress.
+    private int gear = 1;
+    private int shiftTimer;
+    // Turbo boost level in [0,1] - a first-order lag towards the rpm-dependent target, carried here
+    // because it is stateful (docs §3.3). 0 whenever there is no turbo.
+    private double boost;
+    // The engine speed the tacho and the turbo see. Grounded it IS the derived `rpmAt(speed, gear)`;
+    // airborne the wheels are unloaded, so it free-revs towards the throttle instead (docs §1.4), which
+    // is also why it is a field rather than a pure function. Either way it NEVER feeds the thrust model
+    // - driveAccel() derives its own rpm from road speed, so the gear/thrust path stays pure.
+    private double displayRpm;
+
     // Full-lock front-wheel visual angle, from the chassis turning radius (bicycle model).
     private float steerMaxDeg() {
         return (float) Math.toDegrees(Math.atan(WHEELBASE / this.turnRadius));
@@ -188,7 +224,54 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     public static final float MAX_HEALTH = 100.0f;               // vehicle HP (HUD uses hud/hp0-28)
     private static final double COLLISION_DAMAGE_THRESHOLD = 4.0; // m/s impact below which a hit does no damage
     private static final double COLLISION_DAMAGE_COEFF = 2.0;     // HP lost per m/s above the threshold
+    // Block-smashing curve (unchanged): the hardest block the vehicle can break rises linearly from 0 at
+    // 10 km/h to BREAK_HARDNESS_MAX at 14 km/h, and stays capped there. LOGS are the one special case -
+    // smashable once the vehicle reaches BREAK_LOG_SPEED_KMH, regardless of the hardness curve.
+    // Each block destroyed costs a flat BREAK_COST_KMH of speed (see breakSpeedLoss).
+    private static final double BREAK_SPEED_MIN_KMH = 10.0;
+    private static final double BREAK_SPEED_FULL_KMH = 14.0;
+    private static final double BREAK_HARDNESS_MAX = 0.4;
+    private static final double BREAK_LOG_SPEED_KMH = 30.0; // logs break at/above this speed
+    private static final double BREAK_COST_KMH = 10.0;      // speed lost per destroyed block
     private float health = MAX_HEALTH;                           // current HP
+
+    // --- Weapons (S1-4 turret, data-driven by the equipped part's `weapon` list, see WeaponDef) ---
+    // A weapon slot is a chassis attachment tag with an `index` (e.g. the m12 "vertical turret" slot
+    // index 0). The rider of the seat whose `turret index` equals that slot index is the gunner. The
+    // server holds, per slot index, the gun's heat/overheat/round-interval state (see updateWeapons).
+    // This state is server-authoritative only - nothing here is entity-data synced.
+    private final Set<UUID> firingPlayers = new HashSet<>(); // gunners currently holding the trigger
+    private final Map<Integer, TurretState> turretStates = new HashMap<>(); // slot index -> gun state
+
+    // Per-slot firing state. heat climbs by `heat per shot` while the trigger is held; reaching the
+    // weapon's `heat` cap latches the gun overheated, and it then cools by `cooldown` heat per tick until
+    // heat is back at 0 before it can fire again. An idle trigger (or an unmanned slot) cools the same
+    // way. Shot spacing is intervalTicks.
+    private static final class TurretState {
+        final WeaponDef weapon;
+        int heat;
+        boolean overheated;
+        int shotCooldown;
+        boolean triggerHeld; // last tick's trigger state: a non-automatic gun fires on the rising edge
+        int magazine;        // rounds currently racked (magazine-fed guns only; see updateReload)
+        int reloadTicks;     // ticks left in the current loading cycle
+
+        TurretState(WeaponDef weapon) {
+            this.weapon = weapon;
+            this.shotCooldown = weapon.intervalTicks(); // first round can leave immediately
+            // A magazine-fed gun comes out of the crate LOADED, so mounting a turret gives the gunner a
+            // full rack to spend instead of a silent wait while it hand-racks the first six rounds.
+            this.magazine = weapon.magazineSize();
+        }
+
+        // Heat as a 0..1 fraction of the weapon's `heat` cap (the value the HUD tints the crosshair with).
+        // A gun with no cap (`heat` <= 0, never overheats) always reads cold.
+        float heatFraction() {
+            return this.weapon.heat() > 0
+                    ? Mth.clamp((float) this.heat / (float) this.weapon.heat(), 0.0f, 1.0f)
+                    : 0.0f;
+        }
+    }
 
     // --- Physics state (server-side) ---
     private double speed;        // m/s along the velocity direction
@@ -242,6 +325,22 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private static final EntityDataAccessor<Float> LONG_G = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
     private static final EntityDataAccessor<Boolean> REVERSING = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.BOOLEAN);
     private static final EntityDataAccessor<Float> HEALTH = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
+    // Turret visual state (server-authoritative, see updateTurretState): TURRET_YAW/BARREL_PITCH are
+    // the aim in degrees relative to the vehicle / gunner's pitch; TURRET_FIRING drives the fire clip.
+    private static final EntityDataAccessor<Float> TURRET_YAW = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
+    private static final EntityDataAccessor<Float> BARREL_PITCH = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
+    private static final EntityDataAccessor<Boolean> TURRET_FIRING = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.BOOLEAN);
+    // Heat of the turret currently driving the visuals, normalized to the weapon's `heat` cap (0 = cold,
+    // 1 = at the cap / overheated). Read by the gunner HUD to tint the projected crosshair (GunnerCrosshair).
+    private static final EntityDataAccessor<Float> TURRET_HEAT = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
+    // Drivetrain readouts for the driver's HUD (docs/powertrain.md §7.2). RPM is the engine speed the
+    // tacho shows; GEAR is -1 = reverse, 0 = neutral (stopped), 1..N = forward gear. These are NOT
+    // load-bearing: the local driver reads its own prediction and nothing corrects from them (both sides
+    // write these accessors every tick, so they cannot be treated as an authority).
+    private static final EntityDataAccessor<Float> RPM = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
+    private static final EntityDataAccessor<Integer> GEAR = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.INT);
+    // Turbo boost level 0..1 for the driver's boost gauge (0 = no forced induction / off boost).
+    private static final EntityDataAccessor<Float> BOOST = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
 
     // --- Animation state (client-side visuals; see docs/m12-animation.md) ---
     private float wheelAngle;        // rad, accumulated wheel spin (from speed)
@@ -275,6 +374,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private double longG;            // longitudinal acceleration in g (dSpeed/dt / g), + = accel / - = decel
     private double prevSpeed;        // m/s, previous tick speed (for longitudinal G)
 
+    // --- Client-side turret aim interpolation (synced from the server's updateTurretState) ---
+    private float prevTurretYaw;   // degrees, turret yaw relative to the vehicle (prev = last tick)
+    private float curTurretYaw;
+    private float prevBarrelPitch; // degrees, gunner pitch (prev = last tick)
+    private float curBarrelPitch;
+
     private final AnimatableInstanceCache cache = GeckoLibUtil.createInstanceCache(this);
 
     public VehicleWheelEntity(EntityType<? extends VehicleWheelEntity> type, Level level) {
@@ -305,6 +410,13 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         builder.define(LONG_G, 0.0F);
         builder.define(REVERSING, false);
         builder.define(HEALTH, MAX_HEALTH);
+        builder.define(TURRET_YAW, 0.0F);
+        builder.define(BARREL_PITCH, 0.0F);
+        builder.define(TURRET_FIRING, false);
+        builder.define(TURRET_HEAT, 0.0F);
+        builder.define(RPM, 0.0F);
+        builder.define(GEAR, 0);
+        builder.define(BOOST, 0.0F);
     }
 
     @Override
@@ -395,6 +507,17 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.fuel = v.fuel();
         this.maxFuelConsumption = v.maxFuelConsumption();
         this.maxSpeed = Math.max(1.0, v.maxSpeed());
+        // Drivetrain. A CHANGED drivetrain (or gaining/losing one) resets the derived state, so swapping
+        // a gearbox can never leave a gear index the new one does not have (docs §2.8). Compared by
+        // value, not identity: resolve() builds a fresh Powertrain per call, so an identity check would
+        // also fire when an unrelated part (a bumper) is swapped. The records compare structurally.
+        if (!Objects.equals(v.powertrain(), this.powertrain)) {
+            this.powertrain = v.powertrain();
+            this.gear = 1;
+            this.shiftTimer = 0;
+            this.boost = 0.0;
+            this.displayRpm = 0.0;
+        }
 
         // Server-side diagnostic: confirms the resolved stability curve. Empty [] = the electronics
         // part isn't loaded/equipped (a stale config/haloomnimotive/packs copy without the new file).
@@ -445,9 +568,70 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return massScaled(BRAKE_REF * (this.maxLateralG / REF_GRIP));
     }
 
-    // Reverse gear's top speed: 1/6 of the engine curve's top speed (docs/new-physics.md §7).
+    // Reverse gear's top speed: the drivetrain's reverse ratio at redline when one is fitted, otherwise
+    // the legacy 1/6 of top speed (docs/powertrain.md §2.4 - the ratio replaced that magic constant).
     private double reverseMaxSpeed() {
-        return this.getMaxSpeed() / 6.0;
+        return this.powertrain != null ? this.powertrain.reverseTopSpeedMs() : this.getMaxSpeed() / 6.0;
+    }
+
+    // --- Drivetrain helpers (docs/powertrain.md). All of them fall back to the legacy behaviour when
+    // --- no drivetrain is fitted, so a vehicle built from old parts is untouched.
+
+    // Automatic gear selection for this tick, plus the shift timer. Run once per grounded physics tick,
+    // before the throttle branches, so the cut counts down whether or not W is held.
+    //
+    // The gear is DERIVED from road speed rather than latched with hysteresis: it selects the drive
+    // force, which is the dominant term in the model, so a client/server disagreement would feed back
+    // into speed. As a pure function of |v| it cannot diverge once the two speeds agree (§2.3).
+    // NOTE: it keeps selecting through a drift - a slide that bleeds speed will downshift mid-corner,
+    // which is deliberate (the gear follows the wheels), but it does perturb the drift balance.
+    private void updateGear() {
+        if (this.powertrain == null) {
+            return;
+        }
+        if (this.shiftTimer > 0) {
+            this.shiftTimer--;
+        }
+        int next = this.powertrain.gearFor(this.speed);
+        if (next != this.gear) {
+            this.gear = Math.max(1, Math.min(this.powertrain.gearCount(), next));
+            this.shiftTimer = this.powertrain.shiftTimeTicks();
+        }
+    }
+
+    // Forward thrust (m/s^2) for this tick. With a drivetrain: geared torque through the current gear,
+    // scaled by the shift cut, and NOT mass-scaled - the torque is authored in real N*m so the model is
+    // the honest F/m (docs §6.2). Without one: the legacy curve at reference mass, exactly as before.
+    private double forwardDriveAccel() {
+        if (this.powertrain == null) {
+            return massScaled(this.getAcceleration(this.speed));
+        }
+        double cut = this.shiftTimer > 0 ? Powertrain.SHIFT_TORQUE_SCALE : 1.0;
+        return this.powertrain.driveAccel(this.speed, this.gear, this.mass, this.boost) * cut;
+    }
+
+    // Reverse thrust (m/s^2, applied backwards by the caller): the same engine through the reverse
+    // ratio. Only this branch goes through the drivetrain - S is "drive backwards", while W while
+    // reversing stays a brake (it means "stop, then go forward", not engine torque).
+    private double reverseDriveAccel() {
+        if (this.powertrain == null) {
+            return massScaled(REVERSE_ACCEL);
+        }
+        return this.powertrain.driveAccelReverse(this.speed, this.mass, this.boost);
+    }
+
+    // Advance the engine speed the tacho and the turbo see, and step the boost towards its target.
+    // Grounded the engine speed is the wheels' (derived through the gearing); airborne the wheels are
+    // unloaded so it free-revs towards the throttle (docs §1.4). Both cases then step the same boost
+    // lag, which is why a jump that revs the engine lands with boost already built.
+    private void updateEngineSpeed(boolean grounded, double throttle) {
+        if (this.powertrain == null) {
+            return;
+        }
+        this.displayRpm = grounded
+                ? this.powertrain.rpmAt(this.speed, this.gear)
+                : this.powertrain.airborneRpm(throttle, this.displayRpm, DT);
+        this.boost = this.powertrain.stepBoost(this.boost, this.displayRpm, DT);
     }
 
     // Body lean per G, weight-scaled: the reference TILT_DEG_PER_G is tuned for REF_MASS; heavier
@@ -748,6 +932,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
         this.forceDismount = false;
         super.removePassenger(passenger);
+        // A departed gunner stops firing (the firingPlayers set is server-only, but clear both sides).
+        this.firingPlayers.remove(passenger.getUUID());
         // Free the rider's seat on the server; the synced SEATS map then tells every client who is
         // left sitting where (a departed rider's stale binding is treated as free anyway).
         if (!this.level().isClientSide) {
@@ -768,6 +954,72 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             }
         }
         return null;
+    }
+
+    // The weapon slot (chassis attachment `index`) a rider's seat is bound to, or -1 when the seat
+    // operates no weapon. Deterministic on both sides (seats + equipped parts are synced), so the
+    // client can gate the fire key on it and the server can pick the gunner per slot.
+    public int turretIndexOf(Entity rider) {
+        SeatDef seat = this.riderSeat(rider);
+        return seat == null ? -1 : seat.turretIndex();
+    }
+
+    // The seat a rider is bound to (same as the private riderSeat used internally) - public so the
+    // client camera helpers can read the seat's camera bone/offset (see entity/client/SeatCameraAnchor).
+    public SeatDef seatDefOf(Entity rider) {
+        return this.riderSeat(rider);
+    }
+
+    // Whether a rider must not use left/right interactions while seated: the driver (they drive with
+    // WASD only) or a gunner whose seat has a turret index that is actually equipped (left click is
+    // reserved for the turret fire key). See VehicleRiderInputEvents.
+    public boolean blocksPassengerInteractions(Entity rider) {
+        SeatDef seat = this.riderSeat(rider);
+        if (seat == null) {
+            return false;
+        }
+        if (seat.driver()) {
+            return true;
+        }
+        if (seat.turretIndex() < 0) {
+            return false;
+        }
+        return this.hasEquippedWeaponSlot(seat.turretIndex());
+    }
+
+    // Whether an equipped weapon part is bound to the chassis slot with the given index.
+    private boolean hasEquippedWeaponSlot(int index) {
+        ResolvedVehicle v = this.getResolvedVehicle();
+        if (v == null) {
+            return false;
+        }
+        for (PartAppearance part : v.equippedParts().values()) {
+            if (part.tag() == null || part.weapons().isEmpty()) {
+                continue;
+            }
+            AttachmentDef def = v.base().attachments().get(part.tag());
+            if (def != null && def.index() == index) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Trigger hold state from a gunner (client -> server VehicleFirePayload). Server-authoritative;
+    // consulted only by updateWeapons(). Cleared in removePassenger when the gunner leaves.
+    public void setFiring(Player gunner, boolean firing) {
+        if (gunner == null) {
+            return;
+        }
+        if (firing) {
+            this.firingPlayers.add(gunner.getUUID());
+        } else {
+            this.firingPlayers.remove(gunner.getUUID());
+        }
+    }
+
+    private boolean isFiring(Entity rider) {
+        return rider != null && this.firingPlayers.contains(rider.getUUID());
     }
 
     @Override
@@ -910,6 +1162,473 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
     }
 
+    // Server-only, each tick: advance + fire every equipped weapon whose gunner holds the trigger. A
+    // weapon slot is a chassis attachment tag carrying an `index` (AttachmentDef.index); its equipped
+    // part's `weapon` list drives the firing (rate/heat/ballistics, see WeaponDef + docs/attachments).
+    // The gunner is the rider of the seat with the matching `turret index` (SeatDef.turretIndex).
+    private void updateWeapons() {
+        ResolvedVehicle v = this.getResolvedVehicle();
+        if (v == null) {
+            return;
+        }
+        for (PartAppearance part : v.equippedParts().values()) {
+            if (part.tag() == null || part.weapons().isEmpty()) {
+                continue;
+            }
+            AttachmentDef def = v.base().attachments().get(part.tag());
+            if (def == null) {
+                continue;
+            }
+            // A turret part's first weapon spec drives this version (the list supports more later).
+            this.updateWeaponSlot(def.index(), part, part.weapons().get(0));
+        }
+    }
+
+    private void updateWeaponSlot(int slotIndex, PartAppearance part, WeaponDef weapon) {
+        Entity gunner = null;
+        for (Entity p : this.getPassengers()) {
+            SeatDef seat = this.riderSeat(p);
+            if (seat != null && seat.turretIndex() == slotIndex) {
+                gunner = p;
+                break;
+            }
+        }
+        // Heat is a property of the GUN, not of its gunner, so the slot cools even while unmanned (a gun
+        // left hot by a gunner who bailed is cold again by the time someone climbs back in).
+        TurretState state = this.turretStates.computeIfAbsent(slotIndex, k -> new TurretState(weapon));
+        if (state.shotCooldown > 0) {
+            state.shotCooldown--;
+        }
+
+        // `cooldown` is the heat bled off PER TICK, and it bleeds on every tick - firing does not hold it
+        // back. So a shot's net heat is (heat per shot - cooldown * ticks between shots); a gun whose
+        // cooling outpaces its firing never reaches its `heat` cap at all. The overheat latch clears only
+        // at heat 0, so the trigger cannot be tapped through it.
+        boolean trigger = gunner instanceof Player && this.isFiring(gunner);
+        // `fire mode` gate: a non-automatic gun fires on the RISING edge of the trigger only, so one
+        // press is one round and a held trigger stays quiet until it is released and pressed again.
+        // Consumed here, ahead of the returns below, so the edge is never missed while cooling or
+        // reloading - a press during the interval is simply dropped (at rpm 600 that window is 2 ticks).
+        boolean pressed = trigger && !state.triggerHeld;
+        state.triggerHeld = trigger;
+        state.heat = Math.max(0, state.heat - weapon.coolingPerTick());
+        if (state.heat <= 0) {
+            state.overheated = false; // fully cooled: the gun is ready again
+        }
+
+        if (!(gunner instanceof Player gunnerPlayer)) {
+            return; // slot empty: it cools above, but nothing can fire
+        }
+        // The magazine top-up runs ahead of every firing gate below, so it is never skipped by the heat
+        // latch or the shot interval. Firing does not interact with it at all - see updateReload.
+        this.updateReload(state, weapon, gunnerPlayer);
+        if (state.overheated || state.shotCooldown > 0 || !trigger) {
+            return; // locked out by heat, between rounds, or the trigger is released
+        }
+        if (!weapon.automatic() && !pressed) {
+            return; // single/semi: this trigger is already spent - wait for a fresh press
+        }
+
+        // Ammo: a magazine-fed gun spends one RACKED round in every mode - creative included, so the rack
+        // behaves the same wherever it is tested (updateReload loads it from an infinite pool there).
+        // A belt-fed gun (chain) is the free one in creative; in survival it feeds straight from the
+        // backpack, one round per shot. Nothing to spend = the trigger is dry this tick.
+        if (weapon.magazineFed()) {
+            if (state.magazine <= 0) {
+                return; // rack empty: hold fires nothing until the reload puts a round in
+            }
+            state.magazine--;
+        } else if (!gunnerPlayer.getAbilities().instabuild) {
+            Item ammo = weapon.ammoItem();
+            if (ammo == Items.AIR) {
+                return; // no valid round configured and not in creative
+            }
+            if (takeRounds(gunnerPlayer, ammo, 1) < 1) {
+                return; // belt empty: hold fires nothing
+            }
+        }
+
+        this.fireWeapon(part, weapon, gunner);
+        state.heat += Math.max(1, weapon.heatPerShot());
+        if (weapon.heat() > 0 && state.heat >= weapon.heat()) {
+            state.heat = weapon.heat();
+            state.overheated = true; // reached the cap: latch the overheat (cools from here next ticks)
+        }
+        state.shotCooldown = state.weapon.intervalTicks();
+    }
+
+    // Auto-reload of a magazine-fed gun (the pack's `magazine size`; an ammo rack racks rounds one at a
+    // time). Called every tick a gunner is aboard, BEFORE the firing gates, so the top-up runs while the
+    // gun is idle, overheated or mid-burst and is never skipped by the heat latch or the shot interval -
+    // Firing never interacts with the reload: a shot neither interrupts the cycle in progress nor stops
+    // the next one starting, so the rack keeps filling while the gun is idle, overheated or mid-burst.
+    // Rounds come out of the GUNNER's inventory, the same belt `chain` draws from; an empty pack, an
+    // unresolvable ammo item, or the absence of a gunner just parks the cycle (it waits rather than
+    // burning its timer on a load it cannot complete). The rack itself lives in TurretState, so like heat
+    // it survives a gunner bailing and climbing back in - and a fresh gun comes LOADED (TurretState's
+    // constructor) so a new turret has a full rack to spend.
+    private void updateReload(TurretState state, WeaponDef weapon, Player gunner) {
+        if (!weapon.magazineFed()) {
+            return; // belt-fed: nothing to rack, the shot itself pulls from the backpack
+        }
+        state.magazine = Math.min(state.magazine, weapon.magazineSize()); // a part swap can shrink the rack
+        if (state.magazine >= weapon.magazineSize()) {
+            state.reloadTicks = weapon.reloadTimeTicks(); // full: park the cycle ready for the next load
+            return;
+        }
+        // Creative keeps the whole rack mechanic running (empty rack = dry trigger, one round per cycle)
+        // so the feed can be demonstrated without a survival kit - it just loads from nowhere instead of
+        // the gunner's pack. A belt-fed gun is untouched by this and stays simply free.
+        boolean creative = gunner.getAbilities().instabuild;
+        Item ammo = weapon.ammoItem();
+        if (!creative && (ammo == Items.AIR || !gunner.getInventory().hasAnyMatching(s -> s.is(ammo)))) {
+            return; // nothing to load: hold the cycle instead of counting down a load that cannot happen
+        }
+        if (state.reloadTicks > 0) {
+            state.reloadTicks--;
+            return; // still loading the current round
+        }
+        int room = weapon.magazineSize() - state.magazine;
+        int wanted = Math.min(weapon.reloadAmount(), room);
+        state.magazine += creative ? wanted : takeRounds(gunner, ammo, wanted);
+        state.reloadTicks = weapon.reloadTimeTicks(); // cycle done: start the next one
+    }
+
+    // Pull up to `count` rounds out of the gunner's backpack and report how many were actually taken.
+    // Uses the static ContainerHelper directly rather than Inventory's predicate/maxCount/Container
+    // convenience: that one forwards its extra container straight into ContainerHelper, which dereferences
+    // it without a null check, so the "no extra container" case has to be spelled out here instead.
+    private static int takeRounds(Player gunner, Item ammo, int count) {
+        if (count <= 0) {
+            return 0;
+        }
+        return ContainerHelper.clearOrCountMatchingItems(gunner.getInventory(), s -> s.is(ammo), count, false);
+    }
+
+    // Latest client-synced aim for each gunner. `muzzle` is the TRUE barrel-tip spawn point (the chassis
+    // mount bone pivot - the turret origin the muzzle data is authored against - plus the part's `muzzle`
+    // rig), `target` is the point under the turret's ACTUAL aim the round is zeroed on, and `aim` is the
+    // direction the gunner is REQUESTING (the centre-crosshair ray): the turret slews toward it at the
+    // part's traverse speed and clamps to its arc/elevation limits (TurretTraverse). Keyed by UUID.
+    private record GunnerAim(Vec3 muzzle, Vec3 target, Vec3 aim) {
+    }
+    private final Map<UUID, GunnerAim> gunnerAims = new HashMap<>();
+
+    // Record the gunner's current muzzle spawn point, zeroed target and requested aim sent by the client.
+    public void setGunnerAim(Entity gunner, Vec3 muzzle, Vec3 target, Vec3 aim) {
+        if (muzzle != null && target != null) {
+            this.gunnerAims.put(gunner.getUUID(), new GunnerAim(muzzle, target, aim));
+        }
+    }
+
+    // Fire one round from `gunner`'s slot. Muzzle: when the turret part declares a `muzzle` rig (like
+    // its `view` - a turret-local point transformed by the same pitch->yaw axial chain around the
+    // turret origin), the round leaves that world point; otherwise fall back to the gunner seat point
+    // + a nudge along the aim.
+    //
+    // Aiming is zeroed on the gunner's FIXED centre crosshair: the client computes the point under its
+    // ACTUAL eye (first-person turret-view anchor / third-person chase anchor) every tick and sends it
+    // here (setGunnerAim); the round leaves the muzzle aimed at that point, so whatever the centre
+    // crosshair covers gets hit regardless of a muzzle offset from the sight line. Before the first aim
+    // packet arrives the seat eye is used as a fallback (zeroedFire). Per-shot scatter jitters the round
+    // around that centre aim.
+    private void fireWeapon(PartAppearance part, WeaponDef weapon, Entity gunner) {
+        SeatDef seat = this.riderSeat(gunner);
+        if (seat == null) {
+            return;
+        }
+        double spread = weapon.spread();
+        Vec3 muzzle;
+        Vec3 fire;
+        TurretView muzzleRig = part.muzzle();
+        if (muzzleRig != null && muzzleRig.cameraOffset() != null) {
+            // Muzzle data is authored in the TURRET's own frame (turret origin = the chassis mount bone
+            // pivot). The client computes the true barrel tip from that origin every tick and sends it
+            // (setGunnerAim); before the first packet arrives the gunner seat is used as a rough fallback.
+            GunnerAim aim = this.gunnerAims.get(gunner.getUUID());
+            // No aim packet yet: place the barrel at the turret's CURRENT (slewed) aim, falling back to
+            // the gunner's look when the turret has no state for this slot yet.
+            TurretAim ta = this.turretAims.get(seat.turretIndex());
+            if (aim != null) {
+                muzzle = aim.muzzle();
+            } else {
+                float yawRel = ta != null ? ta.yaw : Mth.wrapDegrees(gunner.getYRot() - this.getYRot());
+                float pitchRel = ta != null ? ta.pitch : gunner.getXRot();
+                Vec3 local = new Vec3(seat.x(), seat.y(), seat.z()).add(this.turretLocalPoint(muzzleRig, yawRel, pitchRel));
+                muzzle = local.yRot(-this.getYRot() * (float) (Math.PI / 180.0))
+                        .add(this.getX(), this.getY(), this.getZ());
+            }
+            // Follow the turret's ACTUAL (slewed, limit-clamped) aim. With an aim packet the client already
+            // sent the zeroed world point under that barrel (it alone knows the sight anchor, which comes
+            // from the client-side model rig); before the first packet the seat-eye zeroing is derived here
+            // from the same turret direction.
+            Vec3 centre = ta != null ? this.turretAimDir(ta) : gunner.getLookAngle();
+            if (aim != null) {
+                Vec3 d = aim.target().subtract(muzzle);
+                if (d.lengthSqr() >= 1.0e-8) {
+                    centre = d.normalize();
+                }
+            } else if (ta != null) {
+                centre = this.zeroedFire(gunner, muzzle, centre, weapon);
+            }
+            fire = spread > 0.0 ? scatter(centre, spread, this.random) : centre;
+            Vec3 aimT = aim != null ? aim.target() : null;
+            HaloOmniMotive.LOGGER.info(
+                    "[gunfire] rig aimUsed={} muzzle=({},{},{}) target=({},{},{}) fire=({},{},{})",
+                    aim != null,
+                    r(muzzle.x), r(muzzle.y), r(muzzle.z),
+                    aimT == null ? "?" : r(aimT.x),
+                    aimT == null ? "?" : r(aimT.y),
+                    aimT == null ? "?" : r(aimT.z),
+                    r(fire.x), r(fire.y), r(fire.z));
+        } else {
+            // Legacy seat origin: aim straight along the (scattered) look, as before.
+            Vec3 look = gunner.getLookAngle();
+            if (spread > 0.0) {
+                float yaw = gunner.getYRot() + (this.random.nextFloat() * 2.0f - 1.0f) * (float) spread;
+                float pitch = gunner.getXRot() + (this.random.nextFloat() * 2.0f - 1.0f) * (float) spread;
+                look = new Vec3(-Math.sin(Math.toRadians(yaw)) * Math.cos(Math.toRadians(pitch)),
+                        -Math.sin(Math.toRadians(pitch)),
+                        Math.cos(Math.toRadians(yaw)) * Math.cos(Math.toRadians(pitch)));
+            }
+            Vec3 local = new Vec3(seat.x(), seat.y() + 0.3, seat.z());
+            Vec3 rotated = local.yRot(-this.getYRot() * (float) (Math.PI / 180.0));
+            muzzle = new Vec3(this.getX() + rotated.x, this.getY() + rotated.y, this.getZ() + rotated.z)
+                    .add(look.scale(0.8));
+            fire = look;
+        }
+
+        LargeCaliberBulletEntity.shoot(this.level(), gunner, muzzle, fire,
+                weapon.initialSpeed(), (float) weapon.damage(),
+                weapon.decayStart(), weapon.range(), weapon.lifeTicks(), weapon.explosion());
+    }
+
+    // Fallback zeroing that converges the round (spawned at `muzzle`) onto the gunner's FIXED centre-
+    // crosshair ray through the SEAT eye: aim at the nearest hittable surface (block or entity, same
+    // rules as the projectile, excluding the firing vehicle) along the eye->`look` ray, or the far point
+    // of the range cap when the ray meets nothing. Used only until the client's actual-eye aim arrives.
+    private Vec3 zeroedFire(Entity gunner, Vec3 muzzle, Vec3 look, WeaponDef weapon) {
+        double maxDist = weapon.range() > 0.0 ? weapon.range() : 256.0;
+        Vec3 eye = gunner.getEyePosition();
+        Vec3 far = eye.add(look.scale(maxDist));
+        BlockHitResult blockHit = this.level().clip(new ClipContext(eye, far,
+                ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, gunner));
+        Vec3 target = blockHit.getType() != HitResult.Type.MISS ? blockHit.getLocation() : far;
+        double bestDistSq = target.distanceToSqr(eye);
+        AABB box = new AABB(eye, eye).inflate(0.1).expandTowards(look.scale(maxDist)).inflate(1.0);
+        for (Entity e : this.level().getEntities(gunner, box,
+                e -> e.canBeHitByProjectile() && !gunner.isPassengerOfSameVehicle(e))) {
+            Optional<Vec3> entry = e.getBoundingBox().inflate(0.3).clip(eye, far);
+            if (entry.isPresent()) {
+                double d = entry.get().distanceToSqr(eye);
+                if (d < bestDistSq) {
+                    bestDistSq = d;
+                    target = entry.get();
+                }
+            }
+        }
+        Vec3 dir = target.subtract(muzzle);
+        return dir.lengthSqr() < 1.0e-8 ? look : dir.normalize();
+    }
+
+    // TEMP debug: round a coordinate to 3 decimals for the [gunfire] diagnostics log.
+    private static double r(double v) {
+        return (double) Math.round(v * 1000.0) / 1000.0;
+    }
+
+    // Jitter `dir` inside a cone of the given half-angle (uniform per axis) - the weapon's per-shot
+    // scatter, applied around the zeroed centre aim so the spread stays centred on where the round aims.
+    private static Vec3 scatter(Vec3 dir, double spreadDeg, RandomSource random) {
+        Vec3 n = dir.normalize();
+        Vec3 right = n.cross(Math.abs(n.y) < 0.99 ? new Vec3(0.0, 1.0, 0.0) : new Vec3(1.0, 0.0, 0.0));
+        right = right.lengthSqr() < 1.0e-6 ? new Vec3(1.0, 0.0, 0.0) : right.normalize();
+        Vec3 up = right.cross(n).normalize();
+        double rx = Math.tan(Math.toRadians((random.nextFloat() * 2.0 - 1.0) * spreadDeg));
+        double ry = Math.tan(Math.toRadians((random.nextFloat() * 2.0 - 1.0) * spreadDeg));
+        return n.add(right.scale(rx)).add(up.scale(ry)).normalize();
+    }
+
+    // Muzzle/camera sign constants - keep in sync with the client SeatCameraAnchor (signs were tuned
+    // so the turret tracks the gunner; flip if a direction reverses in-game).
+    private static final float MUZZLE_YAW_SIGN = -1.0f;
+    private static final float MUZZLE_PITCH_SIGN = 1.0f;
+
+    // A turret-local point (TurretView rig) transformed by the turret aim exactly like the client's
+    // camera view: camera -> pitch -> yaw about the rig's pivots (turret origin). Returns a displacement
+    // relative to the turret origin in vehicle-local orientation (before the vehicle yaw is applied).
+    private Vec3 turretLocalPoint(TurretView rig, float yawDeg, float pitchDeg) {
+        if (rig.axialRotation() && rig.axialYaw() != null && rig.axialPitch() != null) {
+            Vec3 camRel = rig.cameraOffset().subtract(rig.axialPitch());
+            Vec3 atPitch = rotX(camRel, MUZZLE_PITCH_SIGN * pitchDeg);
+            Vec3 pitchRel = rig.axialPitch().subtract(rig.axialYaw());
+            return rig.axialYaw().add(rotY(pitchRel.add(atPitch), MUZZLE_YAW_SIGN * yawDeg));
+        }
+        return rotY(rig.cameraOffset(), MUZZLE_YAW_SIGN * yawDeg);
+    }
+
+    private static Vec3 rotY(Vec3 v, float deg) {
+        return v.yRot((float) Math.toRadians(deg));
+    }
+
+    private static Vec3 rotX(Vec3 v, float deg) {
+        double r = Math.toRadians(deg);
+        double c = Math.cos(r);
+        double s = Math.sin(r);
+        return new Vec3(v.x, v.y * c - v.z * s, v.y * s + v.z * c);
+    }
+
+    // The turret's current aim as a world direction (server side, mirrors the client's
+    // SeatCameraAnchor.turretAimDirection): the chassis yaw plus the turret's relative yaw, at its pitch.
+    private Vec3 turretAimDir(TurretAim ta) {
+        double y = Math.toRadians(this.getYRot() + ta.yaw);
+        double p = Math.toRadians(ta.pitch);
+        return new Vec3(-Math.sin(y) * Math.cos(p), -Math.sin(p), Math.cos(y) * Math.cos(p));
+    }
+
+    // The turret's own aim, slewed tick by tick (server side). `yaw` is in degrees relative to the chassis
+    // - the same space as the synced TURRET_YAW - and `pitch` is MC's xRot (positive = below the horizon),
+    // matching BARREL_PITCH. A part's TurretTraverse caps how fast each axis moves and how far it may go.
+    private static final class TurretAim {
+        float yaw;
+        float pitch;
+    }
+    private final Map<Integer, TurretAim> turretAims = new HashMap<>();
+    // The slot whose state drives the synced turret visual (the manned one, or the last one manned): kept
+    // so a turret whose gunner stepped out still traverses back to neutral at its own speed instead of
+    // snapping. -1 = no turret has been manned on this vehicle yet.
+    private int lastTurretSlot = -1;
+
+    // Server-only, each tick: advance + publish the turret's aim, firing state and heat so every client
+    // renders the turret the same way (see VehiclePartLayer / TurretPartAnimation). The turret SLEWS
+    // toward the gunner's requested aim (the client's centre-crosshair ray, sent in GunnerAimPayload) at
+    // the part's `yawspeed` / `pitchspeed`, clamped to its `yawlimits` / `pitchlimits` - so a round fired
+    // while the turret is still traversing (or when the request sits outside the arc) follows the barrel,
+    // not the request. With no gunner it traverses back to neutral (0 yaw, level barrel). A part without a
+    // traverse spec snaps straight to the aim, as before.
+    private void updateTurretState() {
+        float wantYaw = 0.0f;   // requested yaw, relative to the chassis (deg)
+        float wantPitch = 0.0f; // requested pitch, MC xRot (deg)
+        boolean manned = false;
+        float heat = 0.0f;
+        boolean firing = false;
+        TurretTraverse traverse = null;
+        int slotIndex = -1;
+        ResolvedVehicle v = this.getResolvedVehicle();
+        if (v != null) {
+            for (PartAppearance part : v.equippedParts().values()) {
+                if (part.tag() == null || part.weapons().isEmpty()) {
+                    continue;
+                }
+                AttachmentDef def = v.base().attachments().get(part.tag());
+                if (def == null) {
+                    continue;
+                }
+                Entity gunner = null;
+                for (Entity p : this.getPassengers()) {
+                    SeatDef seat = this.riderSeat(p);
+                    if (seat != null && seat.turretIndex() == def.index()) {
+                        gunner = p;
+                        break;
+                    }
+                }
+                if (gunner instanceof Player player) {
+                    // The request is the client's aim DIRECTION (its centre-crosshair ray, which carries
+                    // the rider's view tilt - the bare entity look does not), converted to this turret's
+                    // chassis-relative yaw + world pitch. Falls back to the entity look until the first
+                    // aim packet arrives.
+                    GunnerAim aim = this.gunnerAims.get(player.getUUID());
+                    Vec3 dir = aim != null && aim.aim() != null ? aim.aim() : player.getLookAngle();
+                    if (dir.lengthSqr() < 1.0e-8) {
+                        dir = new Vec3(1.0, 0.0, 0.0);
+                    }
+                    wantYaw = (float) Math.toDegrees(Math.atan2(-dir.x, dir.z));
+                    wantPitch = (float) -Math.toDegrees(Math.asin(Mth.clamp(dir.y, -1.0, 1.0)));
+                    manned = true;
+                    traverse = part.traverse();
+                    slotIndex = def.index();
+                    this.lastTurretSlot = slotIndex;
+                    TurretState st = this.turretStates.get(def.index());
+                    firing = this.isFiring(player) && (st == null || !st.overheated);
+                    heat = st == null ? 0.0f : st.heatFraction();
+                    break; // one gunner drives the synced turret visual for now (multiple turrets later)
+                }
+            }
+        }
+
+        // Nobody in a weapon seat (stepped out, X-switched to a plain seat, dismounted): keep driving the
+        // turret that was last manned so it traverses back to neutral at its own speed instead of snapping.
+        if (slotIndex < 0) {
+            slotIndex = this.lastTurretSlot;
+            traverse = v != null ? traverseForSlot(v, slotIndex) : null;
+        }
+        float yaw = 0.0f;
+        float pitch = 0.0f;
+        TurretAim state = slotIndex >= 0 ? this.turretAims.computeIfAbsent(slotIndex, k -> new TurretAim()) : null;
+        if (state != null) {
+            float targetYaw = manned ? Mth.wrapDegrees(wantYaw - this.getYRot()) : 0.0f;
+            float targetPitch = manned ? wantPitch : 0.0f;
+            if (traverse != null) {
+                // Limits are authored as elevation (up positive) while the stored pitch is MC's xRot
+                // (+ = below the horizon), hence the negation. Clamping the TARGET first (not just the
+                // slewed value) keeps a request outside the arc from pulling the turret past its stop.
+                targetYaw = Mth.clamp(targetYaw, (float) traverse.yawMin(), (float) traverse.yawMax());
+                targetPitch = (float) -Mth.clamp(-targetPitch, traverse.elevMin(), traverse.elevMax());
+            }
+            float yawStep = traverse != null ? (float) (traverse.yawSpeed() * DT) : 0.0f;
+            float pitchStep = traverse != null ? (float) (traverse.pitchSpeed() * DT) : 0.0f;
+            state.yaw = slewAngle(state.yaw, targetYaw, yawStep);
+            state.pitch = slewAngle(state.pitch, targetPitch, pitchStep);
+            if (traverse != null) {
+                state.yaw = Mth.clamp(state.yaw, (float) traverse.yawMin(), (float) traverse.yawMax());
+                state.pitch = (float) -Mth.clamp(-state.pitch, traverse.elevMin(), traverse.elevMax());
+            }
+            yaw = state.yaw;
+            pitch = state.pitch;
+        }
+        this.entityData.set(TURRET_YAW, yaw);
+        this.entityData.set(BARREL_PITCH, pitch);
+        this.entityData.set(TURRET_FIRING, firing);
+        this.entityData.set(TURRET_HEAT, heat);
+    }
+
+    // The traverse spec of the equipped weapon part sitting in the given chassis attachment index, or null
+    // (no such part / it declares no speeds). Used to keep an unmanned turret returning to neutral at the
+    // speed it was built with.
+    private static TurretTraverse traverseForSlot(ResolvedVehicle v, int slotIndex) {
+        if (v == null || slotIndex < 0) {
+            return null;
+        }
+        for (PartAppearance part : v.equippedParts().values()) {
+            if (part.tag() == null || part.weapons().isEmpty()) {
+                continue;
+            }
+            AttachmentDef def = v.base().attachments().get(part.tag());
+            if (def != null && def.index() == slotIndex) {
+                return part.traverse();
+            }
+        }
+        return null;
+    }
+
+    // Step `current` toward `target` by at most `maxStep` degrees, taking the short way around the yaw
+    // wrap. maxStep <= 0 means "no speed cap" (snap straight to the target).
+    private static float slewAngle(float current, float target, float maxStep) {
+        if (maxStep <= 0.0f) {
+            return target;
+        }
+        float diff = Mth.wrapDegrees(target - current);
+        if (Math.abs(diff) <= maxStep) {
+            return Mth.wrapDegrees(target);
+        }
+        return Mth.wrapDegrees(current + Math.signum(diff) * maxStep);
+    }
+
+    // Synced heat of the turret the local player mans, as a 0..1 fraction of the weapon's `heat` cap
+    // (0 = cold, 1 = at the cap). Drives the projected crosshair's overheat tint (GunnerCrosshair).
+    public float turretHeatFraction() {
+        return this.entityData.get(TURRET_HEAT);
+    }
+
     // Server-side (X key, SwitchSeatPayload): move a rider to the next free available seat, cycling
     // forward from their current one. A passenger who lands on the driver seat becomes the driver; a
     // driver who moves to a passenger seat hands over control. Does nothing when no other seat is free.
@@ -951,6 +1670,36 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     @Override
     public float maxUpStep() {
         return (float) this.overcomingHeights;
+    }
+
+    // Airborne step-up search: returns the Y lift (0 = none) that lets the blocked horizontal move `h`
+    // clear an obstacle within `overcomingHeights` while nothing is above the vehicle - the airborne
+    // equivalent of vanilla's grounded step-up, so a vehicle in the air also "climbs" ledges it drives
+    // into. Samples upward in CLIMB_STEP increments (a handful of cheap collision queries, and only on
+    // ticks where the horizontal move is actually obstructed).
+    private double airborneClimbLift(Vec3 h) {
+        if (h.horizontalDistanceSqr() < 1.0e-6) {
+            return 0.0;
+        }
+        AABB box = this.getBoundingBox();
+        List<VoxelShape> hits = this.level().getEntityCollisions(this, box.expandTowards(h));
+        Vec3 blocked = Entity.collideBoundingBox(this, h, box, this.level(), hits);
+        if (blocked.horizontalDistanceSqr() >= h.horizontalDistanceSqr() - 1.0e-9) {
+            return 0.0; // the move is not obstructed
+        }
+        double maxLift = this.maxUpStep();
+        for (double lift = CLIMB_STEP; lift <= maxLift + 1.0e-4; lift += CLIMB_STEP) {
+            AABB raised = box.move(0.0, lift, 0.0);
+            if (!this.level().noCollision(this, raised)) {
+                continue; // not enough room above the vehicle at this height
+            }
+            List<VoxelShape> raisedHits = this.level().getEntityCollisions(this, raised.expandTowards(h));
+            Vec3 moved = Entity.collideBoundingBox(this, h, raised, this.level(), raisedHits);
+            if (moved.horizontalDistanceSqr() > blocked.horizontalDistanceSqr() + 1.0e-7) {
+                return lift; // this lift clears the obstacle
+            }
+        }
+        return 0.0;
     }
 
     // Driving control flow uses the vanilla default isControlledByLocalInstance():
@@ -1006,6 +1755,11 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.reconcileSeatBindings();
         // Server: hold riders in yaw-constrained seats (rear hitch, etc.) to their seat's look arc.
         this.clampRiderYaws();
+        // Server: traverse the turret toward the gunner's requested aim first (see updateTurretState), so
+        // the weapons below fire from this tick's barrel position, then run the equipped turret weapons
+        // whose gunners hold the trigger (see updateWeapons / WeaponDef). No-op with no weapon part.
+        this.updateTurretState();
+        this.updateWeapons();
         if (this.hasPhysics()) {
             this.runPhysicsAndMove();
         } else {
@@ -1041,6 +1795,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.wasInCollision = false;
         this.fallSpeed = 0.0;
         this.health = this.entityData.get(HEALTH); // server-authoritative HP
+        // Drivetrain state is derived from speed, but reset it anyway so a re-mount never briefly shows
+        // the previous gear or a stale boost before the first physics tick recomputes them.
+        this.gear = this.powertrain != null ? this.powertrain.gearFor(this.speed) : 1;
+        this.shiftTimer = 0;
+        this.boost = 0.0;
+        this.displayRpm = this.powertrain != null ? this.powertrain.rpmAt(this.speed, this.gear) : 0.0;
     }
 
     // --- Remote position following (mirrors vanilla Boat) ---
@@ -1095,12 +1855,55 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                     this.getControllingPassenger() instanceof Player d ? d.getName().getString() : "-");
         }
 
-        this.updatePhysics();
+        // Grounded = the last tick's move contacted the ground below. While AIRBORNE the vehicle keeps the
+        // take-off motion (speed + travel direction) and no ground-traction input applies - steering,
+        // throttle, braking and drifting are skipped, so it flies ballistically instead of handling like
+        // it still has wheel grip. (Position/falling are handled by the move below either way.)
+        boolean grounded = this.onGround();
+        if (grounded) {
+            this.updatePhysics();
+        } else {
+            // Airborne: the travel direction (velocityYaw) and speed are frozen - the vehicle flies on
+            // its take-off velocity - but the driver may still ROTATE the chassis in place. That only
+            // turns the facing (setYRot), never the velocity direction. No traction -> no drift/smoke.
+            this.drifting = false; // no tire contact: drop the drift state so it can't trail smoke mid-air
+            this.slip = 0.0;
+            this.shiftTimer = 0; // no shift survives a jump: land in gear rather than mid-shift
+            Player airDriver = this.getControllingPassenger() instanceof Player p ? p : null;
+            boolean a = airDriver != null && airDriver.xxa > 0.0f;
+            boolean d = airDriver != null && airDriver.xxa < 0.0f;
+            boolean steering = a != d;
+            int turn = this.reversing ? (a ? 1 : -1) : (a ? -1 : 1);
+            double omega = steering ? Math.min(this.speed / this.turnRadius, OMEGA_CAP * this.steerSpeedDamp()) : 0.0;
+            this.updateSteering(steering, turn, omega, 0.0, airDriver);
+            // The wheels are unloaded, so the engine is no longer tied to road speed: it free-revs
+            // towards the throttle (docs/powertrain.md §1.4). Purely the tacho and the turbo's boost -
+            // the frozen flight physics below is untouched.
+            this.updateEngineSpeed(false, airDriver != null ? airDriver.zza : 0.0f);
+        }
         // Gravity supplies the downward speed; move() collision settles the vehicle on the terrain
         // and drops it off ledges. Obstacles up to 2 blocks are auto-stepped by vanilla maxUpStep
         // inside move() (see maxUpStep()).
         this.updateGravity();
         Vec3 h = this.horizontalDisplacement();
+        // At speed, proactively clear the roof cell above the vehicle and the diagonal forward-up cell
+        // when an obstacle sits there at roof level - those are exactly the blocks that stop a step-up /
+        // climb, so breaking them lets the vehicle climb what it drives into (see breakOverheadForClimb).
+        if (this.breakHardnessLimit() > 0.0 && (h.x != 0.0 || h.z != 0.0)) {
+            this.breakOverheadForClimb(h);
+        }
+        // Airborne climb: vanilla's maxUpStep only steps up when grounded (or the downward move is
+        // blocked - see Entity.collide). A vehicle driving/jumping through the AIR into a ledge would
+        // otherwise just bump the wall, so when it is airborne and its horizontal move is obstructed,
+        // lift it by up to the tire's `overcomingHeights` if that clears the obstacle - the same limit
+        // the grounded step uses.
+        if (!this.verticalCollisionBelow && this.maxUpStep() > 0.0F) {
+            double lift = this.airborneClimbLift(h);
+            if (lift > 0.0) {
+                this.setPos(this.getX(), this.getY() + lift, this.getZ());
+                this.fallSpeed = 0.0; // treat the climbed ledge as ground so it doesn't slam back down
+            }
+        }
         Vec3 disp = new Vec3(h.x, -this.fallSpeed * DT, h.z);
         this.setDeltaMovement(disp);
         if (debugLog) {
@@ -1114,23 +1917,39 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             HaloOmniMotive.LOGGER.info("vehicle_wheel move post pos={} hColl={}",
                     this.position(), this.horizontalCollision);
         }
-        // Wall collision (obstacles taller than maxUpStep = 2, which the vehicle cannot climb):
-        // zero the velocity component into the wall so the vehicle slides along it. Cleared when a
-        // probe finds the wall is gone.
-        if (this.horizontalCollision) {
-            this.applyWallCollision(h, this.getX() - oldX, this.getZ() - oldZ);
-            // Impact speed = how much the wall stopped this tick (the into-wall component).
-            double blockedX = Math.abs(h.x) - Math.abs(this.getX() - oldX);
-            double blockedZ = Math.abs(h.z) - Math.abs(this.getZ() - oldZ);
-            double impactSpeed = Math.max(0.0, Math.hypot(blockedX, blockedZ)) / DT;
-            // Lava-burst sparks + collision damage only on the FIRST tick of a collision (rising
-            // edge), so a wall slam pops/bleeds once instead of continuously while scraping.
-            if (!this.wasInCollision) {
-                if (!this.level().isClientSide) {
-                    this.spawnCollisionSparks(impactSpeed);
-                    this.applyCollisionDamage(impactSpeed);
+        // Wall collision. First work out which side(s) the vehicle was stopped on (same probe the wall
+        // slide uses). If the obstacle there is soft enough for the current speed, SMASH through it
+        // (blocks destroyed + speed cost, see tryBreakObstacle) instead of treating it as a wall; only a
+        // too-hard/unbreakable obstacle becomes a wall (velocity into it zeroed, so the vehicle slides).
+        // Vertical collision ABOVE the vehicle (pushed up into a ceiling/overhang) also counts as a hit
+        // to smash through - the horizontal path never sees it. verticalCollisionBelow is only set for a
+        // blocked downward move, so this is the upward case.
+        boolean upCollision = this.verticalCollision && !this.verticalCollisionBelow;
+        if (this.horizontalCollision || upCollision) {
+            boolean blocked = this.computeWallSides(h, this.getX() - oldX, this.getZ() - oldZ);
+            if ((blocked || upCollision) && this.tryBreakObstacle(h, upCollision)) {
+                this.wallSliding = false;
+                this.wallSideX = 0;
+                this.wallSideZ = 0;
+                this.wasInCollision = false;
+            } else {
+                if (blocked) {
+                    this.wallSliding = true;
+                    this.clampVelocityToWall();
                 }
-                this.wasInCollision = true;
+                // Impact speed = how much the wall stopped this tick (the into-wall component).
+                double blockedX = Math.abs(h.x) - Math.abs(this.getX() - oldX);
+                double blockedZ = Math.abs(h.z) - Math.abs(this.getZ() - oldZ);
+                double impactSpeed = Math.max(0.0, Math.hypot(blockedX, blockedZ)) / DT;
+                // Lava-burst sparks + collision damage only on the FIRST tick of a collision (rising
+                // edge), so a wall slam pops/bleeds once instead of continuously while scraping.
+                if (!this.wasInCollision) {
+                    if (!this.level().isClientSide) {
+                        this.spawnCollisionSparks(impactSpeed);
+                        this.applyCollisionDamage(impactSpeed);
+                    }
+                    this.wasInCollision = true;
+                }
             }
         } else {
             this.wasInCollision = false;
@@ -1147,8 +1966,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // Drift tire smoke: campfire-smoke particles at the 4 wheel locators so the driver and
         // nearby players see the rear kicking out. Spawned server-side only (the driver's client
         // predicts but does not spawn, so there is no double smoke).
-        if (!this.level().isClientSide && this.drifting) {
-            this.spawnTireSmoke();
+        if (!this.level().isClientSide && this.drifting && this.verticalCollisionBelow) {
+            this.spawnTireSmoke(); // only while actually on the ground (never mid-air)
         }
 
         // Wheel dust: block particles kicked up under the tires while driving on the ground
@@ -1209,6 +2028,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.rebuildVelocity(forward, lateral);
         this.updateRecovery();
         this.updateWallClamp();
+        // Engine speed + boost for this tick. Grounded, the crank is locked to the wheels through the
+        // gearing, so this is a pure read of the speed the vehicle just reached (docs/powertrain.md §1.3).
+        this.updateEngineSpeed(true, 0.0);
         this.updateGForces(prevSpeed);
     }
 
@@ -1275,45 +2097,58 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.slip = Math.max(0.0, this.slip - SLIP_DECAY_RATE * DT);
         }
 
+        // Current slide (deg between travel direction and heading) expressed on the grip-G scale.
+        float slide = Math.abs(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
+        double slideG = slide / DRIFT_SLIDE_FULL_G_DEG;
+
         if (this.drifting) {
             this.driftTimer += DT;
-            float slide = Math.abs(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
-            double driftG = slide / DRIFT_SLIDE_FULL_G_DEG;
             // Ends once released and the slide drops below the grip-recovery threshold, or when the
             // vehicle effectively stops. Gated on DRIFT_MIN_TIME so rapid taps don't kill a fresh drift.
-            if ((this.driftTimer > DRIFT_MIN_TIME && !steering && driftG < this.maxLateralG * 0.5) || this.speed < STOP_DRIFT_SPEED) {
+            if ((this.driftTimer > DRIFT_MIN_TIME && !steering && slideG < this.maxLateralG * 0.5) || this.speed < STOP_DRIFT_SPEED) {
                 this.drifting = false;
                 this.recovering = true;
                 this.driftTimer = 0.0;
                 this.slip = 0.0; // grip re-engages: clear the spent load so a re-drift has to re-accumulate it
             }
-        } else if (!this.reversing && intendedLatG > this.maxLateralG && this.slip > this.maxLateralG) {
-            // Entry is NOT blocked while recovering: rapid re-taps re-slip during the realign; slip
-            // was reset on recovery entry, so a casual steer does not instantly re-slip.
-            this.drifting = true;
-            this.recovering = false;
-            this.slip = 0.0;
-            this.driftTimer = 0.0; // start the minimum-duration window (slide needs time to kick out)
+        } else if (!this.reversing) {
+            // Steering-driven entry: sustained steering overloads the grip (needs built-up slip so a
+            // casual tap doesn't re-slip). Slide-driven entry: a large EXISTING slide - e.g. the driver
+            // rotated the chassis in mid-air and just landed - means the tires can't supply the cornering
+            // force needed to follow the new heading, so lose grip and SLIDE OUT instead of snapping the
+            // velocity to the heading. Entry is NOT blocked while recovering (rapid re-taps re-slip).
+            boolean steeringSlip = intendedLatG > this.maxLateralG && this.slip > this.maxLateralG;
+            boolean slideSlip = this.speed > STOP_DRIFT_SPEED && slideG > this.maxLateralG * 1.5;
+            if (steeringSlip || slideSlip) {
+                this.drifting = true;
+                this.recovering = false;
+                this.slip = 0.0;
+                this.driftTimer = 0.0; // start the minimum-duration window (slide needs time to kick out)
+            }
         }
     }
 
-    // Forward/brake/reverse: W accelerates via the engine curve, S brakes then reverses once stopped.
+    // Forward/brake/reverse: W accelerates via the engine curve (or the drivetrain's gearing), S brakes
+    // then reverses once stopped.
     private double updateLongitudinal(boolean w, boolean s, double forward) {
+        this.updateGear();
         if (this.reversing) {
             if (s) {
-                forward -= massScaled(REVERSE_ACCEL) * DT;
+                // Reverse drive: the same torque curve and turbo, geared through `reverse ratio`
+                // (docs/powertrain.md §2.4). Without a drivetrain this keeps the old constant.
+                forward -= this.reverseDriveAccel() * DT;
             } else if (w) {
                 forward += massScaled(REVERSE_BRAKE) * DT;
             } else {
                 forward += massScaled(NATURAL_DECEL) * DT;
             }
-            forward = Math.max(forward, -this.reverseMaxSpeed()); // cap reverse at 1/6 of top speed
+            forward = Math.max(forward, -this.reverseMaxSpeed()); // cap reverse at its own redline speed
             if (forward >= 0.0) {
                 forward = 0.0;
                 this.reversing = false; // braked/coasted to a stop: exit reverse
             }
         } else if (w) {
-            forward += massScaled(this.getAcceleration(this.speed)) * DT;
+            forward += this.forwardDriveAccel() * DT;
         } else if (s) {
             forward -= this.brakeAccel() * DT;
             if (forward < 0.0) {
@@ -1359,7 +2194,16 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 lateral -= Math.copySign(latDecay, lateral);
             }
         } else if (!this.recovering && !this.wallSliding) {
-            lateral = 0.0;
+            // Gripped, but the tires can still only supply `maxLateralG` of cornering force: bleed the
+            // lateral velocity off at that limit instead of snapping it to zero. Without this, a vehicle
+            // that rotated its chassis mid-air lands with a large slide and the velocity would SNAP to
+            // the new facing in one tick - it must slide out (limited lateral G) instead.
+            double maxDelta = Math.max(0.0, this.maxLateralG * GRAVITY * DT);
+            if (Math.abs(lateral) <= maxDelta) {
+                lateral = 0.0;
+            } else {
+                lateral -= Math.copySign(maxDelta, lateral);
+            }
         }
         return lateral;
     }
@@ -1367,8 +2211,13 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // Rebuild speed + velocity direction from the forward/lateral components.
     private void rebuildVelocity(double forward, double lateral) {
         this.speed = Math.sqrt(forward * forward + lateral * lateral);
-        if (this.speed > this.getMaxSpeed()) {
-            this.speed = this.getMaxSpeed();
+        // The clamp is per DIRECTION. In reverse the cap must be the reverse gear's redline speed, not
+        // the forward top speed - otherwise the ratio-derived reverse limit (30 km/h by default) would
+        // be overridden by the forward one and the vehicle could reverse all the way to its top speed
+        // (docs/powertrain.md §2.4).
+        double cap = this.reversing ? Math.min(this.getMaxSpeed(), this.reverseMaxSpeed()) : this.getMaxSpeed();
+        if (this.speed > cap) {
+            this.speed = cap;
         }
         if (this.speed < 1.0e-3) {
             this.speed = 0.0;
@@ -1409,6 +2258,20 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.entityData.set(LAT_G, (float) this.signedLatG);
         this.entityData.set(LONG_G, (float) this.longG);
         this.entityData.set(REVERSING, this.reversing);
+        this.entityData.set(RPM, (float) this.displayRpm);
+        this.entityData.set(GEAR, this.gearForDisplay());
+        this.entityData.set(BOOST, (float) this.boost);
+    }
+
+    // The gear code the HUD/sync uses: -1 reverse, 0 neutral (stopped, not reversing), else 1..N.
+    private int gearForDisplay() {
+        if (this.powertrain == null) {
+            return this.reversing ? -1 : 0; // no drivetrain: no gears to report (HUD keeps its R/D/N)
+        }
+        if (this.reversing) {
+            return -1;
+        }
+        return this.speed < 0.5 ? 0 : this.gear;
     }
 
     // Per-tick horizontal displacement (blocks) along the velocity direction.
@@ -1432,17 +2295,159 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // wall (keep the parallel one) so the vehicle slides along the wall instead of stopping dead
     // or jittering into it.
 
-    // Called after move() when horizontalCollision: record which side(s) the wall is on and zero
-    // the into-wall velocity. intended is the horizontal displacement that was attempted.
-    private void applyWallCollision(Vec3 intended, double movedX, double movedZ) {
+    // Called after move() when horizontalCollision: work out which side(s) the vehicle was stopped on
+    // (a side is blocked when less of the intended displacement was achieved than asked for) and store
+    // wallSideX/Z (+1/-1). Returns whether anything blocked. Reused by the wall slide and the block
+    // smashing probe. intended is the horizontal displacement that was attempted.
+    private boolean computeWallSides(Vec3 intended, double movedX, double movedZ) {
         boolean blockX = intended.x != 0.0 && Math.abs(movedX) < Math.abs(intended.x) - 1.0e-4;
         boolean blockZ = intended.z != 0.0 && Math.abs(movedZ) < Math.abs(intended.z) - 1.0e-4;
         this.wallSideX = blockX ? (intended.x > 0.0 ? 1 : -1) : 0;
         this.wallSideZ = blockZ ? (intended.z > 0.0 ? 1 : -1) : 0;
-        if (blockX || blockZ) {
-            this.wallSliding = true;
-            this.clampVelocityToWall();
+        return blockX || blockZ;
+    }
+
+    // The hardest block breakable at the current speed (unchanged linear curve): 0 below 10 km/h, rising
+    // to BREAK_HARDNESS_MAX at 14 km/h, capped there. (Logs are handled as a separate special case.)
+    private double breakHardnessLimit() {
+        double kmh = this.speed * 3.6;
+        double t = Mth.clamp((kmh - BREAK_SPEED_MIN_KMH) / (BREAK_SPEED_FULL_KMH - BREAK_SPEED_MIN_KMH), 0.0, 1.0);
+        return t * BREAK_HARDNESS_MAX;
+    }
+
+    // Speed cost (m/s) of destroying one block: a flat BREAK_COST_KMH, charged per block smashed.
+    private double breakSpeedLoss(double hardness) {
+        return BREAK_COST_KMH / 3.6;
+    }
+
+    // Smash through the obstacle the vehicle ran into. Scans every solid block overlapping the vehicle's
+    // collision box - plus the volume it tried to sweep into this tick (h), a little past the blocked
+    // side(s), and (on an upward hit) a little above the roof - so blocks INSIDE the footprint (a 1-wide
+    // pillar the wide chassis straddles, or blocks it is already embedded in) and ceiling blocks count
+    // too, not just the leading faces. If every block found is within the speed-derived hardness limit
+    // they are destroyed (server-side; both sides pay the speed cost and skip the wall clamp so the
+    // driver's prediction agrees) and it returns true. Any too-hard / unbreakable (-1) block leaves a
+    // real wall behind and returns false.
+    private boolean tryBreakObstacle(Vec3 h, boolean includeAbove) {
+        double limit = this.breakHardnessLimit(); // 0 below 10 km/h; leaves ignore it (see collectBreakable)
+        // Sweep volume: the box expanded along the intended move, a nudge past the blocked sides, and up
+        // past the roof when the hit was above.
+        double ex = h.x + this.wallSideX * 0.15;
+        double ez = h.z + this.wallSideZ * 0.15;
+        AABB area = this.getBoundingBox().expandTowards(ex, includeAbove ? 0.2 : 0.0, ez).deflate(1.0e-4);
+        List<BlockPos> targets = new ArrayList<>();
+        for (int y = Mth.floor(area.minY); y <= Mth.floor(area.maxY); y++) {
+            for (int x = Mth.floor(area.minX); x <= Mth.floor(area.maxX); x++) {
+                for (int z = Mth.floor(area.minZ); z <= Mth.floor(area.maxZ); z++) {
+                    BlockPos pos = new BlockPos(x, y, z);
+                    if (!area.intersects(new AABB(x, y, z, x + 1.0, y + 1.0, z + 1.0))) {
+                        continue; // only touching (e.g. the ground under the tires), not overlapping
+                    }
+                    if (!this.collectBreakable(pos, limit, targets)) {
+                        return false; // a too-hard / unbreakable block here: real wall
+                    }
+                }
+            }
         }
+        if (targets.isEmpty()) {
+            return false; // nothing solid (e.g. an entity stopped us): leave it to the wall path
+        }
+        double loss = 0.0;
+        for (BlockPos pos : targets) {
+            BlockState state = this.level().getBlockState(pos);
+            loss += this.breakSpeedLoss(state.getDestroySpeed(this.level(), pos));
+            if (!this.level().isClientSide) {
+                this.level().destroyBlock(pos, false); // server-authoritative; plays the break particles
+            }
+        }
+        this.speed = Math.max(0.0, this.speed - loss);
+        if (this.speed < 1.0e-3) {
+            this.speed = 0.0;
+            this.velocityYaw = this.getYRot();
+        }
+        return true;
+    }
+
+    // Proactive climb clearance: while moving at a breakable speed, if something solid sits at roof level
+    // just ahead (the diagonal forward-up cells), destroy the roof cell above the vehicle and those
+    // forward-up cells when they are within the hardness limit. Those are the blocks that block a step-up
+    // / climb, so clearing them lets the vehicle climb over obstacles it drives into (a 3-high wall loses
+    // its top block, becomes climbable, the vehicle rises, and the next tick repeats). Charged like any
+    // other smash (BREAK_COST_KMH per block). Only acts when there IS an obstacle ahead at roof level, so
+    // it doesn't carve up every ceiling the vehicle drives under.
+    private void breakOverheadForClimb(Vec3 h) {
+        double limit = this.breakHardnessLimit();
+        AABB box = this.getBoundingBox();
+        double headY = box.maxY + 0.01; // the block layer immediately above the roof
+        double len = Math.hypot(h.x, h.z);
+        if (len < 1.0e-6) {
+            return;
+        }
+        double fx = h.x / len;
+        double fz = h.z / len;
+        double rx = -fz; // horizontal right axis
+        double rz = fx;
+        List<BlockPos> forwardUp = new ArrayList<>();
+        boolean obstacleAhead = false;
+        for (double off = -0.5; off <= 0.5; off += 0.5) {
+            double px = this.getX() + fx * (WIDTH / 2.0 + 0.6) + rx * off;
+            double pz = this.getZ() + fz * (WIDTH / 2.0 + 0.6) + rz * off;
+            BlockPos pos = BlockPos.containing(px, headY, pz);
+            BlockState state = this.level().getBlockState(pos);
+            if (!state.isAir() && !state.canBeReplaced()) {
+                obstacleAhead = true;
+                forwardUp.add(pos);
+            }
+        }
+        if (!obstacleAhead) {
+            return; // nothing at roof level ahead: not a climb situation
+        }
+        List<BlockPos> targets = new ArrayList<>();
+        for (BlockPos pos : forwardUp) {
+            this.collectBreakable(pos, limit, targets);
+        }
+        this.collectBreakable(BlockPos.containing(this.getX(), headY, this.getZ()), limit, targets);
+        if (targets.isEmpty()) {
+            return; // the obstacle is too hard to clear: leave it alone
+        }
+        double loss = 0.0;
+        for (BlockPos pos : targets) {
+            loss += this.breakSpeedLoss(0.0);
+            if (!this.level().isClientSide) {
+                this.level().destroyBlock(pos, false);
+            }
+        }
+        this.speed = Math.max(0.0, this.speed - loss);
+        if (this.speed < 1.0e-3) {
+            this.speed = 0.0;
+            this.velocityYaw = this.getYRot();
+        }
+    }
+
+    // Add `pos` to `out` if it holds a block within the hardness limit; returns false when a solid block
+    // there is too hard / unbreakable (so the caller aborts the smash and keeps the wall).
+    private boolean collectBreakable(BlockPos pos, double limit, List<BlockPos> out) {
+        if (out.contains(pos)) {
+            return true;
+        }
+        BlockState state = this.level().getBlockState(pos);
+        if (state.isAir() || state.canBeReplaced()) {
+            return true; // nothing blocking here
+        }
+        float hardness = state.getDestroySpeed(this.level(), pos);
+        if (hardness < 0.0f) {
+            return false; // unbreakable (bedrock etc.)
+        }
+        // Special cases (the hardness curve itself stays the plain 10->14 km/h linear ramp):
+        //  - leaves break at ANY speed (no threshold - the vehicle brushes through foliage);
+        //  - logs break once the vehicle is at/above BREAK_LOG_SPEED_KMH.
+        boolean leaves = state.is(BlockTags.LEAVES);
+        boolean logAtSpeed = state.is(BlockTags.LOGS) && this.speed * 3.6 >= BREAK_LOG_SPEED_KMH;
+        if (hardness > limit && !leaves && !logAtSpeed) {
+            return false;
+        }
+        out.add(pos);
+        return true;
     }
 
     // Project the current velocity onto the wall plane: zero any component moving toward the wall
@@ -1535,6 +2540,13 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.prevSteerAngle = this.steerAngle;
             this.steerAngle = this.entityData.get(STEER);
         }
+
+        // Turret aim / fire state: copy the server-synced values so the renderer can interpolate them
+        // (updateTurretState on the server; single-player reads them with no extra latency).
+        this.prevTurretYaw = this.curTurretYaw;
+        this.curTurretYaw = this.entityData.get(TURRET_YAW);
+        this.prevBarrelPitch = this.curBarrelPitch;
+        this.curBarrelPitch = this.entityData.get(BARREL_PITCH);
 
         this.updateVisualTilt();
     }
@@ -1711,6 +2723,40 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return this.isControlledByLocalInstance() ? this.signedLatG : this.entityData.get(LAT_G);
     }
 
+    // Engine speed for the HUD tacho: the local driver (or the server) uses the live value, remote
+    // viewers the synced RPM. Same pattern as getDisplaySpeed.
+    public double getDisplayRpm() {
+        return this.isControlledByLocalInstance() ? this.displayRpm : this.entityData.get(RPM);
+    }
+
+    // Gear code for the HUD: -1 reverse, 0 neutral, 1..N forward (see gearForDisplay).
+    public int getDisplayGear() {
+        return this.isControlledByLocalInstance() ? this.gearForDisplay() : this.entityData.get(GEAR);
+    }
+
+    // Whether this vehicle runs the geared drivetrain at all - the HUD only draws a tacho and numeric
+    // gears when it does, so legacy vehicles keep exactly the old R/D/N indicator.
+    public boolean hasDrivetrain() {
+        return this.powertrain != null;
+    }
+
+    // Turbo boost level 0..1: the local driver (or the server) uses the live value, remote viewers the
+    // synced BOOST. Same local-vs-synced pattern as getDisplayRpm.
+    public double getDisplayBoost() {
+        return this.isControlledByLocalInstance() ? this.boost : this.entityData.get(BOOST);
+    }
+
+    // Whether the vehicle has a forced-induction part (turbo / twin turbo / supercharger) at all - the
+    // HUD only draws the boost gauge when it does.
+    public boolean hasForcedInduction() {
+        return this.powertrain != null && this.powertrain.hasTurbo();
+    }
+
+    // Redline (rpm) for the tacho's full-scale; 0 without a drivetrain.
+    public double getRedlineRpm() {
+        return this.powertrain != null ? this.powertrain.redline() : 0.0;
+    }
+
     // Velocity direction in degrees (MC yaw convention) - the driver's camera follows this.
     public double getVelocityYaw() {
         return this.velocityYaw;
@@ -1864,6 +2910,20 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
 
     public float getRoll(float partialTick) {
         return Mth.lerp(partialTick, this.prevVisualRoll, this.visualRoll);
+    }
+
+    // --- Turret aim/fire render accessors (server-synced, interpolated) ---
+    // Turret yaw relative to the vehicle (degrees). Mth.rotLerp so the ±180 wrap never swings around.
+    public float getTurretYaw(float partialTick) {
+        return Mth.rotLerp(partialTick, this.prevTurretYaw, this.curTurretYaw);
+    }
+
+    public float getBarrelPitch(float partialTick) {
+        return Mth.lerp(partialTick, this.prevBarrelPitch, this.curBarrelPitch);
+    }
+
+    public boolean isTurretFiring() {
+        return this.entityData.get(TURRET_FIRING);
     }
 
 }

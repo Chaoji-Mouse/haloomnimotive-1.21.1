@@ -114,6 +114,18 @@ neoForge {
     }
 }
 
+// The default_vehicle content pack keeps its geo / textures / animations under the pack folder
+// (packs/default_vehicle/assets) as the single source home. Also ship those assets as BUILT-IN mod
+// assets, so the geometry always resolves from the mod jar - independent of the runtime (config/)
+// copy of the pack that ensureBundledPacksOnDisk maintains for editability. Without this the mod
+// depends on that disk copy being in sync, which breaks model loading when it goes stale.
+tasks.named('processResources').configure {
+    from('src/main/resources/packs/default_vehicle/assets') {
+        into 'assets'
+        exclude 'pack.mcmeta' // built-in mod assets don't carry a nested pack.mcmeta
+    }
+}
+
 // Sets up a dependency configuration called 'localRuntime'.
 // This configuration should be used instead of 'runtimeOnly' to declare
 // a dependency that will be present for runtime testing but that is

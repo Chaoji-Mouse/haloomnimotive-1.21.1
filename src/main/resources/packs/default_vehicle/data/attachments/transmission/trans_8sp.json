@@ -1,0 +1,27 @@
+{
+  "id": "trans_8sp",
+  "tag": "transmission",
+  "mass": 115,
+  "health": 5,
+  "reliability": -0.1,
+  "gearbox": {
+    "gears": [
+      3.8,
+      3.03,
+      2.42,
+      1.93,
+      1.54,
+      1.23,
+      0.98,
+      0.78
+    ],
+    "final drive": 6.41,
+    "reverse ratio": -4.94,
+    "shift time": 4
+  },
+  "recipe": [
+    "minecraft:iron_block 3",
+    "minecraft:redstone 8",
+    "minecraft:iron_ingot 6"
+  ]
+}

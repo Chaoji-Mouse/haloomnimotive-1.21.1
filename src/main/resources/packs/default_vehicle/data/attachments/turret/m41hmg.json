@@ -1,0 +1,61 @@
+{
+  "id": "m41hmg",
+  "tag": "vertical turret",
+  "model": "default_vehicle:geo/appearance/turret_hmg.json",
+  "texture": "default_vehicle:textures/appearance/turret_hmg.png",
+  "crosshair": "default_vehicle:textures/hud/crosshair_hmg.png",
+  "animation": "default_vehicle:animations/turret_hmg.animation.json",
+  "mass": 100,
+  "health": 20,
+  "reliability": -0.1,
+  "yawspeed":180,
+  "pitchspeed":180,
+  "yawlimits":[-180,180],
+  "pitchlimits":[-30,60],
+  "obb":[
+    {"position":[0,0,0],"size":[1.5,2,1.5]}
+  ],
+  "weapon":[
+    {
+      "ammo":"large_caliber_bullet",
+      "rpm": 600,
+      "heat per shot": 1,
+      "heat": 100,
+      "cooldown": 1,
+      "damage": 6,
+      "initial speed":1000,
+      "spread": 3,
+      "range": 128,
+      "decay start": 64,
+      "magazine type": "chain",
+      "fire mode": "automatic",
+      "life":1
+    }
+  ],
+  "view":{
+    "first-person offset":{
+      "position":[0,2,1.2],
+      "canzoom":true,
+      "zoom distance":1.5,
+      "axial rotation":true,
+      "axial yaw":[0,0,0],
+      "axial pitch":[0,1.25,1]
+    },
+    "third-person offset":{
+      "anchor":[0,2.5,0],
+      "distance":3
+    }
+  },
+  "muzzle":{
+    "position":[0,2,1.5],
+    "axial rotation":true,
+    "axial yaw":[0,0,0],
+    "axial pitch":[0,1.25,1]
+  },
+  "recipe":[
+    "minecraft:iron_ingot 27",
+    "minecraft:slime_ball 6",
+    "minecraft:leather 1",
+    "minecraft:redstone 32"
+  ]
+}

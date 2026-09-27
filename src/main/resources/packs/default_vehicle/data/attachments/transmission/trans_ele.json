@@ -1,0 +1,22 @@
+{
+  "id": "trans_ele",
+  "tag": "transmission",
+  "mass": 150,
+  "health": 5,
+  "reliability": -0.1,
+  "gearbox": {
+    "gears": [
+      1.96
+    ],
+    "final drive": 6.94,
+    "reverse ratio": -7.83,
+    "shift time": 0
+  },
+  "condition": "electric",
+  "recipe": [
+    "minecraft:iron_block 4",
+    "minecraft:redstone 12",
+    "minecraft:iron_ingot 8",
+    "minecraft:gold_ingot 4"
+  ]
+}

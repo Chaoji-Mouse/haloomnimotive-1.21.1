@@ -12,7 +12,7 @@
 | 资源命名空间 | 模组自带内容用 `haloomnimotive`；外部包用各自命名空间 | `haloomnimotive:entities/m12` |
 | 载具资源 | 实体用载具内部名：模型 `geo/<id>.geo.json`、贴图 `textures/entity/<id>.png`、动画 `animations/<id>.animation.json` | `geo/m12.geo.json`、`textures/entity/m12.png` |
 | 语言键 | 以 `modid.` 前缀组织 | `haloomnimotive.configuration.*` |
-| 内容包数据键（JSON key） | 全小写、不含大写；多词用空格分隔 | `turning radius`、`engine efficiency`、`yaw max`、`is driver` |
+| 内容包数据键（JSON key） | 全小写、不含大写；多词用空格分隔 | `turning radius`、`engine efficiency`、`idle rpm`、`final drive`、`wheel radius`、`shift time`、`spin up ratio`、`magazine size`、`reload time`、`destroy blocks` |
 | 常量类 | 注册常量集中定义，配合 `DeferredRegister` | 主类中 `public static final String MODID` |
 
 ## 2. 代码分层建议
@@ -28,7 +28,22 @@ com.cmhh.haloomnimotive
 └── （根包）       # 主类 HaloOmniMotive、客户端类、Config
 ```
 
-> 现状注记（S1-2）：方块 / 方块实体 / 客户端渲染位于根包 `block/`、`block/entity/`、`block/entity/client/` 下；`pack` 分层已引入（`pack/PackManager` + `pack/model/` 数据模型），`core` / `content` 分层随后续物理类型扩展引入。
+> **现状注记**（实际包结构，与上面"建议方向"有出入，以实际为准）：内容包机制承担了原规划里 `content` 的角色，`core` 尚未单独抽出，载具实体直接放在 `entity/`。当前为：
+>
+> ```
+> com.cmhh.haloomnimotive
+> ├── block/ block/entity/ block/entity/client/   # 设计台 / 车床 方块与方块实体、模型渲染
+> ├── command/                                     # /haloomi 调试命令
+> ├── entity/ entity/client/                      # VehicleWheelEntity（物理主类）、弹丸实体、载具渲染与炮塔动画
+> ├── item/ item/client/                          # 车钥匙、蓝图
+> ├── menu/ menu/client/                          # 设计台 / 车床 容器菜单与界面
+> ├── mixin/                                      # 原版输入与相机 mixin
+> ├── network/                                    # 全部自定义网络包
+> ├── pack/ pack/model/                           # 内容包加载（PackManager）与全部数据记录
+> └── （根包）HaloOmniMotive / HaloOmniMotiveClient / Config / VehicleRiderInputEvents
+> ```
+>
+> **载具物理全部集中在 `entity/VehicleWheelEntity.java`**（编排者 `runPhysicsAndMove` + `updatePhysics` 的 9 个子系统 + 动力总成辅助方法）。
 
 ## 3. 注册约定
 
@@ -37,7 +52,7 @@ com.cmhh.haloomnimotive
 
 ## 4. 内容包格式约定
 
-> 已落地 S1-2 框架（结构见 [architecture.md](architecture.md) §4）。完整格式见 [m12datasample.md](m12datasample.md)。玩家包 `assets/` 资源加载、调教/数值曲线仍待设计。
+> 结构见 [architecture.md](architecture.md) §4。**完整字段规范**见 [m12datasample.md](m12datasample.md)（底盘）与 [attachmentsdatasample.md](attachmentsdatasample.md)（配件）——下面只是速览。调教系统仍待设计。
 
 - **底盘规格** `data/base/<id>.json`（驱动主模型 + 底盘属性 + 配件目录 + 配方）：
   ```json
@@ -54,7 +69,7 @@ com.cmhh.haloomnimotive
   - `mass/health/reliability` 是**底盘基础值**，最终 = 底盘 + 已装配配件之和（reliability 钳 ≤100%）。
   - `reliability` 伤害减免率（比例，可为负），按伤害类型 × 系数：远程/未知 ×1、近战 ×0.8、爆炸 ×0.2。
   - `attachments` 是此底盘**允许的配件标签目录**：`bone`（字符串=单骨；对象=轮子 6 骨：`left/right front/rear steering wheel` + `left/right wheel`）、`appearance cover`（恒显示的外观覆盖骨，配 `visibility:false` 隐藏配件模型）、`incompatible`（不兼容的**标签**列表）。无 `bone` 的标签默认 `visibility:false`。
-  - `passenger` 座位数组（可选）：`[{"position":[x,y,z], "is driver":bool, "incompatible":[标签], "prerequisites":[标签], "yaw min":度, "yaw max":度, "use advanced first-person":bool, "advanced first-person offset":{position:[x,y,z], bone:"骨"}, "advanced third-person":bool, "advanced third-person offset":{anchor:[x,y,z], distance:格, bone:"骨"}}]`——`position` 为座位相对载具原点的本地偏移（格）；`is driver` 驾驶座（须为第一个）；`incompatible` 为装配后使该座失效的配件标签（如炮塔占位）；`prerequisites` 为必须全部装配该座才可用的配件标签（如后保险杠）；`yaw min`/`yaw max`（可选）把骑手视线钳到该区间，`yaw max < yaw min` 时为"后半圈"反向弧；`use advanced first-person`+`advanced first-person offset` 开启后该座第一人称把镜头绑到车体指定骨偏移处并随车倾斜；`advanced third-person`+`advanced third-person offset`（anchor 旋转中心 + distance 退后距离）仅影响第三人称背面视角。载具可载人数 = 可用座位数；缺省 → 单驾驶座。格式详见 [m12datasample.md](m12datasample.md)。
+  - `passenger` 座位数组（可选）：`[{"position":[x,y,z], "is driver":bool, "incompatible":[标签], "prerequisites":[标签], "turret index":槽位号, "yaw min":度, "yaw max":度, "advanced first-person":bool, "advanced first-person offset":{position:[x,y,z], bone:"骨"}, "advanced third-person":bool, "advanced third-person offset":{anchor:[x,y,z], distance:格, bone:"骨"}}]`——`position` 为座位相对载具原点的本地偏移（格）；`is driver` 驾驶座（须为第一个）；`incompatible` 为装配后使该座失效的配件标签（如炮塔占位）；`prerequisites` 为必须全部装配该座才可用的配件标签（如后保险杠）；`turret index`（可选）为该座可操作的炮塔槽位号，对应炮塔标签的 `index`，缺省 -1 = 非炮手；`yaw min`/`yaw max`（可选）把骑手视线钳到该区间，`yaw max < yaw min` 时为"后半圈"反向弧；`advanced first-person`+`advanced first-person offset` 开启后该座第一人称把镜头绑到车体指定骨偏移处并随车倾斜（旧名 `use advanced first-person` 仍兼容，新数据请用新名）；`advanced third-person`+`advanced third-person offset`（anchor 旋转中心 + distance 退后距离）仅影响第三人称背面视角。载具可载人数 = 可用座位数；缺省 → 单驾驶座。格式详见 [m12datasample.md](m12datasample.md)。
 - **配件** `data/attachments/<part>/<id>.json`：
   ```json
   { "id":"offroad", "tag":"medium wheel",
@@ -64,11 +79,19 @@ com.cmhh.haloomnimotive
     "mirrorBones":["wheelL0Turn","wheelL1"],
     "mass":120, "health":0, "reliability":0 }
   ```
-  `tag` = 底盘 `attachments` 里的标签（决定骨绑定/可见性/不兼容）；`bones`/`mirrorBones` 为**通用回退绑定**（底盘目录无该标签 bone 时用）；`mass/health/reliability/tank size` 累加到最终值。**物理属性**按配件类型：轮胎 `maximum lateral g`/`overcoming heights`、引擎 `acceleration phase`/`fuel`/`max fuel consumption`、悬挂 `turning radius multiplier`/`high-speed steering lock`（详见 [attachmentsdatasample.md](attachmentsdatasample.md)、[new-physics.md](new-physics.md)）。`model`/`texture` 可省略（`visibility:false` 的配件靠底盘骨作外观覆盖）。
+  `tag` = 底盘 `attachments` 里的标签（决定骨绑定/可见性/不兼容）；`bones`/`mirrorBones` 为**通用回退绑定**（底盘目录无该标签 bone 时用）；`mass/health/reliability/tank size` 累加到最终值。**物理属性**按配件类型（详见 [attachmentsdatasample.md](attachmentsdatasample.md)、物理 [new-physics.md](new-physics.md)、动力总成 [powertrain.md](powertrain.md)）：
+  - 轮胎：`maximum lateral g`（抓地极限）、`overcoming heights`（爬坡）、`wheel radius`（滚动半径 → 参与齿比）
+  - 引擎：`engine`（`idle rpm`/`redline`/`torque` 扭矩曲线）+ `fuel`/`max fuel consumption`；`acceleration phase` 为**无变速箱时的回退曲线**
+  - 变速箱：`gearbox`（`gears`/`final drive`/`reverse ratio`/`shift time`）
+  - 强制进气：`turbo`（`boost`/`spin up ratio`/`full boost ratio`/`lag`；两个比例都相对红线，`lag` 0 = 无迟滞即机械增压）
+  - 悬挂：`turning radius multiplier`/`high-speed steering lock`
+  - 电子设备：`electronic stability`；炮塔：`weapon`/`view`/`muzzle`/`crosshair`/`yawspeed` 等
+
+  `model`/`texture` 可省略（`visibility:false` 的配件靠底盘骨作外观覆盖——引擎、变速箱、涡轮这类内部件就是这样）。
 - **解析链**：实体 NBT `vehicle` + `parts`（`{partType: id}`）→ `PackManager.resolve(vehicleId, parts)` → 底盘 + 已装配配件 → 最终属性与渲染绑定。
 - **命名空间冲突**：`custom_pack` 后列包覆盖前列（`default_vehicle` 默认在前）。
-- **包资产加载**：`<pack>/assets/` 注册为客户端资源包（`AddPackFindersEvent`，见 [architecture.md](architecture.md) §4.2）；model/texture 用包命名空间。玩家包 assets 需 `pack.mcmeta`。
-- **待设计项**：调教/数值曲线、玩家包 `assets/` 资源加载、错误降级细化。
+- **包资产加载**：`<pack>/assets/` 注册为客户端资源包（`AddPackFindersEvent`，见 [architecture.md](architecture.md) §4.2）；model/texture 用包命名空间。**任何包（含内置 `default_vehicle`）的 assets 都要 `pack.mcmeta`**。
+- **待设计项**：调教系统、错误降级细化。
 
 ## 5. 配置与翻译键规范
 

@@ -4,7 +4,8 @@
   "package": "com.cmhh.haloomnimotive.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
-    "CameraMixin"
+    "CameraMixin",
+    "MinecraftVehicleInputMixin"
   ],
   "injectors": {
     "defaultRequire": 1

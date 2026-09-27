@@ -1,0 +1,56 @@
+{
+  "id": "dieselengine_l6",
+  "tag": "car engine",
+  "mass": 290,
+  "health": 16,
+  "reliability": 0.05,
+  "acceleration phase": [
+    {
+      "speed": 0,
+      "acceleration": 7.3
+    },
+    {
+      "speed": 40,
+      "acceleration": 6.9
+    },
+    {
+      "speed": 80,
+      "acceleration": 3.4
+    },
+    {
+      "speed": 120,
+      "acceleration": 2.2
+    },
+    {
+      "speed": 140,
+      "acceleration": 0
+    }
+  ],
+  "engine": {
+    "idle rpm": 800,
+    "redline": 4900,
+    "torque": [
+      {
+        "rpm": 1000,
+        "torque": 345
+      },
+      {
+        "rpm": 1900,
+        "torque": 620
+      },
+      {
+        "rpm": 4900,
+        "torque": 370
+      }
+    ]
+  },
+  "fuel": "diesel",
+  "max fuel consumption": 0.011,
+  "recipe": [
+    "minecraft:iron_block 2",
+    "minecraft:iron_ingot 8",
+    "minecraft:redstone 6",
+    "minecraft:coal 4",
+    "minecraft:flint_and_steel 1"
+  ]
+}

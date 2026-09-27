@@ -12,7 +12,12 @@
 | [overview.md](overview.md) | 项目身份：简介、动机、当前状态、技术栈、代码结构 | 任何人 |
 | [architecture.md](architecture.md) | 架构：平台 + 拓展包机制、载具物理类型系统、多物理载具、载具框架、内容包加载 | 开发前必读 |
 | [content.md](content.md) | 内容规划：默认包载具清单、疣猪号系统（属性 / 自定义 / 可靠度 / 制作流程） | 开发内容时 |
-| [physics.md](physics.md) | 物理设计：M12 早期驾驶物理（加减速 / 转向 / 侧向 G 甩尾 / 碰撞 / 攀爬） | 开发物理时 |
+| [new-physics.md](new-physics.md) | **现行物理总览**：数据驱动属性、模块化子系统、抓地/爬坡/悬挂/可靠度/电子稳定 | 开发物理时（**读这个，不是 physics.md**） |
+| [powertrain.md](powertrain.md) | **动力总成**：引擎扭矩曲线、变速箱齿比与自动换挡、涡轮增压、倒挡、腾空空转；含现实原理与代码改法 | 调驾驶手感 / 做引擎变速箱内容时 |
+| [attachmentsdatasample.md](attachmentsdatasample.md) | **配件数据规范**：每个配件类型的可填字段与含义（轮胎 / 引擎 / 变速箱 / 涡轮 / 悬挂 / 炮塔 / 电子设备） | 写配件 JSON 时（**必读**） |
+| [m12datasample.md](m12datasample.md) | **底盘数据规范**：底盘字段、附件槽位表、座位与外观 | 写底盘 JSON 时（**必读**） |
+| [m12-animation.md](m12-animation.md) | 动画：GeckoLib 骨骼 / 动画名约定 / 轮子与炮塔动画驱动 | 做模型动画时 |
+| [physics.md](physics.md) | **已归档**：M12 早期驾驶物理（S1-2 版，仅作历史参考） | 回溯旧实现时 |
 | [roadmap.md](roadmap.md) | 开发阶段：追溯阶段 S0–S5、繁荣阶段 S6+、待办与待决策 | 规划进度时 |
 | [design.md](design.md) | 规范：命名、代码分层、注册、包格式约定、翻译键 | 写代码时 |
 | [dev-guide.md](dev-guide.md) | 开发指南：环境、构建运行、网络 / 代理问题解决记录 | 环境搭建时 |
@@ -25,6 +30,16 @@
 3. [content.md](content.md) —— 要做什么内容；
 4. [roadmap.md](roadmap.md) —— 按什么顺序做；
 5. 写代码前读 [design.md](design.md) 与 [dev-guide.md](dev-guide.md)。
+
+**按任务查**：
+
+| 我要做的事 | 读这些 |
+| --- | --- |
+| 调驾驶手感 / 懂引擎变速箱怎么算 | [powertrain.md](powertrain.md) → [new-physics.md](new-physics.md) |
+| 写一个新配件（轮胎/引擎/变速箱/涡轮/悬挂/炮塔…） | [attachmentsdatasample.md](attachmentsdatasample.md) |
+| 写一个新底盘 / 加附件槽位 | [m12datasample.md](m12datasample.md) |
+| 做模型动画 | [m12-animation.md](m12-animation.md) |
+| 改炮塔武器的弹药/弹匣/爆炸 | [attachmentsdatasample.md](attachmentsdatasample.md) 的 `m41hmg` 段 |
 
 ## 核心术语表
 

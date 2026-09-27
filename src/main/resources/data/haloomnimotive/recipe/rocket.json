@@ -1,0 +1,30 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    " F ",
+    "ITI",
+    "GPG"
+  ],
+  "key": {
+    "F": {
+      "item": "haloomnimotive:fuse"
+    },
+    "I": {
+      "item": "minecraft:iron_ingot"
+    },
+    "T": {
+      "item": "minecraft:tnt"
+    },
+    "G": {
+      "item": "minecraft:gunpowder"
+    },
+    "P": {
+      "item": "haloomnimotive:primer"
+    }
+  },
+  "result": {
+    "id": "haloomnimotive:rocket",
+    "count": 1
+  }
+}

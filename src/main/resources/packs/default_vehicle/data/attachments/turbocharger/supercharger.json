@@ -1,0 +1,19 @@
+{
+  "id": "supercharger",
+  "tag": "turbocharger",
+  "mass": 50,
+  "health": 5,
+  "reliability": -0.1,
+  "turbo": {
+    "boost": 0.34,
+    "spin up ratio": 0.08,
+    "full boost ratio": 0.45,
+    "lag": 0.0
+  },
+  "recipe": [
+    "minecraft:iron_block 1",
+    "minecraft:redstone 6",
+    "minecraft:iron_ingot 4",
+    "minecraft:leather 2"
+  ]
+}

@@ -8,6 +8,15 @@
     {"speed":0,"acceleration":6.0},
     {"speed":160,"acceleration":0}
   ],
+  "engine": {
+    "idle rpm": 800,
+    "redline": 6000,
+    "torque": [
+      {"rpm": 1000, "torque": 291},
+      {"rpm": 4000, "torque": 330},
+      {"rpm": 6000, "torque": 260}
+    ]
+  },
   "fuel":"gasoline",
   "max fuel consumption":0.017,
   "recipe":[

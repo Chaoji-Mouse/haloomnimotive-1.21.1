@@ -1,6 +1,7 @@
 package com.cmhh.haloomnimotive.mixin;
 
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
+import com.cmhh.haloomnimotive.entity.client.SeatCameraAnchor;
 
 import net.minecraft.client.Camera;
 import net.minecraft.client.player.LocalPlayer;
@@ -63,10 +64,16 @@ public abstract class CameraMixin {
         if (!(entity.getVehicle() instanceof VehicleWheelEntity vehicle)) {
             return;
         }
-        Vec3 anchor = vehicle.thirdPersonCameraAnchor(entity, partialTick);
-        double distance = vehicle.thirdPersonCameraDistance(entity);
+        // Gunner/turret third-person view (turret-local anchor, follows the turret yaw) when the turret
+        // part provides one; otherwise fall back to the chassis-level "advanced third-person offset".
+        Vec3 anchor = SeatCameraAnchor.thirdPersonWorld(vehicle, entity, partialTick);
+        double distance = SeatCameraAnchor.thirdPersonDistance(vehicle, entity);
         if (anchor == null || distance <= 0.0) {
-            return;
+            anchor = vehicle.thirdPersonCameraAnchor(entity, partialTick);
+            distance = vehicle.thirdPersonCameraDistance(entity);
+            if (anchor == null || distance <= 0.0) {
+                return;
+            }
         }
         // Tilt with the vehicle (keep the base yaw from MC's own view handling): banking/pitching the
         // view with the chassis makes corners and hills felt, like the first-person tilt.
