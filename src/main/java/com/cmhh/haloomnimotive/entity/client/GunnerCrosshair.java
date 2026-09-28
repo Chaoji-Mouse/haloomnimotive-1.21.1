@@ -176,7 +176,15 @@ public final class GunnerCrosshair {
         double bestDistSq = Double.MAX_VALUE;
         Vec3 best = null;
         for (Entity e : candidates) {
-            Optional<Vec3> entry = e.getBoundingBox().inflate(0.3).clip(from, to);
+            // Vehicles with authored OBBs are aimed at their hull (the surface rounds actually hit,
+            // see LargeCaliberBulletEntity.sweptHit) instead of their vanilla box.
+            Optional<Vec3> entry;
+            if (e instanceof VehicleWheelEntity vehicle && vehicle.hasObbs()) {
+                Vec3 hit = vehicle.obbRayClip(from, to);
+                entry = hit == null ? Optional.empty() : Optional.of(hit);
+            } else {
+                entry = e.getBoundingBox().inflate(0.3).clip(from, to);
+            }
             if (entry.isPresent()) {
                 double d = entry.get().distanceToSqr(from);
                 if (d < bestDistSq) {

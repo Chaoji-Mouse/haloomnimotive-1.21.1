@@ -9,11 +9,13 @@ import com.cmhh.haloomnimotive.pack.model.BaseVehicleData;
 import com.cmhh.haloomnimotive.pack.model.EngineCurve;
 import com.cmhh.haloomnimotive.pack.model.ExplosionDef;
 import com.cmhh.haloomnimotive.pack.model.Gearbox;
+import com.cmhh.haloomnimotive.pack.model.ObbDef;
 import com.cmhh.haloomnimotive.pack.model.Powertrain;
 import com.cmhh.haloomnimotive.pack.model.TorqueNode;
 import com.cmhh.haloomnimotive.pack.model.TurboSpec;
 import com.cmhh.haloomnimotive.pack.model.PartAppearance;
 import com.cmhh.haloomnimotive.pack.model.PartRequirement;
+import com.cmhh.haloomnimotive.pack.model.ResolvedObb;
 import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
 import com.cmhh.haloomnimotive.pack.model.SeatDef;
 import com.cmhh.haloomnimotive.pack.model.StabilityNode;
@@ -24,6 +26,8 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+
+import javax.annotation.Nullable;
 
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
@@ -513,7 +517,10 @@ public final class PackManager {
                     // Slot index of this attachment tag: seats with a matching "turret index" operate
                     // a weapon of this tag's part (docs/m12datasample.md).
                     int index = def.has("index") ? def.get("index").getAsInt() : 0;
-                    attachments.put(tag, new AttachmentDef(tag, bone, wheelBones, cover, visibility, incompatible, number, nonessential, index));
+                    // Slot-level OBBs: the box used while a part of this tag is mounted (a part's own
+                    // `obb` array overrides it - see resolve).
+                    List<ObbDef> slotObbs = parseObbs(def, "obb");
+                    attachments.put(tag, new AttachmentDef(tag, bone, wheelBones, cover, visibility, incompatible, number, nonessential, index, slotObbs));
                 }
             }
             List<String> recipe = stringList(o, "recipe");
@@ -591,7 +598,13 @@ public final class PackManager {
             }
             BaseVehicleData prev = baseVehicles.put(id,
                     new BaseVehicleData(id, model, texture, animation, icon, mass, health, reliability,
-                            physics, turningRadius, tankSize, engineEfficiency, lockTrigger, lockMax, attachments, defaultAppearance, recipe, seats));
+                            physics, turningRadius, tankSize, engineEfficiency, lockTrigger, lockMax, attachments, defaultAppearance, recipe, seats,
+                            // Chassis-body OBBs (the vehicle hull itself, not a slot's box).
+                            parseObbs(o, "obb"),
+                            // Blocks per model unit of the base geo (PART obbs anchor to bones through
+                            // this; default matches the VehicleWheelEntity.MODEL_SCALE tuning).
+                            o.has("model scale") ? Math.max(1.0e-6, o.get("model scale").getAsDouble())
+                                    : BaseVehicleData.DEFAULT_MODEL_SCALE));
             if (prev != null) {
                 HaloOmniMotive.LOGGER.info("Base '{}' overridden by {}", id, source);
             }
@@ -671,7 +684,7 @@ public final class PackManager {
                     wheelRadius, phases, engine, gearbox, turbo,
                     fuel, maxFuelConsumption, turnRadiusMultiplier, lockTrigger, lockMax, tankSize,
                     stability, recipe, weapons, view, muzzle, crosshair, traverse, requirement, condition,
-                    incompatibleTags);
+                    incompatibleTags, parseObbs(o, "obb"));
             attachments.computeIfAbsent(partType, k -> new LinkedHashMap<>()).put(id, app);
         } catch (Exception e) {
             HaloOmniMotive.LOGGER.error("Failed to parse attachment file {}: {}", source, e.getMessage());
@@ -884,6 +897,291 @@ public final class PackManager {
             JsonArray a = o.getAsJsonArray(key);
             if (a.size() >= 3) {
                 return new Vec3(a.get(0).getAsDouble(), a.get(1).getAsDouble(), a.get(2).getAsDouble());
+            }
+        }
+        return null;
+    }
+
+    // An `obb` array: [{"position":[x,y,z], "size":[x,y,z], "bone":"turret"}, ...] - the box CENTRE in
+    // vehicle-local blocks (same frame as the chassis passenger offsets: +x right, +y up, +z front)
+    // plus the FULL size on each local axis (see ObbDef). The optional `bone` names the JOINT the box
+    // follows - a part-model joint ("turret" / "barrel"), NOT a binding bone (see ObbDef for the name
+    // clash with the chassis catalog's `bone`). Malformed entries are skipped with a warning; empty
+    // input yields an empty list (no OBBs authored = the vanilla box only).
+    private static List<ObbDef> parseObbs(JsonObject o, String key) {
+        List<ObbDef> out = new ArrayList<>();
+        if (!o.has(key) || !o.get(key).isJsonArray()) {
+            return out;
+        }
+        for (JsonElement el : o.getAsJsonArray(key)) {
+            if (!el.isJsonObject()) {
+                continue;
+            }
+            JsonObject b = el.getAsJsonObject();
+            Vec3 center = vec3Array(b, "position");
+            Vec3 size = vec3Array(b, "size");
+            if (center == null || size == null) {
+                HaloOmniMotive.LOGGER.warn("Ignoring malformed obb entry (needs position:[x,y,z] + size:[x,y,z]) in {}", o.has("id") ? o.get("id").getAsString() : "?");
+                continue;
+            }
+            if (size.x <= 0 || size.y <= 0 || size.z <= 0) {
+                HaloOmniMotive.LOGGER.warn("Ignoring obb entry with non-positive size in {}", o.has("id") ? o.get("id").getAsString() : "?");
+                continue;
+            }
+            String joint = null;
+            if (b.has("bone") && b.get("bone").isJsonPrimitive()) {
+                String s = b.get("bone").getAsString().trim();
+                if (!s.isEmpty()) {
+                    joint = s;
+                }
+            }
+            out.add(new ObbDef(center, size, joint));
+        }
+        return out;
+    }
+
+    // --- OBB bone anchoring ------------------------------------------------------------------------
+    // PART obbs are authored relative to the part's BINDING BONE (the same anchor the render layer
+    // uses: a turret box orbits the turret pivot, one wheel entry lands on every wheel bone). The
+    // anchors come from the base geo model's bone pivots (parent chain accumulated), converted into
+    // vehicle-local blocks: the render pose mirrors the model frame in x/z (180-yaw) and units scale
+    // by the chassis "model scale". The chassis slot's `obb` and the chassis-body `obb` stay
+    // vehicle-local and are never anchored.
+    private static final Map<String, Map<String, double[]>> BONE_PIVOT_CACHE = new HashMap<>();
+
+    private static List<Vec3> boneAnchors(PartAppearance part, AttachmentDef def, BaseVehicleData base) {
+        // Binding bones, mirroring buildBinding's precedence: the slot's wheel map (wheels) or bone,
+        // else the part's own `bones` list.
+        List<String> names = new ArrayList<>();
+        if (def != null && def.wheelBones() != null) {
+            for (String name : def.wheelBones().values()) {
+                if (!name.isEmpty()) {
+                    names.add(name);
+                }
+            }
+        } else if (def != null && def.bone() != null && !def.bone().isEmpty()) {
+            names.add(def.bone());
+        } else {
+            names.addAll(part.bones());
+        }
+        if (names.isEmpty()) {
+            return List.of(Vec3.ZERO); // unbound part: obb offsets are vehicle-local already
+        }
+        Map<String, double[]> pivots = baseModelBonePivots(base);
+        List<Vec3> anchors = new ArrayList<>(names.size());
+        for (String name : names) {
+            double[] p = pivots.get(name);
+            // Model pivot -> vehicle-local blocks: mirror x/z like the renderer's 180-yaw pose.
+            anchors.add(p == null ? Vec3.ZERO
+                    : new Vec3(-p[0] * base.modelScale(), p[1] * base.modelScale(), -p[2] * base.modelScale()));
+        }
+        return anchors;
+    }
+
+    private static Map<String, double[]> baseModelBonePivots(BaseVehicleData base) {
+        return BONE_PIVOT_CACHE.computeIfAbsent(base.model().toString(), key -> parseBonePivots(base.model()));
+    }
+
+    // Parse a geo model into bone name -> ACCUMULATED pivot (the bone's pivot plus every ancestor's,
+    // in model units). A missing/unreadable model yields an empty map: part obbs then anchor at the
+    // vehicle origin (the failure is logged once per model by the cache loader).
+    private static Map<String, double[]> parseBonePivots(ResourceLocation model) {
+        byte[] bytes = readPackAsset(model);
+        if (bytes == null) {
+            HaloOmniMotive.LOGGER.warn("Cannot read base model {} - part obbs anchor at the vehicle origin", model);
+            return Map.of();
+        }
+        try {
+            JsonObject g = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject();
+            JsonArray bones = g.getAsJsonArray("minecraft:geometry").get(0).getAsJsonObject().getAsJsonArray("bones");
+            Map<String, double[]> own = new HashMap<>();
+            Map<String, String> parents = new HashMap<>();
+            for (JsonElement el : bones) {
+                JsonObject b = el.getAsJsonObject();
+                String name = b.get("name").getAsString();
+                double[] pivot = new double[]{0.0, 0.0, 0.0};
+                if (b.has("pivot") && b.get("pivot").isJsonArray() && b.getAsJsonArray("pivot").size() >= 3) {
+                    JsonArray p = b.getAsJsonArray("pivot");
+                    pivot = new double[]{p.get(0).getAsDouble(), p.get(1).getAsDouble(), p.get(2).getAsDouble()};
+                }
+                own.put(name, pivot);
+                if (b.has("parent")) {
+                    parents.put(name, b.get("parent").getAsString());
+                }
+            }
+            Map<String, double[]> accumulated = new HashMap<>();
+            for (String name : own.keySet()) {
+                accumulated.put(name, accumulatePivot(name, own, parents, new HashMap<>(), new HashSet<>()));
+            }
+            return accumulated;
+        } catch (Exception e) {
+            HaloOmniMotive.LOGGER.error("Failed to parse bone pivots from base model {}: {}", model, e.getMessage());
+            return Map.of();
+        }
+    }
+
+    // Sum a bone's pivot with its ancestors'. `memo` caches results, `visiting` breaks parent cycles;
+    // a name that is referenced but not defined counts as the origin.
+    private static double[] accumulatePivot(String name, Map<String, double[]> own, Map<String, String> parents,
+                                            Map<String, double[]> memo, Set<String> visiting) {
+        double[] memoized = memo.get(name);
+        if (memoized != null) {
+            return memoized;
+        }
+        double[] p = own.get(name);
+        if (p == null) {
+            return new double[]{0.0, 0.0, 0.0};
+        }
+        String parent = parents.get(name);
+        if (parent == null || !visiting.add(name)) {
+            memo.put(name, p);
+            return p;
+        }
+        double[] pp = accumulatePivot(parent, own, parents, memo, visiting);
+        visiting.remove(name);
+        double[] out = new double[]{p[0] + pp[0], p[1] + pp[1], p[2] + pp[2]};
+        memo.put(name, out);
+        return out;
+    }
+
+    // --- OBB joints ---------------------------------------------------------------------------------
+    // A part obb may name a JOINT via its `bone` key (ObbDef.joint): "turret" takes the turret's
+    // horizontal (yaw) rotation, "barrel" takes the barrel's vertical (pitch) rotation and then the
+    // turret's yaw (chassis -> turret -> barrel). The turret's pivot IS the part's binding-bone anchor
+    // (the render layer aligns the part root pivot onto it), but the BARREL's pivot lives inside the
+    // PART geo.
+    //
+    // GeckoLib pivots are ABSOLUTE model-space coordinates and a bone rotates as T(P_own)*R*T(-P_own),
+    // with the parent's transform outside; VehiclePartLayer aligns the part root onto the base bone
+    // pivot with translate((baseBonePivot - partRootPivot)/16). So a point rigidly attached to the
+    // barrel maps to P_base + Ry(yaw)*(P_barrel + Rx(pitch)*(q - P_barrel) - P_root): the barrel
+    // pivot's offset from the part root is the plain difference of the two OWN pivots. It is NOT the
+    // ancestor-accumulated sum boneAnchors uses, which would add the root pivot a second time.
+    private static final Map<String, double[]> PART_BARREL_OFFSET_CACHE = new HashMap<>();
+    private static final Set<String> OBB_JOINT_WARNED = new HashSet<>();
+
+    // Model-unit offset from the part root bone's own pivot to the pitch ("barrel") bone's own pivot,
+    // or null when it cannot be determined. The pitch bone is the root's first DIRECT child whose name
+    // starts with "barrel" - the same rule as the client's TurretPartAnimation.findPitchBone, needed
+    // because the parts name it barrel / barrel5 while barrel2 / barrel4 / flare / laser are
+    // descendants that must not match.
+    @Nullable
+    private static double[] partBarrelOffset(ResourceLocation partModel) {
+        String key = partModel.toString();
+        if (PART_BARREL_OFFSET_CACHE.containsKey(key)) {
+            return PART_BARREL_OFFSET_CACHE.get(key); // includes the cached "known missing" null
+        }
+        double[] result = null;
+        byte[] bytes = readPackAsset(partModel);
+        if (bytes == null) {
+            warnObbJointOnce("barrel-model/" + key, "Cannot read part model " + key
+                    + " - a 'bone':'barrel' obb falls back to the turret (yaw only)");
+        } else {
+            try {
+                JsonObject g = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject();
+                JsonArray bones = g.getAsJsonArray("minecraft:geometry").get(0).getAsJsonObject().getAsJsonArray("bones");
+                Map<String, double[]> own = new LinkedHashMap<>(); // file order matters for the root/child pick
+                Map<String, String> parents = new HashMap<>();
+                String root = null;
+                for (JsonElement el : bones) {
+                    JsonObject b = el.getAsJsonObject();
+                    String name = b.get("name").getAsString();
+                    double[] pivot = new double[]{0.0, 0.0, 0.0};
+                    if (b.has("pivot") && b.get("pivot").isJsonArray() && b.getAsJsonArray("pivot").size() >= 3) {
+                        JsonArray p = b.getAsJsonArray("pivot");
+                        pivot = new double[]{p.get(0).getAsDouble(), p.get(1).getAsDouble(), p.get(2).getAsDouble()};
+                    }
+                    own.put(name, pivot);
+                    if (b.has("parent")) {
+                        parents.put(name, b.get("parent").getAsString());
+                    } else if (root == null) {
+                        root = name; // first parentless bone == GeckoLib's topLevelBones().get(0)
+                    }
+                }
+                String pitchBone = null;
+                if (root != null) {
+                    for (String name : own.keySet()) { // file order
+                        if (name.startsWith("barrel") && root.equals(parents.get(name))) {
+                            pitchBone = name;
+                            break;
+                        }
+                    }
+                }
+                if (root == null) {
+                    warnObbJointOnce("barrel-root/" + key, "Part model " + key
+                            + " has no root bone - a 'bone':'barrel' obb falls back to the turret (yaw only)");
+                } else if (pitchBone == null) {
+                    warnObbJointOnce("barrel-child/" + key, "Part model " + key
+                            + " has no direct 'barrel*' child of '" + root
+                            + "' - a 'bone':'barrel' obb falls back to the turret (yaw only)");
+                } else {
+                    double[] pr = own.get(root);
+                    double[] pb = own.get(pitchBone);
+                    result = new double[]{pb[0] - pr[0], pb[1] - pr[1], pb[2] - pr[2]};
+                }
+            } catch (Exception e) {
+                warnObbJointOnce("barrel-parse/" + key, "Failed to parse bone pivots from part model " + key
+                        + ": " + e.getMessage() + " - a 'bone':'barrel' obb falls back to the turret (yaw only)");
+            }
+        }
+        PART_BARREL_OFFSET_CACHE.put(key, result);
+        return result;
+    }
+
+    private static void warnObbJointOnce(String key, String message) {
+        if (OBB_JOINT_WARNED.add(key)) {
+            HaloOmniMotive.LOGGER.warn(message);
+        }
+    }
+
+    // One part obb -> its resolved box: the bone anchor is baked into the centre and the joint pivots
+    // the OBB layer rotates about are attached (see ResolvedObb). An unknown joint keeps today's
+    // behaviour (body-only) with a one-time warning.
+    private static ResolvedObb resolvePartObb(PartAppearance part, ObbDef d, Vec3 anchor, BaseVehicleData base) {
+        String joint = d.joint();
+        if (joint == null) {
+            return ResolvedObb.plain(anchor.add(d.center()), d.size());
+        }
+        if (joint.equals("turret")) {
+            return ResolvedObb.turretJoint(d, anchor);
+        }
+        if (joint.equals("barrel")) {
+            double[] off = part.model() == null ? null : partBarrelOffset(part.model());
+            if (off == null) {
+                return ResolvedObb.turretJoint(d, anchor); // degraded to yaw-only (already warned)
+            }
+            // Model pivot -> vehicle-local blocks: mirror x/z exactly like boneAnchors, so the barrel
+            // pivot lands in the same frame as the anchor it is derived from.
+            Vec3 barrelPivot = anchor.add(new Vec3(-off[0] * base.modelScale(),
+                    off[1] * base.modelScale(), -off[2] * base.modelScale()));
+            return ResolvedObb.barrelJoint(d, anchor, barrelPivot);
+        }
+        warnObbJointOnce("part/" + part.id() + "/" + joint, "Unknown obb 'bone':'" + joint + "' on part '"
+                + part.id() + "' - the box follows the body only (accepted values: turret, barrel)");
+        return ResolvedObb.plain(anchor.add(d.center()), d.size());
+    }
+
+    // Read a pack ASSET file (the base geo model) by resource location: every loaded pack's folder on
+    // disk first (bundled packs are synced there at init), then the bundled classpath copy.
+    private static byte[] readPackAsset(ResourceLocation rl) {
+        String rel = "assets/" + rl.getNamespace() + "/" + rl.getPath();
+        List<String> packs = new ArrayList<>(BUNDLED_PACK_NAMES);
+        packs.addAll(Config.CUSTOM_PACKS.get());
+        for (String pack : packs) {
+            Path p = DISK_ROOT.resolve(pack).resolve(rel);
+            if (Files.isRegularFile(p)) {
+                try {
+                    return Files.readAllBytes(p);
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        for (String pack : packs) {
+            try (InputStream in = PackManager.class.getResourceAsStream(BUNDLED_ROOT + pack + "/" + rel)) {
+                if (in != null) {
+                    return in.readAllBytes();
+                }
+            } catch (IOException ignored) {
             }
         }
         return null;
@@ -1270,10 +1568,52 @@ public final class PackManager {
         double maxSpeed = powertrain != null ? powertrain.topSpeedMs() : getMaxSpeedFromPhases(phases);
         reliability = Math.min(reliability, 1.0);
         boolean hasPhysics = "vehicle_wheel".equals(base.physics());
+        // OBB composition (entity collision + damage detection): the chassis-body obbs first, then one
+        // group per equipped part. PRIORITY RULE: the PART's own `obb` array wins over the chassis
+        // slot's - e.g. a turret slot declaring obb [1,1,1] while the mounted turret declares
+        // [2,2,2] resolves to [2,2,2] - because the part model knows its own hull best. A part without
+        // its own obbs falls back to its slot's, and a slot without either contributes nothing.
+        // FRAMES: slot + chassis-body obbs are VEHICLE-LOCAL (around the entity origin), while PART
+        // obbs are BONE-RELATIVE - each entry is replicated per binding bone and offset by that bone's
+        // pivot, so one wheel entry lands on all four wheel bones (see boneAnchors). A part obb may
+        // additionally name a JOINT to follow ("turret"/"barrel"), attached here as the pivots the OBB
+        // layer rotates it about (see ResolvedObb / resolvePartObb); chassis-body and slot obbs have no
+        // bone anchor, so a joint on those is ignored with a warning.
+        List<ResolvedObb> obbs = new ArrayList<>(base.obbs().size() + 8);
+        for (ObbDef d : base.obbs()) {
+            if (d.joint() != null) {
+                warnObbJointOnce("chassis-body/" + base.id() + "/" + d.joint(),
+                        "Ignoring obb 'bone':'" + d.joint() + "' on the chassis-body obb of '" + base.id()
+                        + "' - joints apply to PART obbs only (chassis-body and slot obbs are vehicle-local, with no bone anchor)");
+            }
+            obbs.add(ResolvedObb.plain(d.center(), d.size()));
+        }
+        for (Map.Entry<String, PartAppearance> e : candidates.entrySet()) {
+            String tag = tagsByType.get(e.getKey());
+            AttachmentDef def = tag == null ? null : base.attachments().get(tag);
+            List<ObbDef> partObbs = e.getValue().obbs();
+            if (!partObbs.isEmpty()) {
+                List<Vec3> anchors = boneAnchors(e.getValue(), def, base);
+                for (Vec3 anchor : anchors) {
+                    for (ObbDef d : partObbs) {
+                        obbs.add(resolvePartObb(e.getValue(), d, anchor, base));
+                    }
+                }
+            } else if (def != null) {
+                for (ObbDef d : def.obbs()) {
+                    if (d.joint() != null) {
+                        warnObbJointOnce("chassis-slot/" + base.id() + "/" + tag + "/" + d.joint(),
+                                "Ignoring obb 'bone':'" + d.joint() + "' on the chassis slot '" + tag
+                                + "' of '" + base.id() + "' - joints apply to PART obbs only (slot obbs are vehicle-local, with no bone anchor)");
+                    }
+                    obbs.add(ResolvedObb.plain(d.center(), d.size()));
+                }
+            }
+        }
         return new ResolvedVehicle(base, equipped, bindings, mass, health, reliability, tankSize,
                 maxLateralG, overcomingHeights, wheelRadius, phases, fuel, maxFuelConsumption,
                 turnRadiusMultiplier, lockTriggerRatio, lockMaxRatio, stability, maxSpeed, hasPhysics,
-                powertrain);
+                powertrain, List.copyOf(obbs));
     }
 
     // A new part (tag T, def D) conflicts if any already-equipped part's tag is in D.incompatible,

@@ -70,7 +70,12 @@ public record PartAppearance(
         // This PART's own `incompatible` list: tags it refuses to coexist with (e.g. an electric motor
         // against any forced-induction part). Distinct from the CHASSIS catalog's `incompatible`, which
         // is a rule about a SLOT rather than about a part. Empty = declares nothing.
-        List<String> incompatible) {
+        List<String> incompatible,
+        // This PART's own OBBs (entity collision + damage detection, see ObbDef). HIGHEST priority:
+        // when non-empty they replace the slot-level OBBs the chassis catalog declared for this tag
+        // (e.g. a turret's own hull beats the chassis's generic turret box). Empty = fall back to the
+        // slot's obbs, or to nothing.
+        List<ObbDef> obbs) {
 
     // Localized display name: resolved from the pack's per-part localization file
     // (<pack>/assets/<ns>/lang/part/<id>.json, {langCode: name}) for the current game language.

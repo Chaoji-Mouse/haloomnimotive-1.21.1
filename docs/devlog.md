@@ -2335,3 +2335,258 @@ V6（6200）与 L6（6000）红线相近，性格区分放在扭矩曲线上：*
 - 顺带修掉一个方向性问题：反向判定（是**对方**声明了本件）原来会把**本件自己的标签**报出来——悬停涡轮那行会显示"存在不兼容的配件：turbocharger"（等于报自己）。现在两个方向都报**对方的标签**，所以悬停涡轮显示"car engine"、悬停电动机显示"turbocharger"，各自说清是谁跟谁冲突。
 
 **验证**：`./gradlew build` 通过；两个语言只剩 `haloomnimotive.design.incompatible` 一个相关 key（`need_pair`/`no_pair` 已删除并通过 JSON 校验）。
+
+### 2026-09-28 — 开发路线图重写：落实 15 项开发序列
+
+**需求（用户）**：给出 15 项（含 7.5）开发计划，要求讨论并写入文档。原 `roadmap.md` 只规划到 S5、S6/S7 标为"待补充"、状态时间停在 2026-09-16，而这 15 项把视野延伸到固定翼 / VTOL、装甲对抗、涂装，**远超原路线图**，因此做结构性重写而非追加。
+
+**改动**：
+- `docs/roadmap.md` 重写。新结构：愿景（保留）→ 当前状态（时间更新到 2026-09-28，并补记 OBB 系统的未提交状态）→ **开发序列 1–15**（每项列出 目标 / 所属主线 / 前置依赖 / 现状与风险 / 状态）→ 阶段映射（保留 S0–S5 骨架并把序列项挂入，补全 S6–S8）→ **已确认决策** → **依赖提示** → **待决策项** → 历史待办 → 注记。
+- 15 项按性质归为 6 条主线：A. OBB 升格（1/2/3，7 亦挂此线）、B. 动力学泛化（6/8/9/10，含 5 的硬编码前置）、C. 武器泛化（11/12）、D. 载具级系统（13/14）、E. 表现层（4/7.5/15）、F. 伤害模型（7）。**归类不改变执行顺序**。
+- 写入的 4 条已确认决策：① 严格按作者给出的序列执行，物理抽象层不提前插入独立阶段；② 第 2 项中**移动碰撞继续使用原版碰撞盒、不做改动**，OBB 只承担方块损坏判定；③ 第 14 项「infinity 待命系统」= 母舰空投 / 撤离支援（世界级玩法系统）；④ 第 5 项「驾驶位炮塔操作逻辑」= 司机兼炮手（需新的控制语义与键位分配）。
+- 写入的现状事实（作为各项"起点与风险"）：OBB 姿态取自平滑后的 `visualPitch`/`visualRoll`（`VehicleWheelEntity.java:2745-2764`、`:2723`）、渲染侧另有 tick 间插值（`:3108`）→ 第 1 项的"判定姿态 vs 渲染姿态"风险；`updateObbState()` 两端每 tick 都跑（`:1779`/`:1800`）且内部做四轮射线；第 5 项的 m12 硬编码轴距常量（`:120-125`）与轮子固定 6 槽命名；`"wheel radius"` 的视觉常量 / 数据字段两个来源；`physics` 字段只在 `PackManager.java:1441` 比对一次、物理硬编码在 `updatePhysics()` 的 9 个私有方法里；`weapon[]` 只取第一项。
+- 写入 6 条**依赖提示**（气动、多武器挂点、燃料、可靠度后效、性能预算等）与 4 条**待决策项**（涂装路线、装甲 schema、UI 重做范围、声音方案）。依赖提示与待决策项均明确标注为**提示，不构成计划项、不改变序列**。
+- `docs/README.md` 导航表中 `roadmap.md` 一行的职责描述同步更新（改为概括"开发序列 + 阶段映射 + 已确认决策 + 依赖提示与待决策项"）。
+
+**写作边界（本次遵守的约定）**：文档的计划内容**只有作者列出的这 15 项**——不新增 / 不删除 / 不重排 / 不合并；讨论内容限于客观依赖事实、现状事实、作者已确认的决策三类；一切技术选型建议一律降级为"待决策项"并标注为提示。
+
+**验证**：
+- 通读核对：`roadmap.md` 的计划项与作者原始 15 项一一对应，编号与顺序一致，无新增 / 删除 / 重排 / 合并。
+- 交叉引用：`docs/README.md` 导航表与文末「按任务查」表均仍正确指向 roadmap；`docs/GUIDE.md` §12 文档地图中 roadmap 的描述（"S 阶段进度、待办、待决策"）与新内容不冲突。
+- 不与权威文档矛盾：`new-physics.md`（现行物理）、`powertrain.md`（自述唯一未完阶段为 m12 `engine efficiency`）的状态陈述未被推翻。
+- 术语沿用 docs 术语表用法（拓展包 / 内容包、配件 / part、底盘 / base、tag、ResolvedVehicle）与「S 阶段」体系，行文为中文。
+- ⚠️ **本次为纯文档改动，未改任何代码**；构建与游戏内表现不受影响，故未运行 `./gradlew build`。
+- ⚠️ **OBB 系统本身仍未提交**（工作树），且本轮未为 OBB 开发补写 devlog 条目——它属开发序列第 1 项的前置，待作者提交时补记。
+
+### 2026-09-28 — 炮塔 OBB 随炮塔/炮管旋转（开发序列第 1 项）
+
+**需求（用户）**：OBB 之前只随车体旋转，炮塔转到侧面时碰撞箱仍朝车头。作者已在三个炮塔配件 JSON 的 `obb` 条目里加了 `"bone":"turret"`，要求：`bone` 为 `turret` 时该箱处理**水平旋转**、为 `barrel` 时处理**竖直旋转**，关节连接方式为**车体 → turret → barrel**（barrel 继承炮塔 yaw）。
+
+**三项开工前确认（用户）**：
+1. `"turret"` / `"barrel"` 是**关节标识**，不是字面骨骼名。依据：`turret_gau` / `turret_roc` 的顶层骨实名并非 `turret`（只有 hmg 恰好叫 `turret`），字面查找会在三分之二配件上静默失效；关节语义与渲染侧 `TurretPartAnimation.applyAim`（yaw 转顶层骨、pitch 转顶层骨的 `barrel*` 直接子骨）一一对应。
+2. `barrel` 轴心的换算尺度用 **`base.modelScale()`（5/68）**，与 OBB 层其余所有框保持同一单位系（渲染对齐配件用的 `/16` 与此差 17.6%，未采用）。
+3. `bone` **仅在配件层生效**；底盘顶层与槽位 obb 是车体局部、无绑定骨锚点，写了会告警一次并忽略。
+
+**改动**：
+- `pack/model/ObbDef.java`：新增第三分量 `@Nullable String joint`（JSON 键 `"bone"`；内部名用 `joint` 以免与 `AttachmentDef.bone`「绑定骨」混淆，javadoc 写明两者层级与含义的区别）。
+- `pack/model/ResolvedObb.java`（**新增**）：resolved 载体 `(center, size, turretPivot, barrelPivot)` + 工厂 `plain` / `turretJoint` / `barrelJoint`。两个 pivot 为空/非空编码了"无关节 / 只 yaw / 先 pitch 再 yaw"三种状态。
+- `pack/model/ResolvedVehicle.java`：末位分量 `List<ObbDef>` → `List<ResolvedObb>`（**必须改**：原来 `resolve` 在把骨骼锚点烘进 `center` 时就丢弃了骨骼身份，实体侧无从分辨哪个框属于哪个关节）。
+- `pack/PackManager.java`：
+  - `parseObbs` 读第三个键 `"bone"`（trim，空串视作无关节）。
+  - 新增 `partBarrelOffset(ResourceLocation)` + 缓存 `PART_BARREL_OFFSET_CACHE`：读**配件** geo，取「第一个无 parent 的根骨 → 其第一个名字以 `barrel` 开头的**直接子骨**」（镜像 `TurretPartAnimation.findPitchBone`）两者**自身 pivot 之差**。
+  - 新增 `resolvePartObb` 与一次性告警 `warnObbJointOnce`（键 `OBB_JOINT_WARNED`）。
+  - `resolve` 的 OBB 合成块改为产出 `List<ResolvedObb>`；底盘顶层/槽位带 `joint` 时告警并保持原样。
+- `entity/OrientedBox.java`：新增 `of(ResolvedObb, origin, yaw, pitch, roll, turretYaw, barrelPitch)` 重载；把原 `of` 拆成"**先在车体局部系做关节旋转** → 再走既有 `Ry(180−yaw)·Rx(pitch)·Rz(roll)` + x/z 镜像链路"两段，杆箱的 `center` 与三个局部轴一起转；无关节时逐字走原路径（既有包零变化）。新增 `rotX`/`rotY`（与 `VehicleWheelEntity` 的同名私有方法等价）。
+- `entity/VehicleWheelEntity.java`：`updateObbState()` 的 `defs` 改 `List<ResolvedObb>`，并把关节角传入新重载；更新字段处过时注释。
+- `HaloOmniMotiveClient.java`：F3+B 线框改用同一重载，关节角用**渲染插值值**（`getTurretYaw/getBarrelPitch(partialTick)`）使线框贴合模型。
+- `docs/m12datasample.md`：OBB 规范段补 `obb[i].bone` 键、两个取值、与槽位 `bone` 的命名区别、层级语义、barrel 轴心取法与降级规则；**删掉**原"本轮炮塔 OBB 不随炮塔自身转动…后续版本再接入"的注记。
+
+**两处关键设计决定（踩点记录）**：
+
+1. **barrel 轴心必须用"骨骼自身 pivot 之差"，不能用 `accumulatePivot` 的父链累加**。GeckoLib 的骨 pivot 是**模型空间绝对坐标**，骨旋转矩阵形如 `T(P_own)·R·T(−P_own)`（父变换在外层），`VehiclePartLayer` 再用 `translate((baseBonePivot − partRootPivot)/16)` 把配件根对齐到挂点。因此刚性附在炮管上的点映射为 `P_base + Ry(yaw)·(P_barrel + Rx(pitch)·(q − P_barrel) − P_root)`，barrel 轴心相对配件根 = `P_barrel_own − P_root_own`（hmg 为 `[0, 18.20797, −16]`）；用父链累加会多算根 pivot，错成 `[0, 21.79203, −16]`。这也是没有复用 `parseBonePivots` 的原因之一（它只返回 `name → 累加值`、不带父子关系，答不了"根骨的第一个 `barrel*` 直接子骨"）。
+2. **关节角必须读同步的 `entityData`，不能读 `curTurretYaw`/`curBarrelPitch`**。后两者只在 `updateVisualState()`（`VehicleWheelEntity.java:2579-2582`）里赋值，而该方法**只在客户端分支**调用（`:1775`）→ 服务端恒为 0，读它会导致"服务端判定箱不动、客户端线框在转"的静默分歧。`entityData` 两端都持有本 tick 值（服务端在 `updateTurretState` 之后、`updateObbState` 之前读到本 tick 值）。
+3. **符号推导**：模型系 → 车体系是 `M = diag(−1,1,−1) = Ry(180)`；`Ry` 与 `M` 可交换，但 `M·Rx(t)·M = Rx(−t)`。所以车体系下 yaw 仍为 `−turretYaw`（不变）、pitch 翻号为 `+barrelPitch`，顺序仍是先 pitch 后 yaw。该组符号与已在游戏里调过的相机常量 `MUZZLE_YAW_SIGN = −1` / `MUZZLE_PITCH_SIGN = +1` 一致（后者作用的 `turretLocalPoint` 注释明说结果就是"vehicle-local orientation"）——**不要为了对齐去改这些常量**。
+
+**降级与边界**：未知 `bone` 值 → 只随车体 + 一次性告警；`"barrel"` 但配件模型读不到/无根骨/无 `barrel*` 直接子骨 → 降级为只随炮塔回转 + 一次性告警；底盘顶层/槽位带 `joint` → 忽略 + 告警；未绑定骨的配件 → 轴心为实体原点（与既有 `boneAnchors` 对未绑定配件的行为一致）。多炮塔：`updateTurretState` 目前只发布**单个** `TURRET_YAW`/`BARREL_PITCH`（代码 `break; // multiple turrets later`），故装两个炮塔时两个箱会同角旋转——这是**既有的渲染限制**，本项未改，已在代码注释中写明。
+
+**验证**：
+- `./gradlew build` **BUILD SUCCESSFUL**（compileJava 与 build 均通过）。
+- ⚠️ **未在游戏内验证**。原因与必读提示：运行时包在 `run/config/haloomnimotive/packs/default_vehicle/` 是陈旧副本（不含新 `bone` 键），而 `loadPack` 磁盘优先 → 测试前须删掉该目录，或确认启动日志出现 `Bundled pack 'default_vehicle' synced N new file(s)`，并 grep 磁盘副本确认有 `"bone"`，否则关节不生效且无任何报错。
+- ⚠️ **现有炮塔 obb 无法目视验证 yaw**：`position [0,0,0]` + `size [1.5,2,1.5]` 在 x/z 上各向同性，90° 回转映射 x↔z 而尺寸相同 → 视觉上完全看不出旋转。要目视确认须**临时**把尺寸改成非各向同性（如 `[1.5,2,1.0]`）或临时加一条长条框 `{"position":[0,0,2.0],"size":[0.3,0.3,3.0],"bone":"barrel"}`，验证后还原、不提交。
+- 待做的游戏内检查：① 坐炮手位瞄准，yaw 侧转/俯仰时框跟随（长条框可一眼看出符号是否反）；② 同一几何换 `"bone":"turret"` 必须只 yaw 不 pitch；③ **服务端权威**：`runServer` + 另一客户端确认第三方看到的框与服务端命中判定一致（验证读的是 `entityData` 而非 `curTurretYaw`）；④ 回归：轮胎（无 `bone`、4 锚点）与 m12 底盘壳的框与改动前一致。
+
+**范围外发现（本轮**未改**，待作者定夺）**：
+1. `entity/OrientedBox.java` 的 `enclosing()` 中 `ez` 一行写的是 `Math.abs(this.ay.z) * this.half.z`，按 `ex`/`ey` 两行的同构写法应为 `this.half.y`——宽相 AABB 因此少膨胀，影响 `collideEntitiesWithObbs` 的实体查询范围。既有缺陷。
+2. `PackManager.accumulatePivot` 的父链累加对"带非零 pivot 祖先"的骨会多算（例如 `m12.geo.json` 的 `bone`，父 `extra_gas`）。目前不发作只因没有绑定骨带非零 pivot 祖先。
+
+### 2026-09-28 — 方块损坏判定移到 OBB（开发序列第 2 项）
+
+**需求（用户）**：把"碰撞导致方块损坏"的判定从原版碰撞盒移到 OBB 上，让车头保险杠/炮塔/轮子按真实外形撞碎方块。
+
+**开工前确认（用户）**：
+1. **触发时机 = OBB 接触即触发**：不要求原版碰撞盒先被挡住，只要 OBB 与方块重叠且速度够就破坏。
+2. **参与范围 = 全部已解析 OBB**（底盘壳 + 轮胎 + 保险杠 + 油箱 + 炮塔 + 炮管）。
+3. **不可破坏方块只跳过它自己**，不中止整次撞击（原实现是"任一不可破坏则整次中止"，留下一堵真墙）。
+4. 追加确认：**没写 `obb` 的载具就是不能撞碎方块**（接受这处功能回退）；**`breakOverheadForClimb` 一并改成 OBB**。
+
+**改动**（全部在 `VehicleWheelEntity`，另有文档）：
+- 抽出 `buildObbs(yaw, pitch, roll)`：由 `updateObbState` 与破坏扫掠共用。破坏扫掠在 tick 中段运行，必须用**当前 yaw** 重建盒子，不能复用上一 tick 末的 `worldObbs`。
+- 新增 `smashBlocksWithObbs(Vec3 sweep, boolean climbBand)` 替换 `tryBreakObstacle`：对每个 OBB 做**扫掠外壳**测试并破坏穿过的可破方块。
+- 新增 `collectSwept(box, sweep, limit, out)`（单个外壳的扫掠收集，返回"是否遇到实心方块"）与 `sweptCandidate(box, sweep)`（宽相 AABB）。
+- `collectBreakable` 的返回值语义由"能否破坏（否则中止）"改为"该格是否实心"，不可破坏/过硬只跳过。
+- 调用点：**`move()` 之前**主动调用 `smashBlocksWithObbs(h, true)`（先清路再移动，车才不会被"即将被自己撞碎的方块"挡住）；**向上顶到天花板**那次改为 `smashBlocksWithObbs(new Vec3(h.x, CEILING_SMASH_SWEEP, h.z), false)`（屋顶方块只有 move 之后才知道）。
+- **删除 `breakOverheadForClimb`**，其逻辑并入同一 pass 的"爬坡带"（车顶上方一层，沿同一路径扫掠，仅当该层确实有实心方块时才清，避免啃掉车只是从底下开过的天花板）。
+- 碰撞分支相应简化：OBB pass 已先跑，所以此处仍发生碰撞 = 障碍**活下来了**（不可破坏/当前速度过硬/不在任何外壳内）→ 照旧贴墙 + 火花 + 碰撞伤害；`smashed` 现在只在"向上顶"那一路可能为 true，用于清掉贴墙状态并跳过一次火花。
+- 新常量：`CEILING_SMASH_SWEEP = 0.2`、`ROOF_BAND_SWEEP = 1.0`、`SWEEP_EPS = 0.05`（**只在水平面膨胀**）。
+- `docs/m12datasample.md` 的 OBB 规范段：把"不参与方块碰撞"改为"不参与移动解算"并列出三项职责，补撞碎方块的规则、爬坡带、以及"无 obb = 不能撞碎"与"外壳比原版盒大导致擦身也会破坏"两条注意事项。
+
+**关键设计决定与踩点**：
+
+1. **扫掠测试用精确解，而不是近似**。扫掠 OBB 与方块求交 = 把方块沿反方向扫掠后与 OBB 求交；方块是 AABB，沿位移扫掠后仍是 AABB（凸体沿线段并集 = Minkowski 和），所以可以直接用现成的 `OrientedBox.pushOutAabb(块 AABB.expandTowards(sweep))` 做 SAT ——**复用已有代码且精确**。原 AABB 版的 `expandTowards` 对 AABB 是精确的，但对 OBB 会漏（高速穿透）。
+2. **`SWEEP_EPS` 只在水平面膨胀**。车体有地形/加减速倾斜时，外壳一角会探到轮胎平面以下；若全向膨胀，只是擦到的地面方块也会被扫进来，把车底下的雪/玻璃之类极软方块刮掉。
+3. **宽相不用 `OrientedBox.enclosing()`**，改由 8 个角点算包围盒——`enclosing()` 的 z 项有已知缺陷（`ay` 的系数写成了 `half.z` 而非 `half.y`），车体倾斜时会少算，导致**漏掉候选方块**。该缺陷本身仍**未修**（见上一轮"范围外发现"）。
+4. **两个扫掠必须合并成"一个目标集、一次扣速"**。爬坡带与车体扫掠的区域必然重叠，而客户端**不真正移除方块**（破坏是服务端权威），若分成两个独立 pass，客户端第二个 pass 会再次收集同一批方块并**二次扣速** → 客户端与服务端速度分歧。所以爬坡带收集进自己的临时表、用一个"该层是否为实心"的守卫决定是否并入。
+5. **无 obb = 无损坏判定**（作者已确认接受）：`buildObbs` 返回空即 `smashBlocksWithObbs` 直接返回 false。旧实现用原版盒做破坏，所以对未写 obb 的载具这是一处功能回退，已写进 `m12datasample.md`。
+
+**已知的行为变化（由"OBB 接触即触发 + 全部 OBB"直接推出，非缺陷）**：m12 车体外壳 `3×2.5×5` 比原版盒 `2×2.2` 大，且触发不再要求先被挡住，因此**与方块擦身而过时外壳覆盖到的方块也会被破坏**：高速（≥30 km/h）穿过树林会削掉**车体两侧**的树干、压过雪/玻璃等极软方块会破坏它们。土地/草/沙/砾石的硬度（0.5~0.6）高于当前上限 0.4，**不受影响**，所以正常越野不会啃地形。
+
+**验证**：
+- `./gradlew build` **BUILD SUCCESSFUL**（compileJava 反复通过，末次 `UP-TO-DATE` 确认最新源码已编译）。
+- ⚠️ **未在游戏内验证**。待做的游戏内检查：① 开车撞玻璃/雪：外壳先于原版盒接触时就应破坏；② 撞石头：因硬度 1.5 > 0.4，应**停住**（贴墙滑行 + 火花 + 血量损失），与旧行为一致；③ 撞树：≥30 km/h 应削掉车体两侧树干（若认为过宽需回退"全部 OBB"或限制为车头前方）；④ 撞基岩：应完全被挡住（跳过它自己、其余可破方块仍会碎）；⑤ 爬坡：3 格墙顶被清掉后可爬上去；⑥ 无 obb 的载具确认完全不能撞碎方块；⑦ 多人：`runServer` + 第二客户端，确认司机端与服务端位置/速度不出现可见回弹。
+- ⚠️ 运行时包若为陈旧副本，`obb` 数据不会加载——但本次没有新增数据键，此项只影响上一轮（炮塔关节）。
+- ⚠️ 客户端预测时序：破坏在服务端 `move()` 之前把方块清掉，而客户端此刻世界里该方块仍在 → 被撞碎的那一 tick 两端位置可能差一格，随服务端方块更新包收敛。这与旧实现的量级相同（只是相位从"move 之后"移到"move 之前"），但**值得在多人下实测确认**。
+
+**未做（明确不在本次范围）**：移动碰撞仍走原版竖直碰撞盒（作者已确认）；`docs/roadmap.md` 中开发序列第 1、2 项的状态仍标"未开始"（未同步）；`OrientedBox.enclosing()` 的缺陷与 `PackManager.accumulatePivot` 的父链多算仍未修。
+
+### 2026-09-28 — OBB 碰撞对生物造成碾压伤害（开发序列第 3 项）
+
+**需求（用户）**：落实 OBB 碰撞对生物造成伤害，曲线为 **50 km/h → 1 点、100 km/h → 20 点**。
+
+**开工前确认（用户）**：
+1. **曲线形状 = 线性分段**：`d = 1 + 19×(v−50)/50`，即每 km/h 涨 0.38 点；**50 km/h 以下无伤害**（60→4.8、75→10.5）。
+2. **超过 100 km/h 继续沿同一曲线增长**（150 → 39 点），不封顶。
+3. **用原版 `hurt()` 结算**（自带 20 tick 无敌帧，受护甲/抗性减免），不自建冷却、不无视护甲。
+
+**沿用既有前提（未额外询问）**：伤害对象沿用 `collideEntitiesWithObbs` 现成的谓词——**含玩家**，排除投射物 / 其它载具 / 自己的乘客 / 旁观 / 已死亡。伤害来源按项目既有模式（对标 `large_caliber_bullet`）新建数据驱动伤害类型。
+
+**改动**：
+- `HaloOmniMotive`：新增 `VEHICLE_CRUSH_DAMAGE` ResourceKey（`haloomnimotive:vehicle_crush`）。
+- 新增 `data/haloomnimotive/damage_type/vehicle_crush.json`（`message_id`/`scaling: when_caused_by_living_non_player`/`exhaustion: 0.1`/`effects: hurt`，与子弹那份同构）。
+- `lang/en_us.json` + `lang/zh_cn.json`：`death.attack.vehicle_crush` 与 `.player` 两个 key（"被载具碾碎" / "被 %2$s 碾碎"）。
+- `VehicleWheelEntity`：
+  - 新常量 `CRUSH_SPEED_MIN_KMH = 50.0`、`CRUSH_DAMAGE_AT_MIN_KMH = 1.0`、`CRUSH_DAMAGE_PER_KMH = (20−1)/(100−50)`。
+  - 新增 `crushEntity(Entity)`：服务端、仅对 `LivingEntity`、车速低于阈值直接返回，否则 `living.hurt(source, damage)`，`source` 的 direct = 本载具、causing = `getControllingPassenger()`（有司机时击杀归司机）。
+  - `pushEntityOutOfObbs` 由 `void` 改为**返回 boolean**（是否"真正重叠"——即使因为会顶进地形而放弃推动也返回 true）。
+  - `collideEntitiesWithObbs` 中改为 `if (this.pushEntityOutOfObbs(e)) this.crushEntity(e);`，并把类的该段注释从"两个行为"改为"三个行为"。
+- `docs/m12datasample.md` 的 OBB 规范段：把"推出实体"那条扩写为"推出 + 碾压伤害"，写入曲线、阈值、无敌帧限流、护甲生效、只在真正重叠时结算、**站在车顶的生物不受伤**、仅服务端、击杀归司机，以及"曲线是 Java 常量、不在包数据里"。
+
+**关键设计决定**：
+1. **用原版 `hurt()` 而不是直接扣血**：一是目标的 20 tick 无敌帧天然把"一直顶着生物开"限流为约每秒一次，无需自建冷却表；二是护甲/抗性按原版规则生效；三是原版在无敌帧窗口内对**更高**的伤害会补差值——所以加速顶上生物时每一次伤害增长都会落地，手感是连续的而不是每秒一跳。
+2. **只在"真正重叠"时结算**：宽相 AABB 有意松弛 0.5 格（`broad.inflate(0.5)`），若在宽相范围内就结算，会让还没碰到车壳的生物凭空掉血。为此把 `pushEntityOutOfObbs` 的返回值用作"是否重叠"的判据（`pushOutAabb` 为 null 即不重叠）。
+3. **站在车顶的生物不受伤**：`standOnObbs` 命中即 `continue`，碾压结算挂在推出那一路。被载在车顶不等于被碾——而且从实机路径看，**正面撞上去的生物走的是推出而非站立**（它的脚在车壳竖直范围内，`standOnObbs` 会跳过"探针起点已在盒内"的情形），所以这个划分不会漏掉真正被撞的目标。
+4. **车速取 `this.speed`**：该字段在所有赋值点都是 `sqrt` 或 `Math.max(0,…)`，**恒非负**（倒车由 `reversing` 标志 + `velocityYaw` 方向表示），所以倒车碾压同样按速度生效，无需取绝对值。
+
+**验证**：
+- `./gradlew build` **BUILD SUCCESSFUL**。
+- ⚠️ **未在游戏内验证**。待做的游戏内检查：① 100 km/h 撞生物应掉 20 点、50 km/h 附近掉 1 点、40 km/h 不掉血；② 驾车顶着生物不放，应约每秒结算一次（无敌帧），加速时伤害递增应连续落地；③ 生物走进**停放**的载具不应掉血（速度 0）；④ 站在车顶的生物（先跳上车顶再开）不应掉血；⑤ 穿全套护甲的玩家被撞，掉血应明显少于裸装；⑥ 无司机（溜车）撞死生物不应把击杀算给任何人；⑦ 多人下服务端与各客户端表现一致（伤害只在服务端结算）。
+
+**未做（明确不在本次范围）**：撞到生物时载具自身掉血/掉速（用户未提）；对其它的**载具**造成伤害（属第 7 项"模块化甲弹对抗"）；`docs/roadmap.md` 中开发序列第 1~3 项的状态仍标"未开始"（未同步）。
+
+### 2026-09-28 — 撞击击退：被撞生物获得与撞击速度相同的击退
+
+**需求（用户）**：被撞击的生物应该受到**和撞击速度相同大小相同方向**的击退。
+
+**开工前确认（用户）**：
+1. **严格 1:1，无阈值无上限**：任何速度都生效（低速轻碰也会把生物弹开，只是幅度小）。
+2. **水平 1:1 + 小幅上抛**。
+3. **用原版 `knockback()`**（受击退抗性影响）。
+
+**从 MC 源码核实公式（关键，先查再写）**：本项目所用版本的源码在 `build/moddev/artifacts/neoforge-21.1.248-sources.jar`，`LivingEntity.knockback(double strength, double x, double z)` 实为：
+
+```java
+// 先触发可取消的 NeoForge LivingKnockBackEvent（可改 strength/x/z）
+strength *= 1.0 - this.getAttributeValue(Attributes.KNOCKBACK_RESISTANCE);
+if (strength > 0) {
+    this.hasImpulse = true;
+    Vec3 v = this.getDeltaMovement();
+    while (x*x + z*z < 1.0E-5F) { x = 随机; z = 随机; }        // 方向退化时随机化
+    Vec3 imp = new Vec3(x, 0.0, z).normalize().scale(strength);
+    this.setDeltaMovement(v.x/2 - imp.x,
+                          this.onGround() ? Math.min(0.4, v.y/2 + strength) : v.y,
+                          v.z/2 - imp.z);
+}
+```
+
+三点从源码得出的事实决定了实现方式：**推的方向是 `−normalize(x,z)`**；**目标现有速度会先被减半**；**上抛仅在地面时给，且封顶 0.4**。
+
+**改动**（`VehicleWheelEntity`）：
+- 新增 `knockbackFromImpact(Entity)`：服务端 + 仅 `LivingEntity`；方向取**运动方向** `velocityYaw`（`vx = −speed·sin(yaw)`、`vz = speed·cos(yaw)`，与 `clampVelocityToWall` 同一套约定），**不是**车头朝向 `getYRot()`（漂移时两者不同）；速度极小时直接返回。
+- 实现严格 1:1 的手法：**先把目标速度清零**（`living.setDeltaMovement(Vec3.ZERO)`），再 `living.knockback(this.speed, -vx, -vz)`。代入公式即 `0/2 − normalize(−vx,−vz)·speed = (vx, vz)`——**精确等于载具的速度矢量**，同时 `strength` 仍会被乘 `(1 − 击退抗性)`，所以"受抗性"这一选择也保留。
+- 调用点：与碾压伤害同一个"**真正重叠**"分支（`if (this.pushEntityOutOfObbs(e))`）。击退**无速度阈值**，伤害另有 50 km/h 阈值，所以两者在同一分支里各判各的。
+- 类的行为注释由"两个行为"改为"三个行为"，`collideEntitiesWithObbs` 的 CRUSH 条同时写明伤害与击退。
+- `docs/m12datasample.md` 的 OBB 规范段同步：推出那条扩写为"推出 + 碾压伤害 + 击退"，写入 1:1 语义、方向取运动方向、无阈值、受抗性、上抛来自原版 0.4 上限、目标速度先清零、以及"两者都仅服务端、站车顶都不生效"。
+
+**关键设计决定**：
+1. **必须清零目标速度才能叫"1:1"**。原版会把现有速度减半再加冲量，若不清零，结果就是"目标原速的一半 + 车速"，既不是 1:1 也不可预期。清零后才是纯粹的"把载具的速度矢量交给目标"。
+2. **上抛事实上几乎不可见**：地面时原版给 `min(0.4, strength)` = 0.4 m/s，按 v²/2g 只有约 0.8 cm 抬升，所以效果是**接近贴地平飞 + 落地后滑行**，不是抛物线。这是"小幅上抛"选项的字面结果，已如实记录；若想要明显的抛物线（并由此产生落地摔落伤害），需要显式加大垂直分量——一行的事。
+3. **仅服务端**：冲量很大（100 km/h = 27.8 m/s，原版击退通常 0.4~1 m/s 量级），而生物是服务端权威；客户端自行猜测会出现"先飞出去再被拉回"。速度能到客户端是靠 `knockback()` 内部设 `hasImpulse = true`（注意 `Entity.setDeltaMovement` 自身**不设**该标志，所以顺序必须是"先 setDeltaMovement(ZERO) 再 knockback"）。
+4. **复用原版 `knockback()` 而非直接设速度**：拿到击退抗性减免与 `LivingKnockBackEvent`（其它模组可取消/改写），代价是需要上面那步清零来抵消它的减半行为。
+
+**顺带发现（本轮未改，供作者定夺）**：`LargeCaliberBulletEntity` 第 ~352 行 `living.knockback(0.6, dir.x, dir.z)` 传的是**子弹飞行方向**，而按上面公式推的方向是 `−normalize(x,z)` → 实际把目标推向**射手方向**，与该处注释"away from the shot"相反。疑似既有符号 bug。本次只实现载具碾压击退，未触及该文件。
+
+**验证**：
+- `./gradlew build` **BUILD SUCCESSFUL**。
+- ⚠️ **未在游戏内验证**。待做的游戏内检查：① 高速撞生物，生物应沿**车头前进方向**飞出（漂移状态下应沿**运动方向**、而非车头朝向）；② 击退速度应与车速目测一致（100 km/h ≈ 27.8 m/s，会飞/滑很远）；③ 给生物加击退抗性（或对带抗性的生物）确认幅度被减免；④ 低速（如 10 km/h）轻碰也应把生物弹开一小段（无阈值）；⑤ 生物整体表现为**贴地平飞 + 滑行**而非抛物线（原版 0.4 上抛上限所致）——若不符合预期需显式加大垂直分量；⑥ 多人下确认生物在客户端也是被"发射"出去而不是先飞后回弹（验证仅服务端结算 + hasImpulse 同步是否够快）。
+- ⚠️ **潜在风险**：27.8 m/s 的水平速度会把生物甩进方块/墙里或挤出世界边缘外的地形，且滑行距离可能很远；因不产生抬升，不会有摔落伤害兜底。若实际表现过于夸张，可按"设上限"或"缩放系数"回调。
+
+**未做（明确不在本次范围）**：击退幅度上限/缩放（用户选了无上限）；显式加大上抛（用户选了"小幅"）；把击退也施加给**玩家以外的非生物实体**（用户说的是"生物"）；载具撞生物时自身掉血/掉速。
+
+### 修正（同一天）：击退强度错了 20 倍 —— m/s 与 格/tick 单位混淆
+
+**反馈（用户）**：击退效果太强了。
+
+**根因**：`VehicleWheelEntity.speed` 的单位是 **m/s**（证据：`horizontalDisplacement()` 用的是 `this.speed * DT`，`DT = 1.0/20.0` 秒/tick，且 `maxSpeed` 来自 `powertrain.topSpeedMs()`、HUD 用 `speed*3.6` 显示 km/h）；而 MC 的 `LivingEntity.knockback(strength, …)` 与 `setDeltaMovement` 的单位是**格/tick**。上一轮把 `this.speed` 直接当 strength 传入，等于强了 **20 倍**：100 km/h 本应是 `27.78 × DT = 1.389` 格/tick（地面推开约 **3 格**），实际给了 27.78 格/tick（约 61 格）。
+
+**改动**（`VehicleWheelEntity.knockbackFromImpact`）：
+- 强度改为 `this.speed * DT`，与 `horizontalDisplacement` 用同一个换算；`x/z` 只提供方向（`knockback()` 内部会 normalize），所以传单位方向 `(-dirX, -dirZ)` 即可，去掉了原先为了算方向而乘 `this.speed` 的 `vx/vz`。
+- 空转判断简化成 `this.speed < 0.01`（m/s）。
+- 注释补上 UNITS 段，明确"`this.speed` 是 m/s、`knockback` 的 strength 与 `setDeltaMovement` 是格/tick，直接用 m/s 会强 20 倍"，避免以后再踩。
+- `docs/m12datasample.md` 的击退条目同步写入单位换算与实测推距（100 km/h：地面约 3 格、空中约 15 格）。
+
+**换算后的实际量级**（供调参参考）：50 km/h → 1.53 格；20 km/h → 0.61 格；10 km/h → 0.31 格（地面目标，含摩擦 0.546/tick 的衰减）。空中目标的阻力只有 0.91/tick，同样速度会飞约 5 倍远。
+
+**保留的取舍**：目标速度仍先清零（否则原版 knockback 会把它减半，就不是 1:1）。单位修正后这个取舍的副作用更明显了：低速（如 10 km/h → 0.31 格/tick ≈ 6 m/s 当量）轻碰时，会把正在跑的生物自身动量（约 0.23 格/tick）一并覆盖成载具方向的推力，表现为"被轻轻蹭到就被按着走"。若认为这个手感不对，两个一行级的选项：不清零（放弃严格 1:1，改为"目标原速一半 + 载具速度"）、或给低速段加阈值。
+
+**验证**：`./gradlew build` **BUILD SUCCESSFUL**。⚠️ **未在游戏内验证**。待确认：100 km/h 撞生物应被推开约 3 格（而非上一版那种夸张的飞出场外）；20 km/h 只有约半格；空中被撞的生物会飞得明显更远。
+
+### 修正（同一天）：击退改回纯原版 `knockback()`，去掉清零
+
+**反馈（用户）**：不清零更自然（"目标原速一半 + 载具速度"）；清零会让生物被黏在车上；**尽量使用原版击退**。
+
+**改动**（`VehicleWheelEntity.knockbackFromImpact`）：删掉 `living.setDeltaMovement(Vec3.ZERO)`，直接 `living.knockback(this.speed * DT, -dirX, -dirZ)`——不再覆盖目标自身当前的运动。注释同步更新，并把"门面理由"写清：符号沿用原版对投射物的约定、UNITS 说明（m/s vs 格/tick）、以及只有 `knockback()`（而非 `Entity.setDeltaMovement`）会设 `hasImpulse`。
+
+**⚠️ 但要如实说明：清零并不是"黏在车上"的原因。** 代入核实过的公式 `final = 现有速度/2 − normalize(x,z)×strength`：
+
+| 情形 | 结果 |
+| --- | --- |
+| 上一版（清零） | `final = d̂ × s` |
+| 本版（不清零）且目标原本**静止** | `final = 0/2 + d̂ × s = d̂ × s` —— **与清零完全相同** |
+| 本版且目标原本在动 | `final = 目标原速/2 + d̂ × s`（更自然，这部分确实变好了） |
+
+也就是说：**对站立目标，改与不改结果一样**。真正的原因是 `s = 车速 × DT` **恰好等于载具自己的每 tick 位移**——目标于是与载具同步移动，被推出车壳后立刻又被追上，反复重新接触，表现为"被推着走/黏一下"。
+
+要让被撞目标真的甩开，必须让冲量**大于**载具位移。最原版的做法是叠加**原版自己用的那个固定冲量**：`strength = 车速 × DT + 0.4` —— 100 km/h 时 1.79 格/tick，比载具位移多 0.4，足以拉开；低速时则由 0.4 主导，正好回到"原版被打一下"的手感。**此改动本轮未做**（会增大冲量，而作者此前对强度敏感），等确认。
+
+**顺带确认**：原版对投射物的约定是 `LivingEntity.hurt` 里 `d0 = -projectile.calculateHorizontalHurtKnockbackDirection(...)`，即传**取反的飞行方向**——与本实现的符号一致。这再次印证 `LargeCaliberBulletEntity` 那处传正号（`living.knockback(0.6, dir.x, dir.z)`）是反的（会把目标推向射手方向）。
+
+**验证**：`./gradlew build` **BUILD SUCCESSFUL**。⚠️ **未在游戏内验证**。待确认：① 静止生物被撞后是否仍表现为"被推着走"（按上表分析**会**，需靠 +0.4 那类额外冲量解决）；② 正在奔跑的生物被撞，应保留其一半原速并与载具方向叠加，手感比上一版自然。
+
+### 调整（同一天）：击退冲量 ×1.5 —— 一个系数同时解决"太黏"与"要撞飞"
+
+**需求（用户）**：将推力改为原本的 1.5 倍，要有被撞飞的感觉。
+
+**改动**：新增常量 `IMPACT_KNOCKBACK_SCALE = 1.5`，冲量改为 `this.speed * DT * IMPACT_KNOCKBACK_SCALE`。仍走纯原版 `knockback()`（不清零、受击退抗性、可被 LivingKnockBackEvent 取消）。
+
+**为什么 1.5 这个值正好**：上一轮已经证明"黏车"的成因**不是清零**，而是冲量恰好等于载具自己的每 tick 位移（目标与载具同步移动 → 被推出车壳后又被追上 → 反复接触）。所以：
+
+| 系数 | 冲量与载具位移的关系 | 结果 |
+| --- | --- | --- |
+| 1.0 | 相等 | 站立目标与载具同步 → "被推着走" |
+| **1.5** | **每次多 50%** | **任何速度下都会甩开 → "被撞飞"** |
+
+也就是说乘 1.5 不只是"更用力"，而是**把黏车问题一并消除**——不再需要上一轮提议的"叠加固定 0.4"那种额外项。低速段同样成立（10 km/h 时冲量 0.21 格/tick，仍比载具的 0.14 快 50%）。
+
+**换算后的量级**（地面目标，含 0.546/tick 摩擦衰减）：
+
+| 车速 | 冲量 (格/tick) | 推开距离 |
+| --- | --- | --- |
+| 100 km/h | 2.08 | **约 4.6 格** |
+| 50 km/h | 1.04 | 约 2.3 格 |
+| 20 km/h | 0.42 | 约 0.9 格 |
+| 10 km/h | 0.21 | 约 0.5 格 |
+
+空中目标的阻力只有 0.91/tick，同样速度飞约 5 倍远（100 km/h ≈ **23 格**）。系数在 Java 常量里，随时可再调。
+
+**未改（可能仍是"撞飞"感的缺口）**：上抛仍是原版**地面 0.4 格/tick 的上限**（≈0.8 cm 抬升，几乎不可见），所以目前的表现是**强力贴地平飞 + 长距离滑行**，不是抛物线滞空。若"撞飞"指的是要有**滞空弧线**，需要显式加大垂直分量（原版 `knockback()` 会把地面目标的上抛压到 0.4，只靠它做不到）——等确认。
+
+**验证**：`./gradlew build` **BUILD SUCCESSFUL**。⚠️ **未在游戏内验证**。待确认：① 100 km/h 撞生物应被推开约 4~5 格且**不再贴着车走**；② 20 km/h 轻碰约 1 格；③ 生物是否只是"贴地平飞"，需不需要滞空弧线。

@@ -18,7 +18,7 @@
 | [m12datasample.md](m12datasample.md) | **底盘数据规范**：底盘字段、附件槽位表、座位与外观 | 写底盘 JSON 时（**必读**） |
 | [m12-animation.md](m12-animation.md) | 动画：GeckoLib 骨骼 / 动画名约定 / 轮子与炮塔动画驱动 | 做模型动画时 |
 | [physics.md](physics.md) | **已归档**：M12 早期驾驶物理（S1-2 版，仅作历史参考） | 回溯旧实现时 |
-| [roadmap.md](roadmap.md) | 开发阶段：追溯阶段 S0–S5、繁荣阶段 S6+、待办与待决策 | 规划进度时 |
+| [roadmap.md](roadmap.md) | **开发序列**（当前 15 项，含每项目标 / 前置依赖 / 现状与风险）、阶段映射（追溯阶段 S0–S5、繁荣阶段 S6+）、已确认决策、依赖提示与待决策项 | 规划进度时 |
 | [design.md](design.md) | 规范：命名、代码分层、注册、包格式约定、翻译键 | 写代码时 |
 | [dev-guide.md](dev-guide.md) | 开发指南：环境、构建运行、网络 / 代理问题解决记录 | 环境搭建时 |
 | [devlog.md](devlog.md) | 开发日志：按时间记录每一步开发过程 | 回溯开发时 |

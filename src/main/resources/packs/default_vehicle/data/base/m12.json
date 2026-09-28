@@ -12,7 +12,7 @@
   "tank size": 1000,
   "engine efficiency":1,
   "obb":[
-    {"position":[0,0,0],"size":[3.0,2.5,5.0]}
+    {"position":[0,1.25,0],"size":[3.0,2.5,5.0]}
   ],
   "attachments": {
     "medium wheel":{
@@ -47,7 +47,7 @@
       ],
       "nonessential":true,
       "obb":[
-        {"position":[0,1,-2],"size":[3,1,2]}
+        {"position":[0,2,-2],"size":[3,2,2]}
       ]
     },
     "car engine":{
@@ -75,7 +75,7 @@
       "visibility":false,
       "nonessential":true,
       "obb":[
-        {"position":[0,1,-3],"size":[2,0.5,0.3]}
+        {"position":[0,1.5,-3],"size":[2,0.5,0.3]}
       ]
     },
     "front bumper":{
@@ -84,7 +84,7 @@
       "visibility":true,
       "nonessential":true,
       "obb":[
-        {"position":[0,0.7,2],"size":[2,0.5,0.5]}
+        {"position":[0,1,2.5],"size":[2,0.5,0.5]}
       ]
     },
     "rear bumper":{
@@ -93,7 +93,7 @@
       "visibility":true,
       "nonessential":true,
       "obb":[
-        {"position":[0,0.7,-3],"size":[3,0.5,0.5]}
+        {"position":[0,1,-3],"size":[3,0.5,0.5]}
       ]
     },
     "tail wing":{

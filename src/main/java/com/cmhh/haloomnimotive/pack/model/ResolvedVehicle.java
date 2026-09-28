@@ -36,5 +36,12 @@ public record ResolvedVehicle(
         // The assembled drivetrain (engine curve x gearbox x turbo x chassis efficiency), or null when
         // the vehicle has no engine+gearbox pair - then the legacy accelerationPhases curve is used and
         // everything below behaves exactly as before (see docs/powertrain.md §5.1).
-        @Nullable Powertrain powertrain) {
+        @Nullable Powertrain powertrain,
+        // The final OBB set (entity collision + damage detection), all centers VEHICLE-LOCAL: the
+        // chassis-body obbs as authored, then one group per equipped part - the PART's own bone-
+        // relative obbs replicated per binding bone and offset by the bone pivot (see
+        // PackManager.boneAnchors), or the chassis slot's vehicle-local obbs as the fallback.
+        // Each entry carries the joint pivots it must additionally rotate about (turret yaw / barrel
+        // pitch, see ResolvedObb) - those are empty for chassis-body, slot and joint-less part boxes.
+        List<ResolvedObb> obbs) {
 }

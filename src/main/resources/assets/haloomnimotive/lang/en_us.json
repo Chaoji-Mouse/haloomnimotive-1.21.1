@@ -11,6 +11,8 @@
   "item.haloomnimotive.rocket": "Rocket",
   "death.attack.large_caliber_bullet": "%1$s was shot by a large-caliber bullet",
   "death.attack.large_caliber_bullet.player": "%1$s was shot by %2$s with a large-caliber bullet",
+  "death.attack.vehicle_crush": "%1$s was crushed by a vehicle",
+  "death.attack.vehicle_crush.player": "%1$s was crushed by %2$s",
   "block.haloomnimotive.design_desk": "Design Desk",
   "block.haloomnimotive.lathe": "Lathe",
   "key.haloomnimotive.dismount": "Dismount Vehicle (Hold)",

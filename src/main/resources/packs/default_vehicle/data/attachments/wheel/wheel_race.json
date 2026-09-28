@@ -9,6 +9,9 @@
   "maximum lateral g":2,
   "overcoming heights":0.5,
   "wheel radius": 0.36,
+  "obb":[
+    {"position":[0,0,0],"size":[0.7,0.7,0.7]}
+  ],
   "recipe":[
     "minecraft:iron_ingot 5",
     "minecraft:leather 2",

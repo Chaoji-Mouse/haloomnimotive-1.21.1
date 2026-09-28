@@ -30,5 +30,15 @@ public record BaseVehicleData(
         Map<String, AttachmentDef> attachments,
         @Nullable List<String> defaultAppearance,
         List<String> recipe,
-        List<SeatDef> seats) {
+        List<SeatDef> seats,
+        // Chassis-body OBBs (entity collision + damage detection; see ObbDef). Each entry's `obb`
+        // array is authored in vehicle-local blocks; empty = the vanilla box only.
+        List<ObbDef> obbs,
+        // Blocks per model unit of the base geo model ("model scale"). Drives the bone-pivot
+        // conversion that anchors PART obbs to their binding bones (see PackManager.boneAnchors).
+        // Defaults to the VehicleWheelEntity.MODEL_SCALE the wheel locators are tuned with.
+        double modelScale) {
+
+    // The fallback scale, matching the m12-tuned VehicleWheelEntity.MODEL_SCALE (5 blocks / 68 units).
+    public static final double DEFAULT_MODEL_SCALE = 5.0 / 68.0;
 }

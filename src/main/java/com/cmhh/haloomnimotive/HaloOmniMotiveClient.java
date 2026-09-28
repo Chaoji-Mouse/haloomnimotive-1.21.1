@@ -2,6 +2,7 @@ package com.cmhh.haloomnimotive;
 
 import com.cmhh.haloomnimotive.block.entity.client.DesignDeskRenderer;
 import com.cmhh.haloomnimotive.block.entity.client.LatheRenderer;
+import com.cmhh.haloomnimotive.entity.OrientedBox;
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
 import com.cmhh.haloomnimotive.entity.client.GunnerCrosshair;
 import com.cmhh.haloomnimotive.entity.client.LargeCaliberBulletRenderer;
@@ -10,7 +11,9 @@ import com.cmhh.haloomnimotive.entity.client.VehicleWheelRenderer;
 import com.cmhh.haloomnimotive.menu.client.DesignDeskScreen;
 import com.cmhh.haloomnimotive.menu.client.LatheScreen;
 import com.cmhh.haloomnimotive.pack.PackManager;
+import com.cmhh.haloomnimotive.pack.model.ResolvedObb;
 import com.cmhh.haloomnimotive.pack.model.PartAppearance;
+import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
 import com.cmhh.haloomnimotive.pack.model.SeatDef;
 import com.cmhh.haloomnimotive.pack.model.TurretView;
 import com.cmhh.haloomnimotive.network.DismountVehiclePayload;
@@ -20,11 +23,17 @@ import com.cmhh.haloomnimotive.network.VehicleFirePayload;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.mojang.blaze3d.vertex.VertexFormat;
 
 import net.minecraft.client.CameraType;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.renderer.RenderStateShard;
+import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
@@ -36,13 +45,17 @@ import net.minecraft.server.packs.repository.BuiltInPackSource;
 import net.minecraft.server.packs.repository.Pack;
 import net.minecraft.server.packs.repository.PackSource;
 import net.minecraft.util.Mth;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.OptionalDouble;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -55,6 +68,7 @@ import net.neoforged.neoforge.client.event.EntityRenderersEvent;
 import net.neoforged.neoforge.client.event.RegisterKeyMappingsEvent;
 import net.neoforged.neoforge.client.event.RenderGuiEvent;
 import net.neoforged.neoforge.client.event.RenderGuiLayerEvent;
+import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import net.neoforged.neoforge.client.event.RegisterMenuScreensEvent;
 import net.neoforged.neoforge.client.event.ViewportEvent;
 import net.neoforged.neoforge.event.AddPackFindersEvent;
@@ -767,5 +781,96 @@ public class HaloOmniMotiveClient {
         }
         event.setFOV(fov);
         currentFrameFov = fov; // captured for the gunner projected crosshair's world->screen projection
+    }
+
+    // The F3+B wireframe's render type: vanilla's lines() but with the depth test off, so the hulls
+    // draw as an always-visible x-ray overlay - the boxes coincide with the model surface, and a
+    // depth-tested wireframe would z-fight/shimmer against that very surface (and hide half of every
+    // box inside the model).
+    private static final RenderType OBB_LINES = RenderType.create("haloomnimotive_obb_lines",
+            DefaultVertexFormat.POSITION_COLOR_NORMAL, VertexFormat.Mode.LINES, 1536, false, false,
+            RenderType.CompositeState.builder()
+                    .setShaderState(RenderStateShard.RENDERTYPE_LINES_SHADER)
+                    .setLineState(new RenderStateShard.LineStateShard(OptionalDouble.empty()))
+                    .setLayeringState(RenderStateShard.VIEW_OFFSET_Z_LAYERING)
+                    .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
+                    .setDepthTestState(RenderStateShard.NO_DEPTH_TEST)
+                    .setWriteMaskState(RenderStateShard.COLOR_WRITE)
+                    .setCullState(RenderStateShard.NO_CULL)
+                    .createCompositeState(false));
+
+    // F3+B (debug entity hitboxes): draw every rendered vehicle's authored OBB hulls as yellow
+    // wireframes alongside the vanilla (axis-aligned, white) hitbox. Vanilla's own hitbox pass can
+    // only draw AABBs in the entity's local frame, so the oriented boxes get their own pass at the
+    // AFTER_WEATHER stage - on the main framebuffer in both graphics modes.
+    //
+    // The boxes are REBUILT at render time from the entity's INTERPOLATED pose (xOld->x, yRotO->yRot,
+    // prev->current tilt - exactly what the entity renderer draws with). Reusing the tick-granular
+    // collision boxes instead made the wireframe step at 20 Hz against the smoothly-rendered model,
+    // which read as stutter/flicker while the vehicle moved. The interpolated overlay is display-only:
+    // collision and hit tests keep using the authoritative per-tick boxes.
+    //
+    // NOTE: the event's pose stack carries the camera ROTATION only (vanilla passes camera coords
+    // separately everywhere, e.g. renderHitOutline), so the world-space corners need an explicit
+    // -cameraPos translation to land on the vehicle.
+    @SubscribeEvent
+    static void onRenderLevelStage(RenderLevelStageEvent event) {
+        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_WEATHER) {
+            return;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null || !mc.getEntityRenderDispatcher().shouldRenderHitBoxes()) {
+            return;
+        }
+        float partialTick = event.getPartialTick().getGameTimeDeltaPartialTick(false);
+        PoseStack poseStack = event.getPoseStack();
+        Vec3 cam = event.getCamera().getPosition();
+        poseStack.pushPose();
+        poseStack.translate(-cam.x, -cam.y, -cam.z); // event pose = camera rotation only -> world space
+        VertexConsumer buffer = mc.renderBuffers().bufferSource().getBuffer(OBB_LINES);
+        PoseStack.Pose pose = poseStack.last();
+        boolean drew = false;
+        for (Entity e : mc.level.entitiesForRendering()) {
+            if (!(e instanceof VehicleWheelEntity vehicle) || !vehicle.hasObbs()) {
+                continue;
+            }
+            // Interpolated body pose - the same values the model renderer draws with.
+            double px = Mth.lerp(partialTick, e.xOld, e.getX());
+            double py = Mth.lerp(partialTick, e.yOld, e.getY());
+            double pz = Mth.lerp(partialTick, e.zOld, e.getZ());
+            float yaw = Mth.rotLerp(partialTick, e.yRotO, e.getYRot());
+            if (!event.getFrustum().isVisible(new AABB(px, py, pz, px, py, pz).inflate(6.0))) {
+                continue;
+            }
+            drew = true;
+            Vec3 origin = new Vec3(px, py, pz);
+            float pitch = vehicle.getPitch(partialTick);
+            float roll = vehicle.getRoll(partialTick);
+            ResolvedVehicle resolved = vehicle.getResolvedVehicle();
+            List<ResolvedObb> defs = resolved == null ? List.of() : resolved.obbs();
+            // Joint aims are interpolated too, so a jointed box tracks the drawn turret/barrel instead
+            // of stepping at 20 Hz. (The authoritative colliders in VehicleWheelEntity use the raw
+            // per-tick values - display interpolates, collision does not.)
+            float turretYaw = vehicle.getTurretYaw(partialTick);
+            float barrelPitch = vehicle.getBarrelPitch(partialTick);
+            for (ResolvedObb def : defs) {
+                OrientedBox box = OrientedBox.of(def, origin, yaw, pitch, roll, turretYaw, barrelPitch);
+                for (int[] edge : OrientedBox.EDGES) {
+                    Vec3 a = box.corner(edge[0]);
+                    Vec3 b = box.corner(edge[1]);
+                    double dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+                    double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                    float nx = len < 1.0e-6 ? 0.0f : (float) (dx / len);
+                    float ny = len < 1.0e-6 ? 0.0f : (float) (dy / len);
+                    float nz = len < 1.0e-6 ? 0.0f : (float) (dz / len);
+                    buffer.addVertex(pose, (float) a.x, (float) a.y, (float) a.z).setColor(255, 255, 0, 255).setNormal(pose, nx, ny, nz);
+                    buffer.addVertex(pose, (float) b.x, (float) b.y, (float) b.z).setColor(255, 255, 0, 255).setNormal(pose, nx, ny, nz);
+                }
+            }
+        }
+        if (drew) {
+            mc.renderBuffers().bufferSource().endBatch(OBB_LINES);
+        }
+        poseStack.popPose();
     }
 }

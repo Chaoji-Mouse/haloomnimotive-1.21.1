@@ -13,7 +13,7 @@
   "yawlimits":[-180,180],
   "pitchlimits":[-30,60],
   "obb":[
-    {"position":[0,0,0],"size":[1.5,2,1.5]}
+    {"position":[0,0,0],"size":[1.5,2,1.5],"bone":"turret"}
   ],
   "weapon":[
     {

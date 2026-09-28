@@ -25,6 +25,9 @@ import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.ArrayList;
+import java.util.List;
+
 // Ammunition projectile for the S1-4 turret system (haloomnimotive:large_caliber_bullet). The turret
 // code spawns it from the barrel via LargeCaliberBulletEntity.shoot(...). Flight follows the pack's
 // weapon spec: gravity (no drag in air), optional damage falloff from `decay start` metres to zero at
@@ -216,23 +219,59 @@ public class LargeCaliberBulletEntity extends Projectile {
         }
     }
 
-    // Swept hit test over the (short, range-bounded) [from, to] move: nearest block via level.clip and
+    // Swept hit test over the (short, range-bounded) [from, to] move: nearest block via level.clip,
     // nearest hittable entity via the vanilla entity search (excludes the owner's vehicle/riders through
-    // canHitEntity), block wins ties so rounds never pass through walls to hit something behind them.
+    // canHitEntity), and the vehicle OBB hulls (VehicleWheelEntity.obbs) as the precise damage surface.
+    // Block wins ties so rounds never pass through walls to hit something behind them.
     private HitResult sweptHit(Vec3 from, Vec3 to) {
         BlockHitResult block = this.level().clip(new ClipContext(from, to,
                 ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, this));
         boolean blockMiss = block.getType() == HitResult.Type.MISS;
         AABB box = new AABB(from, from).inflate(0.2).expandTowards(to.subtract(from)).inflate(1.0);
         EntityHitResult entity = ProjectileUtil.getEntityHitResult(this.level(), this, from, to, box, this::canHitEntity);
-        if (entity != null) {
-            double eDist = from.distanceToSqr(entity.getLocation());
-            double bDist = blockMiss ? Double.MAX_VALUE : from.distanceToSqr(block.getLocation());
-            if (eDist <= bDist) {
-                return entity;
+
+        // Vehicle OBB hits: a straight ray vs every nearby vehicle's authored hulls. The search is
+        // wider than the vanilla-box one so hulls that stick out beyond a vehicle's vanilla box are
+        // still found (a tank nose ahead of its box, for example).
+        List<EntityHitResult> obbHits = new ArrayList<>();
+        AABB wide = box.inflate(3.0);
+        for (Entity e : this.level().getEntities(this, wide,
+                e -> e instanceof VehicleWheelEntity v && v.hasObbs() && this.canHitEntity(e))) {
+            Vec3 hit = ((VehicleWheelEntity) e).obbRayClip(from, to);
+            if (hit != null) {
+                obbHits.add(new EntityHitResult(e, hit));
             }
         }
-        return block;
+        // A vanilla hit ON a vehicle with obbs is refined to the exact hull point; when the ray misses
+        // every hull it was a graze on the vanilla box outside the authored shape (e.g. above a low
+        // roof) - not a hit at all.
+        if (entity != null && entity.getEntity() instanceof VehicleWheelEntity vehicle && vehicle.hasObbs()) {
+            entity = null;
+            for (EntityHitResult obb : obbHits) {
+                if (obb.getEntity() == vehicle) {
+                    entity = obb;
+                    break;
+                }
+            }
+        }
+
+        HitResult best = block;
+        double bestDist = blockMiss ? Double.MAX_VALUE : from.distanceToSqr(block.getLocation());
+        if (entity != null) {
+            double d = from.distanceToSqr(entity.getLocation());
+            if (d <= bestDist) {
+                best = entity;
+                bestDist = d;
+            }
+        }
+        for (EntityHitResult obb : obbHits) {
+            double d = from.distanceToSqr(obb.getLocation());
+            if (d <= bestDist) {
+                best = obb;
+                bestDist = d;
+            }
+        }
+        return best;
     }
 
     // Damage at the current distance: full until `decayStart`, then linear down to 0 at `range`.

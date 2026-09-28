@@ -6,6 +6,7 @@ import com.cmhh.haloomnimotive.pack.PackManager;
 import com.cmhh.haloomnimotive.pack.model.AccelPhase;
 import com.cmhh.haloomnimotive.pack.model.AttachmentBinding;
 import com.cmhh.haloomnimotive.pack.model.AttachmentDef;
+import com.cmhh.haloomnimotive.pack.model.ResolvedObb;
 import com.cmhh.haloomnimotive.pack.model.PartAppearance;
 import com.cmhh.haloomnimotive.pack.model.Powertrain;
 import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
@@ -224,6 +225,21 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     public static final float MAX_HEALTH = 100.0f;               // vehicle HP (HUD uses hud/hp0-28)
     private static final double COLLISION_DAMAGE_THRESHOLD = 4.0; // m/s impact below which a hit does no damage
     private static final double COLLISION_DAMAGE_COEFF = 2.0;     // HP lost per m/s above the threshold
+    // Crush damage to the LIVING ENTITIES the hull runs over (docs: obb layer). No damage below
+    // CRUSH_SPEED_MIN_KMH, then a straight line: 1 HP at 50 km/h rising by CRUSH_DAMAGE_PER_KMH to 20 HP
+    // at 100 km/h, and it keeps growing above 100 (no cap). Dealt through the vanilla hurt(), so the
+    // target's 20-tick invulnerability window limits a sustained shove to roughly one hit per second
+    // (though a hit that grows as the vehicle accelerates still adds the difference), and armour /
+    // resistance apply as usual.
+    private static final double CRUSH_SPEED_MIN_KMH = 50.0;
+    private static final double CRUSH_DAMAGE_AT_MIN_KMH = 1.0;
+    private static final double CRUSH_DAMAGE_PER_KMH =
+            (20.0 - CRUSH_DAMAGE_AT_MIN_KMH) / (100.0 - CRUSH_SPEED_MIN_KMH);
+    // How much harder than the vehicle's OWN motion a struck target is thrown. At 1.0 the target ends up
+    // moving in lockstep with the vehicle, so it re-contacts the hull every tick and reads as "pushed
+    // along" rather than hit; 1.5 makes it outrun the vehicle at every speed, which is what reads as
+    // being knocked away.
+    private static final double IMPACT_KNOCKBACK_SCALE = 1.5;
     // Block-smashing curve (unchanged): the hardest block the vehicle can break rises linearly from 0 at
     // 10 km/h to BREAK_HARDNESS_MAX at 14 km/h, and stays capped there. LOGS are the one special case -
     // smashable once the vehicle reaches BREAK_LOG_SPEED_KMH, regardless of the hardness curve.
@@ -233,6 +249,17 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private static final double BREAK_HARDNESS_MAX = 0.4;
     private static final double BREAK_LOG_SPEED_KMH = 30.0; // logs break at/above this speed
     private static final double BREAK_COST_KMH = 10.0;      // speed lost per destroyed block
+    // Extra upward reach of the smash sweep when the vehicle is pushed up into a ceiling: the roof
+    // blocks are only known after move(), so the hull is swept a little further up to catch them.
+    private static final double CEILING_SMASH_SWEEP = 0.2;
+    // How far above the hull the climb band is swept - one block layer, i.e. the cells that block a
+    // step-up (see smashBlocksWithObbs).
+    private static final double ROOF_BAND_SWEEP = 1.0;
+    // How far the swept-hull test grows the block cell HORIZONTALLY, so a hull resting exactly flush
+    // against a vertical face still counts as touching it (pushOutAabb reports separation only when the
+    // overlap is <= 0). Deliberately not vertical: the tilted hull dips a corner below the tyres and
+    // would otherwise shave the ground blocks it merely grazes.
+    private static final double SWEEP_EPS = 0.05;
     private float health = MAX_HEALTH;                           // current HP
 
     // --- Weapons (S1-4 turret, data-driven by the equipped part's `weapon` list, see WeaponDef) ---
@@ -379,6 +406,16 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private float curTurretYaw;
     private float prevBarrelPitch; // degrees, gunner pitch (prev = last tick)
     private float curBarrelPitch;
+
+    // --- OBB collision boxes (docs: obb layer) ---
+    // The resolved vehicle's obbs (ResolvedObb, vehicle-local) rebuilt into world space every tick
+    // (updateObbState) from the body's actual orientation: yaw plus the visual terrain/G tilt, so the
+    // boxes rotate AND pitch with the body exactly like the rendered model. A box that names a joint
+    // (resolved turret/barrel part obbs) additionally follows the turret's yaw / the barrel's pitch.
+    // These boxes never touch block collision (the vanilla box keeps that job) - they drive the entity
+    // push-out and the projectile hit tests (obbRayClip). Empty list = no obbs authored: pure vanilla
+    // behaviour.
+    private List<OrientedBox> worldObbs = List.of();
 
     private final AnimatableInstanceCache cache = GeckoLibUtil.createInstanceCache(this);
 
@@ -1052,6 +1089,15 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return super.interact(player, hand);
     }
 
+    // A click resolved against the OBB hull (ProjectileUtilMixin) arrives as an interactAt with the
+    // hull point - answer it exactly like a plain entity click. The CLIENT falls back from interactAt
+    // to interact when this passes, but the SERVER's INTERACT_AT handler does not, so delegating here
+    // is what makes a hull right-click (mount / car key) actually work end to end.
+    @Override
+    public InteractionResult interactAt(Player player, Vec3 location, InteractionHand hand) {
+        return this.interact(player, hand);
+    }
+
     // The seat a rider is bound to (or the nearest fallback while a fresh binding syncs), or null when
     // the entity is not a passenger of this vehicle.
     private SeatDef riderSeat(Entity rider) {
@@ -1418,7 +1464,15 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         AABB box = new AABB(eye, eye).inflate(0.1).expandTowards(look.scale(maxDist)).inflate(1.0);
         for (Entity e : this.level().getEntities(gunner, box,
                 e -> e.canBeHitByProjectile() && !gunner.isPassengerOfSameVehicle(e))) {
-            Optional<Vec3> entry = e.getBoundingBox().inflate(0.3).clip(eye, far);
+            // Vehicles with authored OBBs are aimed at their hull, not their vanilla box (the same
+            // surface the rounds actually hit - see LargeCaliberBulletEntity.sweptHit).
+            Optional<Vec3> entry;
+            if (e instanceof VehicleWheelEntity vehicle && vehicle.hasObbs()) {
+                Vec3 hit = vehicle.obbRayClip(eye, far);
+                entry = hit == null ? Optional.empty() : Optional.of(hit);
+            } else {
+                entry = e.getBoundingBox().inflate(0.3).clip(eye, far);
+            }
             if (entry.isPresent()) {
                 double d = entry.get().distanceToSqr(eye);
                 if (d < bestDistSq) {
@@ -1743,10 +1797,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 this.runPhysicsAndMove();
             }
             if (this.hasPhysics()) {
-                // Wheel spin / steering / terrain tilt are visuals: computed on every client instance
-                // (driver from its predicted speed, remote from the synced speed/steer).
+                // Wheel spin / steering are visuals: computed on every client instance
+                // (driver from its predicted speed, remote from the synced speed/steer). The terrain
+                // tilt moved to updateObbState, which runs on both sides (the OBBs need it too).
                 this.updateVisualState();
             }
+            // World-space OBBs + the entity push-out, on every client instance as well (the driver's
+            // prediction pushes what its vehicle rams; remote copies mirror the server's boxes).
+            this.updateObbState();
             return;
         }
         // Server: keep the SEATS map aligned with the passenger list - bind any rider missing a seat
@@ -1765,6 +1823,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         } else {
             this.placeholderTick();
         }
+        // World-space OBBs from this tick's final position/orientation, then push overlapping entities
+        // out of them (entity collision; damage detection reads the same boxes via obbRayClip).
+        this.updateObbState();
     }
 
     // Static-prop tick for a placeholder (no vehicle / no base part): only gravity + move() so the
@@ -1886,11 +1947,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // inside move() (see maxUpStep()).
         this.updateGravity();
         Vec3 h = this.horizontalDisplacement();
-        // At speed, proactively clear the roof cell above the vehicle and the diagonal forward-up cell
-        // when an obstacle sits there at roof level - those are exactly the blocks that stop a step-up /
-        // climb, so breaking them lets the vehicle climb what it drives into (see breakOverheadForClimb).
-        if (this.breakHardnessLimit() > 0.0 && (h.x != 0.0 || h.z != 0.0)) {
-            this.breakOverheadForClimb(h);
+        // Smash through whatever the ACTUAL HULL sweeps through this tick, BEFORE moving: the earlier the
+        // path is cleared, the less the vehicle is stopped by a block it is about to destroy. The trigger
+        // is the hull touching a block at a breakable speed - not the vanilla collision box being blocked
+        // - so the bumper / turret / wheels damage exactly what they reach. The climb band (the block
+        // layer just above the hull) is cleared in the same pass, so a step-up is not blocked by a roof
+        // block (see smashBlocksWithObbs).
+        if (h.x != 0.0 || h.z != 0.0) {
+            this.smashBlocksWithObbs(h, true);
         }
         // Airborne climb: vanilla's maxUpStep only steps up when grounded (or the downward move is
         // blocked - see Entity.collide). A vehicle driving/jumping through the AIR into a ledge would
@@ -1917,22 +1981,19 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             HaloOmniMotive.LOGGER.info("vehicle_wheel move post pos={} hColl={}",
                     this.position(), this.horizontalCollision);
         }
-        // Wall collision. First work out which side(s) the vehicle was stopped on (same probe the wall
-        // slide uses). If the obstacle there is soft enough for the current speed, SMASH through it
-        // (blocks destroyed + speed cost, see tryBreakObstacle) instead of treating it as a wall; only a
-        // too-hard/unbreakable obstacle becomes a wall (velocity into it zeroed, so the vehicle slides).
-        // Vertical collision ABOVE the vehicle (pushed up into a ceiling/overhang) also counts as a hit
-        // to smash through - the horizontal path never sees it. verticalCollisionBelow is only set for a
-        // blocked downward move, so this is the upward case.
+        // Wall collision. The OBB smash already ran before move() (see smashBlocksWithObbs), so a
+        // collision here means the obstacle SURVIVED it - unbreakable, too hard at this speed, or simply
+        // outside every hull. Response: work out which side(s) the vehicle was stopped on (the same probe
+        // the wall slide uses), zero the velocity into them so it slides instead of stopping dead, and pop
+        // sparks + collision damage on the rising edge. A hit from ABOVE (pushed up into a ceiling /
+        // overhang) is only known now, so give the roof one smash attempt with the upward sweep;
+        // verticalCollisionBelow is set only for a blocked downward move, so this is the upward case.
         boolean upCollision = this.verticalCollision && !this.verticalCollisionBelow;
         if (this.horizontalCollision || upCollision) {
             boolean blocked = this.computeWallSides(h, this.getX() - oldX, this.getZ() - oldZ);
-            if ((blocked || upCollision) && this.tryBreakObstacle(h, upCollision)) {
-                this.wallSliding = false;
-                this.wallSideX = 0;
-                this.wallSideZ = 0;
-                this.wasInCollision = false;
-            } else {
+            boolean smashed = upCollision
+                    && this.smashBlocksWithObbs(new Vec3(h.x, CEILING_SMASH_SWEEP, h.z), false);
+            if (!smashed) {
                 if (blocked) {
                     this.wallSliding = true;
                     this.clampVelocityToWall();
@@ -1950,6 +2011,11 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                     }
                     this.wasInCollision = true;
                 }
+            } else {
+                this.wallSliding = false;
+                this.wallSideX = 0;
+                this.wallSideZ = 0;
+                this.wasInCollision = false;
             }
         } else {
             this.wasInCollision = false;
@@ -2320,42 +2386,59 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return BREAK_COST_KMH / 3.6;
     }
 
-    // Smash through the obstacle the vehicle ran into. Scans every solid block overlapping the vehicle's
-    // collision box - plus the volume it tried to sweep into this tick (h), a little past the blocked
-    // side(s), and (on an upward hit) a little above the roof - so blocks INSIDE the footprint (a 1-wide
-    // pillar the wide chassis straddles, or blocks it is already embedded in) and ceiling blocks count
-    // too, not just the leading faces. If every block found is within the speed-derived hardness limit
-    // they are destroyed (server-side; both sides pay the speed cost and skip the wall clamp so the
-    // driver's prediction agrees) and it returns true. Any too-hard / unbreakable (-1) block leaves a
-    // real wall behind and returns false.
-    private boolean tryBreakObstacle(Vec3 h, boolean includeAbove) {
+    // Smash the blocks the vehicle's ACTUAL HULL passes through (docs: obb layer, block damage). Every
+    // resolved OBB is swept by `sweep` - this tick's intended displacement, plus a little extra upward
+    // for a ceiling hit - and every solid block the hull overlaps on the way is destroyed. So the
+    // vehicle damages what its bumper / turret / wheels really touch, not the vanilla 2x2.2 collision
+    // box that still decides where it is stopped. Called BEFORE move() (so a cleared path lets the
+    // vehicle drive on through instead of being halted by a block it is about to destroy), and again
+    // after an upward hit, whose roof blocks are only known then.
+    //
+    // `climbBand` additionally clears the block layer just above the hull along the same path (the OBB
+    // form of the old breakOverheadForClimb) - but only when that band really meets a solid block, so
+    // the vehicle does not shave every ceiling it merely drives under. Both sweeps feed ONE target list
+    // and pay ONE speed cost: their regions overlap, and since the client never actually removes the
+    // blocks it would otherwise collect and charge for them twice, desyncing its speed from the server.
+    //
+    // The swept-hull test is exact: sweeping the box forward by `sweep` equals sweeping the block
+    // BACKWARD by it, so the box is SAT-tested against the block's AABB expanded along the sweep (both
+    // are convex, so their union along a segment is the Minkowski sum). Blocks too hard for the current
+    // speed and unbreakable ones are SKIPPED: they neither break nor disable the rest of the smash, so
+    // a lone bedrock in the sweep no longer aborts the whole impact. Destroying is server-authoritative;
+    // both sides pay the speed cost, so the driver's prediction agrees.
+    private boolean smashBlocksWithObbs(Vec3 sweep, boolean climbBand) {
+        List<OrientedBox> boxes = this.buildObbs(this.getYRot(), this.visualPitch, this.visualRoll);
+        if (boxes.isEmpty()) {
+            return false;
+        }
         double limit = this.breakHardnessLimit(); // 0 below 10 km/h; leaves ignore it (see collectBreakable)
-        // Sweep volume: the box expanded along the intended move, a nudge past the blocked sides, and up
-        // past the roof when the hit was above.
-        double ex = h.x + this.wallSideX * 0.15;
-        double ez = h.z + this.wallSideZ * 0.15;
-        AABB area = this.getBoundingBox().expandTowards(ex, includeAbove ? 0.2 : 0.0, ez).deflate(1.0e-4);
         List<BlockPos> targets = new ArrayList<>();
-        for (int y = Mth.floor(area.minY); y <= Mth.floor(area.maxY); y++) {
-            for (int x = Mth.floor(area.minX); x <= Mth.floor(area.maxX); x++) {
-                for (int z = Mth.floor(area.minZ); z <= Mth.floor(area.maxZ); z++) {
-                    BlockPos pos = new BlockPos(x, y, z);
-                    if (!area.intersects(new AABB(x, y, z, x + 1.0, y + 1.0, z + 1.0))) {
-                        continue; // only touching (e.g. the ground under the tires), not overlapping
-                    }
-                    if (!this.collectBreakable(pos, limit, targets)) {
-                        return false; // a too-hard / unbreakable block here: real wall
-                    }
-                }
+        // Climb band (the OBB form of the old breakOverheadForClimb): one block layer above the hull,
+        // along the same path. Those are exactly the cells that stop a step-up, so clearing them lets
+        // the vehicle climb what it drives into (a 3-high wall loses its top block, becomes climbable,
+        // the vehicle rises, and the next tick repeats). Collected into its own list first so it can be
+        // dropped wholesale unless the band really meets something solid - otherwise the vehicle would
+        // shave every ceiling it merely drives under.
+        if (climbBand) {
+            List<BlockPos> band = new ArrayList<>();
+            Vec3 bandSweep = new Vec3(sweep.x, ROOF_BAND_SWEEP, sweep.z);
+            boolean bandSolid = false;
+            for (OrientedBox box : boxes) {
+                bandSolid |= this.collectSwept(box, bandSweep, limit, band);
+            }
+            if (bandSolid) {
+                targets.addAll(band);
             }
         }
+        for (OrientedBox box : boxes) {
+            this.collectSwept(box, sweep, limit, targets);
+        }
         if (targets.isEmpty()) {
-            return false; // nothing solid (e.g. an entity stopped us): leave it to the wall path
+            return false; // nothing breakable in the hull's path (or nothing solid was touched at all)
         }
         double loss = 0.0;
         for (BlockPos pos : targets) {
-            BlockState state = this.level().getBlockState(pos);
-            loss += this.breakSpeedLoss(state.getDestroySpeed(this.level(), pos));
+            loss += this.breakSpeedLoss(0.0);
             if (!this.level().isClientSide) {
                 this.level().destroyBlock(pos, false); // server-authoritative; plays the break particles
             }
@@ -2368,75 +2451,68 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return true;
     }
 
-    // Proactive climb clearance: while moving at a breakable speed, if something solid sits at roof level
-    // just ahead (the diagonal forward-up cells), destroy the roof cell above the vehicle and those
-    // forward-up cells when they are within the hardness limit. Those are the blocks that block a step-up
-    // / climb, so clearing them lets the vehicle climb over obstacles it drives into (a 3-high wall loses
-    // its top block, becomes climbable, the vehicle rises, and the next tick repeats). Charged like any
-    // other smash (BREAK_COST_KMH per block). Only acts when there IS an obstacle ahead at roof level, so
-    // it doesn't carve up every ceiling the vehicle drives under.
-    private void breakOverheadForClimb(Vec3 h) {
-        double limit = this.breakHardnessLimit();
-        AABB box = this.getBoundingBox();
-        double headY = box.maxY + 0.01; // the block layer immediately above the roof
-        double len = Math.hypot(h.x, h.z);
-        if (len < 1.0e-6) {
-            return;
+    // Broadphase box for the swept hull: the smallest AABB around the box's 8 corners, expanded by the
+    // sweep. Built from the corners rather than OrientedBox.enclosing() because that helper under-sizes
+    // its z term while the body is tilted (it scales the ay contribution by half.z instead of half.y) -
+    // harmless for a cheap entity query, but here it would silently drop candidate blocks.
+    private static AABB sweptCandidate(OrientedBox box, Vec3 sweep) {
+        double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE, minZ = Double.MAX_VALUE;
+        double maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE, maxZ = -Double.MAX_VALUE;
+        for (int i = 0; i < 8; i++) {
+            Vec3 c = box.corner(i);
+            minX = Math.min(minX, c.x);
+            minY = Math.min(minY, c.y);
+            minZ = Math.min(minZ, c.z);
+            maxX = Math.max(maxX, c.x);
+            maxY = Math.max(maxY, c.y);
+            maxZ = Math.max(maxZ, c.z);
         }
-        double fx = h.x / len;
-        double fz = h.z / len;
-        double rx = -fz; // horizontal right axis
-        double rz = fx;
-        List<BlockPos> forwardUp = new ArrayList<>();
-        boolean obstacleAhead = false;
-        for (double off = -0.5; off <= 0.5; off += 0.5) {
-            double px = this.getX() + fx * (WIDTH / 2.0 + 0.6) + rx * off;
-            double pz = this.getZ() + fz * (WIDTH / 2.0 + 0.6) + rz * off;
-            BlockPos pos = BlockPos.containing(px, headY, pz);
-            BlockState state = this.level().getBlockState(pos);
-            if (!state.isAir() && !state.canBeReplaced()) {
-                obstacleAhead = true;
-                forwardUp.add(pos);
-            }
-        }
-        if (!obstacleAhead) {
-            return; // nothing at roof level ahead: not a climb situation
-        }
-        List<BlockPos> targets = new ArrayList<>();
-        for (BlockPos pos : forwardUp) {
-            this.collectBreakable(pos, limit, targets);
-        }
-        this.collectBreakable(BlockPos.containing(this.getX(), headY, this.getZ()), limit, targets);
-        if (targets.isEmpty()) {
-            return; // the obstacle is too hard to clear: leave it alone
-        }
-        double loss = 0.0;
-        for (BlockPos pos : targets) {
-            loss += this.breakSpeedLoss(0.0);
-            if (!this.level().isClientSide) {
-                this.level().destroyBlock(pos, false);
-            }
-        }
-        this.speed = Math.max(0.0, this.speed - loss);
-        if (this.speed < 1.0e-3) {
-            this.speed = 0.0;
-            this.velocityYaw = this.getYRot();
-        }
+        return new AABB(minX, minY, minZ, maxX, maxY, maxZ)
+                .expandTowards(sweep.x, sweep.y, sweep.z).inflate(SWEEP_EPS);
     }
 
-    // Add `pos` to `out` if it holds a block within the hardness limit; returns false when a solid block
-    // there is too hard / unbreakable (so the caller aborts the smash and keeps the wall).
-    private boolean collectBreakable(BlockPos pos, double limit, List<BlockPos> out) {
-        if (out.contains(pos)) {
-            return true;
+    // Sweep one hull box by `sweep`, adding every destroyable block it passes through to `targets`.
+    // Returns true when the swept volume met ANY solid block at all - the caller uses that to decide
+    // whether a climb band is real (see smashBlocksWithObbs).
+    private boolean collectSwept(OrientedBox box, Vec3 sweep, double limit, List<BlockPos> targets) {
+        boolean solid = false;
+        AABB area = sweptCandidate(box, sweep);
+        for (int y = Mth.floor(area.minY); y <= Mth.floor(area.maxY); y++) {
+            for (int x = Mth.floor(area.minX); x <= Mth.floor(area.maxX); x++) {
+                for (int z = Mth.floor(area.minZ); z <= Mth.floor(area.maxZ); z++) {
+                    BlockPos pos = new BlockPos(x, y, z);
+                    AABB block = new AABB(x, y, z, x + 1.0, y + 1.0, z + 1.0);
+                    if (!area.intersects(block)) {
+                        continue; // outside the swept hull's broadphase box
+                    }
+                    // The sweep expands the block; SWEEP_EPS also lets a hull resting exactly flush
+                    // against a vertical face count as touching it.
+                    if (box.pushOutAabb(block.expandTowards(sweep.x, sweep.y, sweep.z)
+                            .inflate(SWEEP_EPS, 0.0, SWEEP_EPS)) == null) {
+                        continue;
+                    }
+                    solid |= this.collectBreakable(pos, limit, targets);
+                }
+            }
         }
+        return solid;
+    }
+
+    // Add `pos` to `out` if it holds a block the vehicle can destroy at the current speed, and return
+    // whether the cell holds a solid block at all. Blocks that are too hard, or unbreakable (hardness
+    // < 0, e.g. bedrock), are simply SKIPPED: they are left standing (so they still act as a wall for
+    // the vanilla collision box) without cancelling the rest of the smash.
+    private boolean collectBreakable(BlockPos pos, double limit, List<BlockPos> out) {
         BlockState state = this.level().getBlockState(pos);
         if (state.isAir() || state.canBeReplaced()) {
-            return true; // nothing blocking here
+            return false; // nothing blocking here
+        }
+        if (out.contains(pos)) {
+            return true; // already queued (two hulls overlap); still solid
         }
         float hardness = state.getDestroySpeed(this.level(), pos);
         if (hardness < 0.0f) {
-            return false; // unbreakable (bedrock etc.)
+            return true; // unbreakable (bedrock etc.): still a solid block
         }
         // Special cases (the hardness curve itself stays the plain 10->14 km/h linear ramp):
         //  - leaves break at ANY speed (no threshold - the vehicle brushes through foliage);
@@ -2444,7 +2520,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         boolean leaves = state.is(BlockTags.LEAVES);
         boolean logAtSpeed = state.is(BlockTags.LOGS) && this.speed * 3.6 >= BREAK_LOG_SPEED_KMH;
         if (hardness > limit && !leaves && !logAtSpeed) {
-            return false;
+            return true; // solid, just too hard at this speed
         }
         out.add(pos);
         return true;
@@ -2547,8 +2623,6 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.curTurretYaw = this.entityData.get(TURRET_YAW);
         this.prevBarrelPitch = this.curBarrelPitch;
         this.curBarrelPitch = this.entityData.get(BARREL_PITCH);
-
-        this.updateVisualTilt();
     }
 
     // World position of the i-th wheel locator (i in 0..3, see WHEEL_LOCAL), rotated by the current
@@ -2651,8 +2725,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     }
 
     // Raycast down at the 4 wheel locator points (code constants from the model pivots x MODEL_SCALE)
-    // and derive the visual pitch/roll from the height differences, smoothed over time. Visual only:
-    // the collision box stays level (see docs/m12-animation.md).
+    // and derive the visual pitch/roll from the height differences, smoothed over time. Runs on BOTH
+    // sides since the OBB layer joined: clients feed the rendered tilt (docs/m12-animation.md) and the
+    // OBB orientation, the server feeds its authoritative copy of the same for its own OBBs - so the
+    // boxes pitch and roll with the body exactly like the model on screen.
     private void updateVisualTilt() {
         double yawRad = Math.toRadians(this.getYRot());
         double fwdX = -Math.sin(yawRad), fwdZ = Math.cos(yawRad); // vehicle forward (+local z)
@@ -2700,6 +2776,247 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             return hit.getLocation().y;
         }
         return this.getY() - TILT_RAY_RANGE; // no ground within range: tilt toward max
+    }
+
+    // --- OBB layer (oriented bounding boxes; entity collision + damage detection only) ---
+
+    // Rebuild the world-space OBBs from the resolved vehicle's authored defs and this tick's body
+    // orientation, then push overlapping entities out. Runs at the END of tick() on both sides, after
+    // this tick's movement (physics/placeholder) and after the client's visual update, so the boxes
+    // track the final position, the yaw AND the terrain/G tilt (the same values the renderer uses, so
+    // a pitched body has pitched boxes). A vehicle without obbs keeps this a no-op (empty list).
+    private void updateObbState() {
+        ResolvedVehicle v = this.resolveVehicle();
+        boolean hasDefs = v != null && !v.obbs().isEmpty();
+        // The tilt drives the rendered body and the rider cameras too, so every client physics vehicle
+        // keeps updating it (obb or not); the server only needs the raycasts when there are obbs to
+        // orient. A bare placeholder (no physics) skips them entirely.
+        if (this.hasPhysics() && (this.level().isClientSide || hasDefs)) {
+            this.updateVisualTilt();
+        }
+        if (!hasDefs) {
+            this.worldObbs = List.of();
+            return;
+        }
+        this.worldObbs = List.copyOf(this.buildObbs(this.getYRot(), this.visualPitch, this.visualRoll));
+        this.collideEntitiesWithObbs();
+    }
+
+    // The resolved obbs as world boxes at the given body pose. Shared by the per-tick collider rebuild
+    // (updateObbState, above) and the block-smash sweep (smashBlocksWithObbs), which runs mid-tick and
+    // so needs the CURRENT yaw rather than the previous tick's stored worldObbs.
+    private List<OrientedBox> buildObbs(float yaw, float pitch, float roll) {
+        ResolvedVehicle v = this.resolveVehicle();
+        List<ResolvedObb> defs = v == null ? List.of() : v.obbs();
+        if (defs.isEmpty()) {
+            return List.of();
+        }
+        Vec3 origin = this.position();
+        // The joint angles come from the SYNCED data, not from curTurretYaw/curBarrelPitch: those are
+        // only copied inside updateVisualState, which runs on the CLIENT only - reading them here would
+        // leave the server's boxes unrotated while the client's wireframe turned. entityData holds this
+        // tick's value on both sides (the server publishes it in updateTurretState, above).
+        float turretYaw = this.entityData.get(TURRET_YAW);
+        float barrelPitch = this.entityData.get(BARREL_PITCH);
+        List<OrientedBox> boxes = new ArrayList<>(defs.size());
+        for (ResolvedObb def : defs) {
+            boxes.add(OrientedBox.of(def, origin, yaw, pitch, roll, turretYaw, barrelPitch));
+        }
+        return boxes;
+    }
+
+    // Whether this vehicle has any authored OBBs resolved (gates the OBB hit tests cheaply).
+    public boolean hasObbs() {
+        return !this.worldObbs.isEmpty();
+    }
+
+    // Nearest hit of the segment [from, to] against any of this vehicle's OBBs, or null. The returned
+    // point lies ON the hull surface (or at `from` when the segment starts inside a box). Used by the
+    // projectile hit tests (LargeCaliberBulletEntity.sweptHit) and the aim zeroing.
+    public Vec3 obbRayClip(Vec3 from, Vec3 to) {
+        Vec3 best = null;
+        double bestT = Double.MAX_VALUE;
+        for (OrientedBox box : this.worldObbs) {
+            double t = box.clipRay(from, to);
+            if (t >= 0.0 && t < bestT) {
+                bestT = t;
+                best = from.add(to.subtract(from).scale(t));
+            }
+        }
+        return best;
+    }
+
+    // Entity collision: the OBB pass. Three behaviours, all shape-driven:
+    //   1. STANDING - a living entity whose feet are at/just above an OBB's top surface is snapped
+    //      onto it and flagged onGround, so it can walk across the hull and JUMP (vanilla's jump
+    //      runs off the onGround flag; there is no rotated collision shape for the mover itself, so
+    //      the vehicle plays ground itself, landing each tick and clearing fall damage).
+    //   2. PUSH-OUT - anything overlapping a box is moved out along the minimal translation vector
+    //      (SAT): players/mobs bump into the hull instead of walking through it, and a driving
+    //      vehicle shoves what it hits aside.
+    //   3. CRUSH - the same overlap also HURTS a living entity and LAUNCHES it with the vehicle's own
+    //      velocity (see crushEntity / knockbackFromImpact). Both are server-side only, and neither
+    //      applies to an entity merely STANDING on the hull: being carried on the roof is not being run
+    //      over.
+    // Runs on both sides: the server is authoritative for mobs (and its own view of players), each
+    // client pushes/snap-stands what it simulates so the local player and the predicted vehicle agree
+    // without waiting for a correction. Projectiles are excluded - they are hit-tested against the
+    // same boxes in the damage path instead.
+    private void collideEntitiesWithObbs() {
+        if (this.worldObbs.isEmpty()) {
+            return;
+        }
+        AABB broad = null;
+        for (OrientedBox box : this.worldObbs) {
+            broad = broad == null ? box.enclosing() : broad.minmax(box.enclosing());
+        }
+        broad = broad.inflate(0.5); // slack so fast movers are found before they are deep inside
+        for (Entity e : this.level().getEntities(this, broad,
+                e -> e.isAlive() && !e.isSpectator() && !(e instanceof Projectile) && !(e instanceof VehicleWheelEntity)
+                        && e.getRootVehicle() != this)) { // riders sit where the seats put them
+            if (e instanceof LivingEntity && this.standOnObbs(e)) {
+                continue; // feet planted on the hull: the stand owns this entity this tick
+            }
+            if (this.pushEntityOutOfObbs(e)) {
+                this.crushEntity(e);          // the hull really overlaps it (not just the broadphase slack)
+                this.knockbackFromImpact(e);  // and it gets launched, at any speed
+            }
+        }
+    }
+
+    // Impact knockback: the hull hitting a living entity launches it along the direction the vehicle is
+    // travelling (velocityYaw - NOT the facing, which differs while drifting). Plain vanilla knockback(),
+    // with nothing about the target's own motion overridden: knockback resistance and NeoForge's
+    // cancellable LivingKnockBackEvent apply, and the ground-only upward pop stays capped at 0.4
+    // blocks/tick. The sign follows vanilla's own projectile convention - LivingEntity.hurt passes the
+    // NEGATED travel direction (`d0 = -projectile.calculateHorizontalHurtKnockbackDirection(...)`) -
+    // because knockback() pushes along -normalize(x, z).
+    //
+    // UNITS: this.speed is in m/s, but knockback()'s strength and setDeltaMovement are in BLOCKS PER
+    // TICK, so the impulse is speed * DT (the same conversion horizontalDisplacement uses), scaled by
+    // IMPACT_KNOCKBACK_SCALE so the target actually outruns the vehicle. Passing the m/s value straight
+    // through would be a 20x too strong launch.
+    //
+    // Server-only: mobs are server-authoritative, and knockback() syncs the velocity itself by setting
+    // hasImpulse (Entity.setDeltaMovement does NOT) - so a client-side guess would fly then snap back.
+    private void knockbackFromImpact(Entity e) {
+        if (this.level().isClientSide || !(e instanceof LivingEntity living)) {
+            return;
+        }
+        if (this.speed < 0.01) {
+            return; // parked: nothing worth transferring
+        }
+        // Direction only - knockback() normalizes it; the magnitude comes from `strength` below.
+        double yawRad = Math.toRadians(this.velocityYaw);
+        double dirX = -Math.sin(yawRad);
+        double dirZ = Math.cos(yawRad);
+        living.knockback(this.speed * DT * IMPACT_KNOCKBACK_SCALE, -dirX, -dirZ);
+    }
+
+    // Crush damage: running the hull into a living entity hurts it, scaled by the vehicle's speed along
+    // the curve in the constants above. Server-authoritative (the client's copy of this pass only pushes
+    // and stands). The vehicle is the direct entity and its driver - when it has one - the cause, so the
+    // death message and kill credit point at the driver.
+    private void crushEntity(Entity e) {
+        if (this.level().isClientSide || !(e instanceof LivingEntity living)) {
+            return;
+        }
+        double kmh = this.speed * 3.6;
+        if (kmh < CRUSH_SPEED_MIN_KMH) {
+            return; // too slow to hurt anyone, however hard it feels
+        }
+        float damage = (float) (CRUSH_DAMAGE_AT_MIN_KMH + (kmh - CRUSH_SPEED_MIN_KMH) * CRUSH_DAMAGE_PER_KMH);
+        DamageSource source = this.damageSources().source(
+                HaloOmniMotive.VEHICLE_CRUSH_DAMAGE, this, this.getControllingPassenger());
+        living.hurt(source, damage);
+    }
+
+    // Shulker-style standing, per entity: probe straight down from just above the feet. The first
+    // hull face the probe enters from above is the stand surface at this (x,z) - boxes the probe
+    // STARTS inside are skipped (you cannot stand "inside" a hull), so an entity wedged deep into
+    // the side is left to the push-out instead of being yanked to a top it is nowhere near.
+    private boolean standOnObbs(Entity e) {
+        Vec3 vel = e.getDeltaMovement();
+        if (vel.y > 0.01) {
+            return false; // jumping/rising: never glue a mover back down
+        }
+        double feet = e.getBoundingBox().minY;
+        double fallStep = Math.max(0.0, -vel.y) * DT;
+        double probeTop = feet + 0.6;              // probe origin: above the feet...
+        double probeRange = 0.6 + fallStep + 0.15; // ...down past the surface + this tick's fall
+        Vec3 from = new Vec3(e.getX(), probeTop, e.getZ());
+        Vec3 to = new Vec3(e.getX(), probeTop - probeRange, e.getZ());
+        Double surfaceY = null;
+        double bestT = Double.MAX_VALUE;
+        for (OrientedBox box : this.worldObbs) {
+            double t = box.clipRay(from, to);
+            if (t > 1.0e-4 && t < bestT) { // t ~ 0 = started inside that box: not a stand surface
+                bestT = t;
+                surfaceY = from.y - t * probeRange;
+            }
+        }
+        if (surfaceY == null) {
+            return false;
+        }
+        double gap = feet - surfaceY; // >0 above the surface, <0 slightly sunk into it
+        // Land when the feet are within this tick's fall of the surface (plus contact slack), or
+        // already resting on it; deep-sunk feet belong to the push-out, not the stand.
+        double contact = Math.max(0.2, fallStep + 0.1);
+        if (gap > contact || gap < -0.35) {
+            return false;
+        }
+        // Never snap an entity INTO the terrain (a hull under a low overhang would otherwise grind
+        // whoever stands on it into the ceiling): the stand only takes effect when the moved box
+        // still fits the world.
+        double dy = surfaceY - feet;
+        if (!this.level().noCollision(e, e.getBoundingBox().move(0.0, dy, 0.0))) {
+            return false;
+        }
+        e.setPos(e.getX(), surfaceY, e.getZ());
+        if (vel.y < 0.0) {
+            e.setDeltaMovement(vel.x, 0.0, vel.z); // landing: kill the fall, keep horizontal motion
+        }
+        e.setOnGround(true);   // vanilla jump/walk logic takes over from here
+        e.fallDistance = 0.0f; // standing on the hull never accumulates a fall
+        return true;
+    }
+
+    // Returns whether the hull actually OVERLAPS the entity - true even when the push itself is skipped,
+    // so the caller can tell a real hit (crush damage) from an entity merely inside the broadphase slack.
+    private boolean pushEntityOutOfObbs(Entity e) {
+        AABB ebox = e.getBoundingBox();
+        Vec3 push = null;
+        for (OrientedBox box : this.worldObbs) {
+            Vec3 p = box.pushOutAabb(ebox);
+            if (p != null && (push == null || p.lengthSqr() > push.lengthSqr())) {
+                push = p; // deepest overlap wins; the next tick cleans up whatever remains
+            }
+        }
+        if (push == null) {
+            return false; // no box overlaps it
+        }
+        if (push.y < 0.0 && e.onGround()) {
+            push = new Vec3(push.x, 0.0, push.z); // never grind a grounded entity into the floor
+        }
+        if (push.lengthSqr() < 1.0e-10) {
+            return true;
+        }
+        // Never shove an entity INTO the terrain (a hull flush against a wall would otherwise
+        // grind whoever stands in between into suffocation): skip the push when the moved box
+        // would clip a block - the overlap resolves itself once the vehicle moves on.
+        if (!this.level().noCollision(e, ebox.move(push))) {
+            return true;
+        }
+        e.setPos(e.getX() + push.x, e.getY() + push.y, e.getZ() + push.z);
+        // Kill the velocity component driving the entity back into the box, so it does not fight
+        // the push-out every tick (falling onto the hull keeps the fall, sideways walk-in stops).
+        Vec3 vel = e.getDeltaMovement();
+        Vec3 dir = push.normalize();
+        double into = -vel.dot(dir);
+        if (into > 0.0) {
+            e.setDeltaMovement(vel.add(dir.scale(into)));
+        }
+        return true;
     }
 
     // Reverse gear state: the local driver / server use the physics flag, remote viewers use the

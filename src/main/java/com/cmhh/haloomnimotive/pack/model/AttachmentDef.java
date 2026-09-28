@@ -17,6 +17,9 @@ import javax.annotation.Nullable;
 //   (nonessential=false) must have a part selected; their default "none" is shown in red.
 // - index: the chassis slot number of this attachment tag (e.g. the m12 "vertical turret" slot is
 //   index 0). A rider sits in a seat whose `turret index` equals a slot's index to operate its weapon.
+// - obbs: the SLOT-LEVEL OBBs for whatever part is mounted here (entity collision + damage detection).
+//   A part's OWN `obb` array (PartAppearance.obbs) overrides these when it declares one - see
+//   PackManager.resolve for the composition rule.
 public record AttachmentDef(
         String tag,
         @Nullable String bone,
@@ -26,5 +29,6 @@ public record AttachmentDef(
         List<String> incompatible,
         int number,
         boolean nonessential,
-        int index) {
+        int index,
+        List<ObbDef> obbs) {
 }

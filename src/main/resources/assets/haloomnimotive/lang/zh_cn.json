@@ -11,6 +11,8 @@
   "item.haloomnimotive.rocket": "火箭弹",
   "death.attack.large_caliber_bullet": "%1$s被大口径子弹击中",
   "death.attack.large_caliber_bullet.player": "%1$s被%2$s用大口径子弹击中",
+  "death.attack.vehicle_crush": "%1$s被载具碾碎",
+  "death.attack.vehicle_crush.player": "%1$s被%2$s碾碎",
   "block.haloomnimotive.design_desk": "设计台",
   "block.haloomnimotive.lathe": "车床",
   "key.haloomnimotive.dismount": "下车（按住）",

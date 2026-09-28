@@ -154,6 +154,13 @@ public class HaloOmniMotive {
             ResourceKey.create(Registries.DAMAGE_TYPE,
                     ResourceLocation.fromNamespaceAndPath(MODID, "large_caliber_bullet"));
 
+    // Data-driven damage type for the vehicle hull running a living entity over (data/haloomnimotive/
+    // damage_type/vehicle_crush.json): the vehicle is the direct entity and its driver the cause, so
+    // the death message and kill credit point at the driver when there is one.
+    public static final ResourceKey<DamageType> VEHICLE_CRUSH_DAMAGE =
+            ResourceKey.create(Registries.DAMAGE_TYPE,
+                    ResourceLocation.fromNamespaceAndPath(MODID, "vehicle_crush"));
+
     // Deferred Register to hold creative mode tabs, registered under the "haloomnimotive" namespace.
     public static final DeferredRegister<CreativeModeTab> CREATIVE_TABS = DeferredRegister.create(Registries.CREATIVE_MODE_TAB, MODID);
 
