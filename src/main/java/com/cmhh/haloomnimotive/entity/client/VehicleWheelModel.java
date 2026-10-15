@@ -125,7 +125,7 @@ public class VehicleWheelModel extends GeoModel<VehicleWheelEntity> {
             // let each bone decide - see applyAppearanceToBone for the four-case rule and why a verdict has
             // to carry down the subtree.
             for (GeoBone bone : baked.topLevelBones()) {
-                applyAppearanceToBone(bone, defaultAppearance, boundBones, hiddenBones, false, false);
+                applyAppearanceToBone(bone, defaultAppearance, boundBones, hiddenBones, false);
             }
         } catch (Exception e) {
             // Never let the appearance pass break rendering - fall back to showing all bones.
@@ -137,42 +137,41 @@ public class VehicleWheelModel extends GeoModel<VehicleWheelEntity> {
     //
     //   1. `appearance hide` hides the bone (and its subtree), even inside a shown subtree - the data says
     //      so explicitly, so it outranks everything else;
-    //   2. a bone inside a HIDDEN subtree is hidden (a hidden bone takes its whole subtree with it, which is
-    //      what makes hiding a container meaningful);
-    //   3. a bone inside a SHOWN subtree is shown (a shown bone carries its whole subtree - a mount and its
-    //      child geometry are one appearance piece);
-    //   4. otherwise the bone is shown if the chassis `default appearance` or an equipped part's binding /
-    //      `appearance cover` names it, and hidden if nothing names it.
+    // Visibility is decided BOTTOM-UP: a bone's children are resolved before the bone itself, because whether
+    // a bone must stay in the walk depends on whether anything under it still needs drawing.
     //
-    // Cases 2 and 3 are what make a cover recursive, and they are the point: an appearance PIECE is its
-    // geometry wherever the modeller parked it, which is routinely several levels below the named bone - the
-    // m274's own tires are wheelL*Turn -> bone2..bone17 and its barrel is `turret` -> `barrel`. Letting each
-    // bone decide only for ITSELF (the previous behaviour) renders the carrier bone and none of the piece,
-    // because every bone below it is named by nothing and so came out hidden.
+    // Why bottom-up: GeckoLib's renderRecursively does
+    //     if (bone.isHidden()) return;          // takes the WHOLE subtree with it
+    //     draw bone.getCubes();
+    //     if (bone.isHidingChildren()) return;  // truncates only the descent, own cubes stay
+    //     for (child : bone.getChildBones()) renderRecursively(child, ...);
+    // so a bone judged hidden by its own name alone would blank everything below it. Every chassis bone hangs
+    // off `root`, and `root` is named by nothing and carries no cubes of its own - judging bones top-down by
+    // their own name therefore hides `root` and the entire vehicle vanishes.
     //
-    // `setChildrenHidden(false)` is mandatory at every visited bone: GeckoLib's setHidden(x) also calls
-    // setChildrenHidden(x), so without it a container bone's own verdict would blank everything under it and
-    // the walk below would have nothing to say.
-    private void applyAppearanceToBone(GeoBone bone, List<String> defaultAppearance, Set<String> boundBones,
-                                       List<String> hiddenBones, boolean parentShown, boolean parentHidden) {
-        boolean shown;
-        if (hiddenBones.contains(bone.getName())) {
-            shown = false;
-        } else if (parentHidden) {
-            shown = false;
-        } else if (parentShown) {
-            shown = true;
-        } else {
-            // A `null` default appearance means "show everything" - the pre-existing behaviour for a chassis
-            // that authors no such list.
-            shown = defaultAppearance == null
-                    || defaultAppearance.contains(bone.getName()) || boundBones.contains(bone.getName());
-        }
-        bone.setHidden(!shown);
-        bone.setChildrenHidden(false); // each child decides for itself, via this same walk
+    // The two flags are therefore written explicitly and independently:
+    //     visible(bone)   = parentVisible && !hide && (named || hasCubes || anyChildVisible)
+    //     childrenHidden  = !(visible || anyChildVisible)
+    // `root` is unnamed and cube-less but HAS a visible subtree, so it stays visible without drawing geometry
+    // and the walk passes through - which is exactly what the `childrenHidden` half is for. A bone matched by
+    // `appearance hide` hides its own cubes as well as its subtree (`hide` beats `cover` and the default list),
+    // so hiding `glass` is exact.
+    private boolean applyAppearanceToBone(GeoBone bone, List<String> defaultAppearance, Set<String> boundBones,
+                                          List<String> hiddenBones, boolean parentVisible) {
+        boolean anyChildVisible = false;
         for (GeoBone child : bone.getChildBones()) {
-            applyAppearanceToBone(child, defaultAppearance, boundBones, hiddenBones, shown, !shown);
+            if (applyAppearanceToBone(child, defaultAppearance, boundBones, hiddenBones, true)) {
+                anyChildVisible = true;
+            }
         }
+        boolean hide = hiddenBones.contains(bone.getName());
+        boolean named = defaultAppearance == null
+                || defaultAppearance.contains(bone.getName()) || boundBones.contains(bone.getName());
+        boolean visible = parentVisible && !hide && (named || !bone.getCubes().isEmpty() || anyChildVisible);
+        bone.setHidden(!visible);
+        // Children were already given their own verdicts above, so never let this bone's flag cascade into them.
+        bone.setChildrenHidden(!(visible || anyChildVisible));
+        return visible;
     }
 
     // Public entry for the design desk preview (which renders via defaultRender and so doesn't get
