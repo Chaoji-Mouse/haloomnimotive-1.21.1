@@ -33,6 +33,7 @@
 - **通用载具实体 `vehicle_wheel` + 全数据驱动物理已完成**：质量、转向半径、高速锁舵、抓地极限、爬坡高度、电子稳定、可靠度全部由"底盘 + 已装配件"聚合而来。子系统见 [new-physics.md](new-physics.md)。
 - **动力总成已完成**：引擎**扭矩曲线**（转速 → N·m）× **变速箱齿比**（独立配件，自动换挡、换挡转速由引擎功率峰值推导）× **涡轮增压器**（独立配件，带迟滞/起压/掉压）三者自由组合；轮胎半径参与齿比（换轮胎会改变极速）；倒挡走真实齿比；**腾空时给油会空转**（转速脱离车轮由油门控制）。完整原理与公式见 **[powertrain.md](powertrain.md)**。
 - **炮塔/武器系统已完成**：数据驱动的炮塔回转（速度 + 角度限制）、炮手相机与投影准心、弹药消耗、弹匣/装填、单发与全自动、命中爆炸（可破坏地形）。见 [attachmentsdatasample.md](attachmentsdatasample.md) 的 `m41hmg` 段。
+- **引擎音效系统已完成**：引擎配件 JSON 的 `sound` 对象给出 `file`（包内 `assets/<ns>/sounds/<目录>/`）、`volume` 总增益，以及 `idle` + `1`…`N` + `redline` 的循环层（层位**以怠速为 0、红线为 1**，不写就自动等分，加/减一个编号文件即自动重铺）；另有可选的 `start.ogg`（上车点火）与 `shift.ogg`（换挡）。系统按转速把循环层交叉淡入淡出，并叠加载荷、怠速抖动与距离淡出；**引擎只在驾驶位有玩家时运转**（无人即停）。**纯数据驱动、零注册**（重写 `SoundInstance.resolve()` 绕过 `sounds.json`，音频不需要复制到模组命名空间），汽油/柴油 V8 与 V12 已接入。见 [engine-sound.md](engine-sound.md)。
 - **两个方块 GUI 已完成**：设计台（选底盘/配件、实时显示重量/极速/0-100/可靠性/生命值/爬坡、生成蓝图）与车床（按蓝图与材料造车）。
 - **车钥匙与蓝图物品已完成**：蓝图记录配置，车床产出绑定数据的车钥匙，右键放出/收回载具。
 - **驾驶 HUD**：速度表盘（有动力总成时复用同一套贴图作**转速表**，表针平滑扫过）、生命值、侧向 G、挡位（R/N 用贴图、前进挡用文字数字）、炮手准心与开火热度着色。
@@ -66,6 +67,7 @@ haloomnimotive-1.21.1/
 │   │   ├── HaloOmniMotiveClient.java  # 客户端：方块实体渲染器、驾驶 HUD、键位、瞄准/开火发送、相机与 FOV
 │   │   ├── Config.java                # ModConfig（含注册内容包的 CUSTOM_PACKS）
 │   │   ├── VehicleRiderInputEvents.java # 骑乘时的原版输入拦截
+│   │   ├── client/sound/              # 引擎音效：EngineSoundManager（混音）+ EngineSoundInstance（单声道）
 │   │   ├── block/                     # 方块：design_desk / lathe / 多格基类 / 填充方块
 │   │   ├── block/entity/              # 方块实体（GeckoLib GeoBlockEntity）+ client/ 模型与渲染器
 │   │   ├── command/                   # 调试命令：/haloomi test [engine] [transmission] [turbo]、/haloomi fire
@@ -100,6 +102,7 @@ haloomnimotive-1.21.1/
 | [architecture.md](architecture.md) | 架构：平台 + 拓展包、物理类型系统、载具框架 |
 | [new-physics.md](new-physics.md) | **现行物理总览**：数据驱动属性、模块化子系统 |
 | [powertrain.md](powertrain.md) | **动力总成**：引擎扭矩 / 变速箱 / 涡轮 / 倒挡 / 空转 |
+| [engine-sound.md](engine-sound.md) | **引擎音效**：`sound` 对象（`file`/`volume`）、`idle`+`1`…`N`+`redline` 的分层与「怠速为 0、红线为 1、自动平分」的层位语义、`start`/`shift` 一次性音效、驾驶位有人才运转、转速交叉淡入淡出与载荷/抖动/距离处理、零注册原理 | 给引擎配声音时 |
 | [attachmentsdatasample.md](attachmentsdatasample.md) | **配件数据规范**（写配件 JSON 必读） |
 | [m12datasample.md](m12datasample.md) | **底盘数据规范**（写底盘 JSON 必读） |
 | [content.md](content.md) | 内容规划：载具清单、疣猪号系统 |

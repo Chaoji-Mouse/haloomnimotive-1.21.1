@@ -2,6 +2,7 @@ package com.cmhh.haloomnimotive.entity;
 
 import com.cmhh.haloomnimotive.HaloOmniMotive;
 import com.cmhh.haloomnimotive.pack.model.ExplosionDef;
+import com.cmhh.haloomnimotive.pack.model.WeaponSoundSpec;
 
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.nbt.CompoundTag;
@@ -53,6 +54,10 @@ public class LargeCaliberBulletEntity extends Projectile {
     private double distanceFlown;                          // metres travelled from the muzzle
     private int maxLifeTicks = DEFAULT_LIFE_TICKS;
     private ExplosionDef explosion = ExplosionDef.NONE;    // optional impact blast (pack `explosion` object)
+    // The firing weapon's `sound` block, carried by the round so the impact can be scored against the RIGHT
+    // gun's audio (see onHitEntity + ImpactSoundDispatcher). EMPTY for a round with no weapon behind it (the
+    // /haloomi fire debug command), which is exactly the "this shot has no authored impact audio" case.
+    private WeaponSoundSpec weaponSound = WeaponSoundSpec.EMPTY;
 
     public LargeCaliberBulletEntity(EntityType<? extends LargeCaliberBulletEntity> type, Level level) {
         super(type, level);
@@ -82,18 +87,26 @@ public class LargeCaliberBulletEntity extends Projectile {
         this.explosion = explosion == null ? ExplosionDef.NONE : explosion;
     }
 
+    // The firing weapon's audio (null -> none), used ONLY for the entity-impact one-shots (hit / super_hit /
+    // kill). Flight never reads it, so this is not synced: both ends only need the ballistics.
+    public void setWeaponSound(WeaponSoundSpec sound) {
+        this.weaponSound = sound == null ? WeaponSoundSpec.EMPTY : sound;
+    }
+
     // Convenience spawn + fire (no falloff / default lifetime - e.g. the /haloomi fire debug command).
     // Adds a bullet owned by `owner` at `muzzle`, flying along `dir` at `speed` m/s dealing `damage` HP.
     // Caller is the server (level.addFreshEntity).
     public static LargeCaliberBulletEntity shoot(Level level, Entity owner, Vec3 muzzle, Vec3 dir,
             double speed, float damage) {
-        return shoot(level, owner, muzzle, dir, speed, damage, 0.0, 0.0, DEFAULT_LIFE_TICKS, ExplosionDef.NONE);
+        return shoot(level, owner, muzzle, dir, speed, damage, 0.0, 0.0, DEFAULT_LIFE_TICKS, ExplosionDef.NONE,
+                WeaponSoundSpec.EMPTY);
     }
 
     // Full ballistic spawn used by the turret firing system (see VehicleWheelEntity.updateWeapons).
+    // `weaponSound` is the firing weapon's audio, carried only for the impact one-shots.
     public static LargeCaliberBulletEntity shoot(Level level, Entity owner, Vec3 muzzle, Vec3 dir,
             double speed, float damage, double decayStart, double rangeM, int lifeTicks,
-            ExplosionDef explosion) {
+            ExplosionDef explosion, WeaponSoundSpec weaponSound) {
         LargeCaliberBulletEntity bullet = new LargeCaliberBulletEntity(HaloOmniMotive.LARGE_CALIBER_BULLET_ENTITY.get(), level);
         bullet.setOwner(owner);
         bullet.setPos(muzzle.x, muzzle.y, muzzle.z);
@@ -106,6 +119,7 @@ public class LargeCaliberBulletEntity extends Projectile {
         bullet.setBallistics(decayStart, rangeM);
         bullet.setMaxLifeTicks(lifeTicks);
         bullet.setExplosion(explosion);
+        bullet.setWeaponSound(weaponSound);
         level.addFreshEntity(bullet);
         return bullet;
     }
@@ -339,18 +353,27 @@ public class LargeCaliberBulletEntity extends Projectile {
         Entity target = result.getEntity();
         if (!this.level().isClientSide) {
             float hitDamage = this.effectiveDamage(); // distance falloff applied at the impact point
+            boolean connected = false;
             if (hitDamage > 0.0f) {
                 // Direct = the round itself, causing = the shooter (gunner) - so kill credit and the
                 // "was shot by" death message point at the player, and VehicleWheelEntity.hurt's
                 // reliability damage reduction sees a Projectile direct entity.
                 DamageSource source = this.damageSources().source(
                         HaloOmniMotive.LARGE_CALIBER_BULLET_DAMAGE, this, this.getOwner());
-                if (target.hurt(source, hitDamage) && target instanceof LivingEntity living
-                        && !living.isDeadOrDying()) {
+                connected = target.hurt(source, hitDamage);
+                if (connected && target instanceof LivingEntity living && !living.isDeadOrDying()) {
                     // Gentle impact knockback away from the shot (magnitude fixed for now).
                     Vec3 dir = this.getDeltaMovement().normalize();
                     living.knockback(0.6, dir.x, dir.z);
                 }
+            }
+            // The crew's impact feedback, scored off what the round actually did. Gated on `hurt()`'s answer
+            // rather than on the round landing, so an invulnerable target (a shield deflection, a creative
+            // player, an already-dying mob) does not report a hit that never registered - the same rule the
+            // damage itself follows. See ImpactSoundDispatcher.
+            if (connected) {
+                ImpactSoundDispatcher.dispatch(target, hitDamage, this.weaponSound, result.getLocation(),
+                        this.getOwner());
             }
             this.detonate(result.getLocation());
             // Incendiary impact: a burst of lava sparks off the target at the hit point.

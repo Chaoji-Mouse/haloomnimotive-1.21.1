@@ -17,7 +17,7 @@
     ],
     "final drive": 6.41,
     "reverse ratio": -4.94,
-    "shift time": 4
+    "shift time": 10
   },
   "recipe": [
     "minecraft:iron_block 3",

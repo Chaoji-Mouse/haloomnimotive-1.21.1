@@ -4,6 +4,7 @@
   "model": "default_vehicle:geo/appearance/turret_hmg.json",
   "texture": "default_vehicle:textures/appearance/turret_hmg.png",
   "crosshair": "default_vehicle:textures/hud/crosshair_hmg.png",
+  "crosshair center dot": "default_vehicle:textures/hud/center_dot1.png",
   "animation": "default_vehicle:animations/turret_hmg.animation.json",
   "mass": 100,
   "health": 20,
@@ -24,12 +25,19 @@
       "cooldown": 1,
       "damage": 6,
       "initial speed":1000,
-      "spread": 3,
+      "spread": 1,
       "range": 128,
       "decay start": 64,
       "magazine type": "chain",
       "fire mode": "automatic",
-      "life":1
+      "life":1,
+      "sound": {
+        "fire": "default_vehicle:sounds/appearance/weapon/hmg_fire",
+        "hit": "default_vehicle:sounds/appearance/weapon/hit",
+        "super_hit": "default_vehicle:sounds/appearance/weapon/super_hit",
+        "kill": "default_vehicle:sounds/appearance/weapon/kill",
+        "volume": 1
+      }
     }
   ],
   "view":{

@@ -14,6 +14,8 @@
 | [content.md](content.md) | 内容规划：默认包载具清单、疣猪号系统（属性 / 自定义 / 可靠度 / 制作流程） | 开发内容时 |
 | [new-physics.md](new-physics.md) | **现行物理总览**：数据驱动属性、模块化子系统、抓地/爬坡/悬挂/可靠度/电子稳定 | 开发物理时（**读这个，不是 physics.md**） |
 | [powertrain.md](powertrain.md) | **动力总成**：引擎扭矩曲线、变速箱齿比与自动换挡、涡轮增压、倒挡、腾空空转；含现实原理与代码改法 | 调驾驶手感 / 做引擎变速箱内容时 |
+| [engine-sound.md](engine-sound.md) | **引擎音效**：`sound` 对象（`file`/`volume`）、`idle`+`1`…`N`+`redline` 的分层与「怠速为 0、红线为 1、自动平分」的层位语义、`start`/`shift` 一次性音效、驾驶位有人才运转、转速交叉淡入淡出与载荷/抖动/距离处理、零注册原理 | 给引擎配声音时（**必读**） |
+| [grade.md](grade.md) | **爬坡减速（坡度阻力）**：为什么上坡掉速而下坡加速、为什么重力项与车重无关、为什么用 `tan` 而不是 `sin`、`Crr` 如何从轮胎抓地推出、牵引极限 `tan θ ≤ mu` 为何是推论而非规则、以及「不会溜车」这个取舍的由来 | 调爬坡手感 / 改轮胎数据 / 排查坡道行为时 |
 | [attachmentsdatasample.md](attachmentsdatasample.md) | **配件数据规范**：每个配件类型的可填字段与含义（轮胎 / 引擎 / 变速箱 / 涡轮 / 悬挂 / 炮塔 / 电子设备） | 写配件 JSON 时（**必读**） |
 | [m12datasample.md](m12datasample.md) | **底盘数据规范**：底盘字段、附件槽位表、座位与外观 | 写底盘 JSON 时（**必读**） |
 | [m12-animation.md](m12-animation.md) | 动画：GeckoLib 骨骼 / 动画名约定 / 轮子与炮塔动画驱动 | 做模型动画时 |
@@ -36,7 +38,9 @@
 | 我要做的事 | 读这些 |
 | --- | --- |
 | 调驾驶手感 / 懂引擎变速箱怎么算 | [powertrain.md](powertrain.md) → [new-physics.md](new-physics.md) |
+| 调爬坡手感 / 懂坡度阻力怎么算 | [grade.md](grade.md) |
 | 写一个新配件（轮胎/引擎/变速箱/涡轮/悬挂/炮塔…） | [attachmentsdatasample.md](attachmentsdatasample.md) |
+| 给引擎配 / 换声音 | [engine-sound.md](engine-sound.md) |
 | 写一个新底盘 / 加附件槽位 | [m12datasample.md](m12datasample.md) |
 | 做模型动画 | [m12-animation.md](m12-animation.md) |
 | 改炮塔武器的弹药/弹匣/爆炸 | [attachmentsdatasample.md](attachmentsdatasample.md) 的 `m41hmg` 段 |

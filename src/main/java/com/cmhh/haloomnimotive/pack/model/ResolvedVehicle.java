@@ -27,6 +27,11 @@ public record ResolvedVehicle(
         List<AccelPhase> accelerationPhases,
         String fuel,
         double maxFuelConsumption,
+        // Cranking time in TICKS before the engine will run, from the equipped engine part's `startup time`
+        // (0 = starts instantly). While it counts down the engine produces no torque and no noise, which is
+        // what makes a V8 take a moment to catch. The value is the SLOWEST equipped part, so bolting on a
+        // second engine cannot make the vehicle start faster than either of them.
+        int startupTicks,
         double turnRadiusMultiplier,
         double lockTriggerRatio,
         double lockMaxRatio,
@@ -43,5 +48,16 @@ public record ResolvedVehicle(
         // PackManager.boneAnchors), or the chassis slot's vehicle-local obbs as the fallback.
         // Each entry carries the joint pivots it must additionally rotate about (turret yaw / barrel
         // pitch, see ResolvedObb) - those are empty for chassis-body, slot and joint-less part boxes.
-        List<ResolvedObb> obbs) {
+        List<ResolvedObb> obbs,
+        // The chassis's VANILLA collision box (square footprint side + height, bottom at the entity's Y).
+        // This is the box the game collides the vehicle with - distinct from `obbs`, which is the rotated
+        // outline used for damage / bullet hits / block breaking (see HitboxDef). Never null.
+        HitboxDef hitbox,
+        // Base-model bones HIDDEN because the slot they belong to is occupied ("appearance hide", the
+        // union over the equipped parts - see AttachmentDef). These beat both the chassis `default
+        // appearance` and any `appearance cover`, and hide their descendants with them. Never null.
+        List<String> hiddenBones,
+        // The chassis's one-shot audio (fall / crash / hurt / skid / brake). Never null; EMPTY means those
+        // events are silent (see ChassisSoundSpec). The client's vehicle sound system plays from this.
+        ChassisSoundSpec sound) {
 }

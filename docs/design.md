@@ -50,6 +50,34 @@ com.cmhh.haloomnimotive
 - 沿用 NeoForge **`DeferredRegister`** 模式注册方块 / 物品 / 实体 / 创造标签等；
 - 注册 ID 与命名规范见 §1。
 
+### 3.1 ⚠️ 铁律：`VehicleWheelEntity` **不能新增任何 `SynchedEntityData` 字段**
+
+**实测结论（在游戏里跑出来的，不是推断）：**
+
+| 该类的 accessor 数量 | 结果 |
+| --- | --- |
+| **19（当前）** | 正常运行：世界能进、设计台能开、无报错 |
+| **20（+1 个，加在哪儿都一样）** | `Entity.<init>` → `SynchedEntityData$Builder.build()` 抛 `IllegalStateException: Entity class VehicleWheelEntity has not defined synched data value N` |
+
+**失败点在实体构造函数里**，所以与存档内容无关：载具创建不出来，**并且所有会碰到它的界面一起崩**（设计台的预览在 `VehicleViewport` 里直接 `new VehicleWheelEntity(...)`）。表现就是"车没了 + 打开蓝图站/设计台崩溃"。
+
+**机制（已用字节码确认）：**
+
+```java
+// ClassTreeIdRegistry.define(cls)   发号 = getLastIdFor(cls) + 1，而该查询会“向上遍历父类”
+//                                   → 原版 Entity 自己以 Entity.class 注册了 8 个（DATA_SHARED_FLAGS_ID .. DATA_TICKS_FROZEN）
+//                                   → 所以本类 accessor 的编号从 8 开始（实测 [8, 9, … 26]）
+// SynchedEntityData.Builder(entity) itemsById = new DataItem[最高 id + 1]
+//                                   → 0..7 这些槽“本类永远填不到”
+// SynchedEntityData.Builder.build() 遍历 itemsById，遇到第一个 null 就抛上面那个异常
+```
+
+**因此规则是：不要给这个类加同步字段**（不是"要加在末尾"——加在末尾也一样崩，这一点我先判断错了、又被实测推翻）。若确有状态必须让远端客户端看到，走 **`network/` 自定义包**，或从**已经同步的字段**推导。
+
+> **真实事故（2026-10-08）**：给轮胎打滑加 `WHEEL_SPIN` 时先插在 `REVERSING` 之后（第 8 位），导致既有存档里的载具加载失败、设计台崩溃；**随后把它移到末尾仍崩**（`value 27`）。最终修复是**完全去掉该字段**，打滑视觉改为只服务本地驾驶员。两次都记在 devlog 里。
+
+**落地要求**：任何"想加同步字段"的念头，**先停下来**——先确认远端是否真的需要它；需要就走自定义包。改动后要实测进入世界并打开设计台。
+
 ## 4. 内容包格式约定
 
 > 结构见 [architecture.md](architecture.md) §4。**完整字段规范**见 [m12datasample.md](m12datasample.md)（底盘）与 [attachmentsdatasample.md](attachmentsdatasample.md)（配件）——下面只是速览。调教系统仍待设计。

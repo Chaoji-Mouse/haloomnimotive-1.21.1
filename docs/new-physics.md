@@ -19,14 +19,14 @@
 | **电子稳定** | 电子设备 `electronic stability` | 甩尾时按速度-方向夹角（slide 角，度）对**正打**（with-turn）转向**锁舵**（打舵目标 × 灵敏度）；节点间线性、两端钳制，首节点必须 `sensitivity:1`；反打不受影响 |
 | **抓地极限** | 轮胎 `maximum lateral g`（默认 1.0） | 甩尾进入阈值；恢复 = ×0.5 |
 | **爬坡高度** | 轮胎 `overcoming heights`（默认 2） | `maxUpStep` |
-| **轮胎半径** | 轮胎 `wheel radius`（默认 0.35） | 动力链最后一环：车轮转速 × 半径 = 车速。换轮胎会改变极速（[powertrain.md](powertrain.md) §2.5） |
+| **轮胎半径** | 轮胎 `wheel radius`（默认 0.35） | 动力链最后一环：车轮转速 × 半径 = 车速。换轮胎会改变极速（[powertrain.md](powertrain.md) §2.7） |
 | **引擎扭矩** | 引擎 `engine`（`idle rpm` / `redline` / `torque`） | 转速 → 扭矩（N·m）曲线，是**新**动力模型的本体 |
 | **变速箱齿比** | 变速箱 `gearbox`（`gears` / `final drive` / `reverse ratio` / `shift time`） | 换挡转速由引擎功率峰值自动推导，不填 |
 | **强制进气** | `turbo`（`boost` / `spin up ratio` / `full boost ratio` / `lag`） | 引擎扭矩的倍率；单涡轮 / 双涡轮 / 机械增压共用该槽位。两个转速是**红线的比例**，所以同一件适配任何引擎；`lag 0` = 机械增压（无迟滞） |
 | **引擎曲线（回退）** | 引擎 `acceleration phase` | **只有没装变速箱时才用**：W 加速按速度段线性插值；末段 0 = 极速 |
 | **引擎效率** | 底盘 `engine efficiency`（默认 1，≥0） | **传动效率**：只乘在轮上力上，**不再封顶极速**（语义已变更，见 [powertrain.md](powertrain.md) §5.2） |
 | **燃料** | 引擎 `fuel` / `max fuel consumption` | 只聚合，不扣油 |
-| **极速** | 有变速箱时 = 末挡到红线；否则 = 引擎曲线末段速度 | 见 [powertrain.md](powertrain.md) §2.5 |
+| **极速** | 有变速箱时 = 末挡到红线；否则 = 引擎曲线末段速度 | 见 [powertrain.md](powertrain.md) §2.6 |
 
 ## 2. 模块化物理（VehicleWheelEntity）
 
@@ -84,7 +84,7 @@
 - **刹车** `brakeAccel()`：`BRAKE_REF(11) × (抓地力 maxLateralG / REF_GRIP=1.0) × (REF_MASS/mass)`。
   抓地越差刹车越弱、越重刹车越弱；m12（0.8g / 2865kg）≈ 9.2 m/s²，比旧固定 8.0（→ ~8.4）**略强**。甩尾侧向掉速也用同一刹车。
 - **自然减速** `NATURAL_DECEL`(2.5) 按质量缩放（`massScaled`）：越重滑行越远。
-- **倒挡**：有变速箱时速度上限 = **倒挡齿比到红线的车速**（由 `reverse ratio` 推导，不再是固定的"极速 1/6"）；无变速箱时仍是极速的 1/6。倒挡**只有"加速"这一支走齿比**，W（刹停）与滑行仍是常量、按质量缩放。详见 [powertrain.md](powertrain.md) §2.4。
+- **倒挡**：有变速箱时速度上限 = **倒挡齿比到红线的车速**（由 `reverse ratio` 推导，不再是固定的"极速 1/6"）；无变速箱时仍是极速的 1/6。倒挡**只有"加速"这一支走齿比**，W（刹停）与滑行仍是常量、按质量缩放。详见 [powertrain.md](powertrain.md) §2.6。
 - **甩尾转向惯性**：甩尾响应常量（`DRIFT_STEER_INERTIA`/`DRIFT_COUNTER_RESISTANCE`/`DRIFT_LOW_INERTIA_RESPONSE`）按质量缩放——越重惯性越大、甩尾越"钝"。
 - **G 力倾斜** `tiltDegPerG()`：参考 6°/g × (REF_MASS/mass)——越重倾斜越小（更稳）；m12 ≈ 6.3°/g 维持原手感。
 - 仍为固定常量的：转向爬升率、转弯掉速、滑移累积/衰减、抓地恢复、胎烟/碰撞伤害等（数据化收益低，保持原手感）。

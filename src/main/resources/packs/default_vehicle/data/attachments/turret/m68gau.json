@@ -4,6 +4,7 @@
   "model": "default_vehicle:geo/appearance/turret_gau.json",
   "texture": "default_vehicle:textures/appearance/turret_gau.png",
   "crosshair": "default_vehicle:textures/hud/crosshair_gau.png",
+  "crosshair center dot": "default_vehicle:textures/hud/center_dot1.png",
   "animation": "default_vehicle:animations/turret_gau.animation.json",
   "mass": 100,
   "health": 20,
@@ -35,6 +36,13 @@
         "damage": 10,
         "knockback": 1,
         "destroy blocks": true
+      },
+      "sound": {
+        "fire": "default_vehicle:sounds/appearance/weapon/gau_fire",
+        "hit": "default_vehicle:sounds/appearance/weapon/hit",
+        "super_hit": "default_vehicle:sounds/appearance/weapon/super_hit",
+        "kill": "default_vehicle:sounds/appearance/weapon/kill",
+        "volume": 1
       }
     }
   ],

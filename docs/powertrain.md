@@ -89,6 +89,26 @@
 
 > **注意**：`redline` 留在引擎，因为它是发动机的机械上限；换挡时机属于变速箱（§2）。
 
+#### 启动时间（`startup time`，部件级而非 `engine` 内）
+
+```
+"startup time": 40        // 单位 tick（20 tick = 1 秒）；缺省 / 0 = 上车即运转
+```
+
+引擎不会一上车就能用：`startup time` 走完之前**引擎不工作**。
+
+| 启动中（`isEngineCranking()`） | 启动后（`isEngineRunning()`） |
+| --- | --- |
+| 油门推力 **0**（`forwardDriveAccel` / `reverseDriveAccel` 都返回 0） | 正常出力 |
+| 转速 **0**、涡轮 **0**（转速表指 0） | 正常 |
+| 引擎**循环音不出声**（只有 `start.ogg` 点火声） | 循环层工作 |
+
+- 计时在**上车那一刻**开始，下车清零（引擎熄火），所以再上车要重新启动。
+- 多个引擎配件时取**最大值**，加装第二个引擎**不会**让车启动得更快。
+- **不需要新增同步字段**：`hasDriver()` 读的是已同步的 **SEATS 映射**（`getControllingPassenger` 走的就是它），两端在同一 tick 看到司机上车并确定性走完同一次倒计时 —— 这点很重要，因为推力是驾驶端**预测**的物理量，计时不一致会造成速度分叉。
+- 循环音的处理见 [engine-sound.md](engine-sound.md) §2.4。
+
+
 ### 1.3 物理公式
 
 ```
@@ -191,10 +211,10 @@ T(rpm)      = 扭矩曲线线性插值，两端钳制到首/末节点
 | --- | --- | --- | --- |
 | `gears` | — | 1 挡到 N 挡的齿比，正数，**至少 1 个** | 必填 |
 | `final drive` | — | 主减速比 | 必填 |
-| `reverse ratio` | — | 倒挡齿比。**取绝对值参与计算**，负号只是"这一挡反向"的标记；绝对值越大倒挡越慢（见 §2.4） | -4.8 |
+| `reverse ratio` | — | 倒挡齿比。**取绝对值参与计算**，负号只是"这一挡反向"的标记；绝对值越大倒挡越慢（见 §2.6） | -4.8 |
 | `shift time` | tick | 换挡期间动力中断时长 | 4 |
 
-> **`wheel radius`（轮胎滚动半径）在轮胎配件上，不在这里。** 它物理上就是轮胎的属性，而且它决定"车轮转一圈走多远"，是动力链的最后一环——放在轮胎上之后，**换轮胎真的会改变极速**（半径 0.34→0.36 约 ±6%）。见 §2.5。
+> **`wheel radius`（轮胎滚动半径）在轮胎配件上，不在这里。** 它物理上就是轮胎的属性，而且它决定"车轮转一圈走多远"，是动力链的最后一环——放在轮胎上之后，**换轮胎真的会改变极速**（半径 0.34→0.36 约 ±6%）。见 §2.7。
 
 > **没有 `shift up` 字段**。升挡转速**从引擎自动推导**（取扭矩曲线的功率峰值），见 §2.3。这样任意引擎配任意变速箱都不用重标换挡点。
 
@@ -232,41 +252,202 @@ int gearFor(double v) {
 
 理由不是省事，是**正确性**。物理在服务端（权威）和驾驶端（预测）各跑一遍（见 [VehicleWheelEntity.java:1602](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L1602) 的说明）。现有那些"存在但不联网同步"的状态（`drifting`/`slip`/`reversing`）之所以安全，是因为它们跑偏之后会**自我收敛**——`reversing` 在 0.5 m/s 附近翻转，那时受力几乎为零；`slip`/`drifting` 只影响偏航速率，而甩尾本身是指数衰减的。
 
-**挡位不一样**：它直接决定驱动力，是动力链里最大的一项，一旦两端不一致会正反馈进车速。做成纯函数后，只要两端车速一致，挡位就**必然一致**，不存在"只有一边升了挡"这种分叉。代价只是少了一点滞回感，而这张表**本来就不需要滞回**：同一挡内受力不会反转 `dv` 的符号，刹车时的降挡附加推力也压不过刹车力。
+**挡位不一样**：它直接决定驱动力，是动力链里最大的一项，一旦两端不一致会正反馈进车速。做成纯函数后，只要两端车速一致，挡位就**必然一致**，不存在"只有一边升了挡"这种分叉。
+
+> **挡位跟随车轮是刻意的**，甩尾中仍会选挡（见下面的"防抖"一节与本节末尾）。
 
 **换挡与动力中断**：
 
 ```
-每 tick（仅在地面、且不在甩尾时）：
-    若 未在换挡 且 gearFor(|v|) != 当前挡:
-        当前挡 = clamp(gearFor(|v|), 1, gears.length)
-        shiftTimer = shiftTime
+每 tick（仅在地面）：
+    if shiftTimer > 0: shiftTimer--
+    if cooldown > 0:                      // 反向换挡冷却
+        cooldown--
+        if cooldown == 0: cooldownDir = 0
+    next = gearFor(|v|)                   // 单阈值纯函数，见上
+    if next == 当前挡: downHold = 0; 返回
+    direction = signum(next - 当前挡)      // -1 = 降档
+    if direction < 0 and 油门 > 0: downHold++ else downHold = 0
+    if cooldown > 0 and direction == cooldownDir: 返回        // (1) 反向冷却
+    if direction < 0 and 油门 > 0 and downHold < 20: 返回      // (2) 踩油门降档保持
+    当前挡 = clamp(next, 1, gears.length)
+    shiftTimer = shiftTime
+    downHold = 0
+    cooldownDir = -direction; cooldown = GEAR_SHIFT_COOLDOWN_TICKS
 
 W 分支施加推力时：
-    cut = (shiftTimer > 0) ? SHIFT_TORQUE_SCALE : 1.0     // 0.35，不是 0
+    cut = (shiftTimer > 0) ? SHIFT_TORQUE_SCALE : 1.0     // 0.0，即完全断油
     if (shiftTimer > 0) shiftTimer--
     forward += driveAccel(v) × cut × DT
 ```
 
-- **换挡期间给 35% 而不是 0%**。完全断油在 0-100 里太伤：`shift time = 6` 配 3 次换挡要吃掉 0.9 秒。给 35% 既保留了顿挫感，数字上也更接近现有曲线，手感更顺。
-- **甩尾时冻结挡位**。`updateTurnDrag` 会让过弯掉速，甩尾中会因此掉挡，而掉挡带来的推力阶跃会扰动甩尾模型里精心配平的阻尼。真实自动挡在弯中也会保持挡位。甩尾那套代码是整个仓库里最精细的部分，**不要碰它**，加一行守卫就好。
-- **动力中断只在 W 分支生效**，所以松油门滑行时的降挡是无声无息的，不会出现"滑行中一顿"。
+#### 反复横跳的两道闸门（都在"减速挡位判定之后"，**不动阈值**）
 
-### 2.4 倒挡
+`gearFor` 是**单一阈值**的纯函数，所以车速停在阈值附近微小摆动时，挡位会在相邻两挡之间反复翻。两道**互相独立**的措施按需叠加：
+
+| | `GEAR_SHIFT_COOLDOWN_TICKS` = **11** | `GEAR_DOWNSHIFT_HOLD_TICKS` = **21** |
+| --- | --- | --- |
+| 作用 | **反向**换挡冷却 | **踩油门时**降档需连续满足 |
+| 时机 | 升档后 0.5 s 内不许降档；降档后 0.5 s 内不许升档 | 油门 > 0 时，降档条件必须**不间断**成立满 1 s 才降 |
+| 松油门 | 同样生效 | **不生效**——松油门降档立即执行 |
+| 实测 | 被拒 **10 tick = 0.50 s** | **精确 1.00 s** |
+
+- **只封锁"与上次相反"的方向**，所以**同方向的连续换挡永不被推迟**：甩尾一路降档（实测 4 次，0 次被拒）、爬坡一路升档（实测 4 次，0 次被拒）。若两个方向都封锁，甩尾就会被卡住——甩尾掉速快，一个窗口内能跨好几级阈值。
+- **两项不叠加**：`downHold` 在冷却期间**照常累加**，所以需求全程存在时是 `max(0.5, 1.0) = 1.0 s`，而不是 1.5 s（实测确认）。
+- **松油门不设保持**，因为滑行/刹车时的掉速是**真实意图**，延迟它没有意义；踩油门时的掉速多半是换挡自身的扭矩中断或一个坡，不该立刻掉挡。
+- **两个常量都各比"想要的 tick 数"多 1**，原因见下（自减/自增发生的时机不同）。
+- 抗抖实测：车速在阈值上 ±0.5 与 ±2.0 km/h 摆动 20 s，**换挡 0 次**。
+
+> **为什么冷却常量是 11 而不是 10**：`cooldown` 在 `updateGear()` **开头自减**、之后才比较，所以把它减到 0 的那个 tick **已经解除封锁**。想要"被拒 N tick"就得填 `N+1`。实测：填 10 只拒 9 tick（0.45 s），填 **11 拒 10 tick（0.50 s）**。
+>
+> **为什么保持常量是 21 而不是 20**：`downHold` 在**判定的同一 tick** 才自增，所以"达到目标值"发生在第 `目标-1` tick。实测：填 20 在第 19 tick 就换（0.95 s），填 **21 在第 20 tick 换（精确 1.00 s）**。
+
+> **注意这与"滞回（两条线）"无关**：阈值仍然**只有一条**，两道闸门只是限制**在边界上来回翻**的频率与持续性。曾经试过把降档判断点整体下移（滞回），两次都改坏了升挡手感，已全部撤销——见 §5.3。
+
+- **换挡期间给 0%，不是 35%**。`Powertrain.SHIFT_TORQUE_SCALE` 就是 `0.0`：一次换挡是**真正的扭矩中断**，这几 tick 里车只靠惯性滑行。这是刻意选的"狠"方案——代价是 `shift time` 现在**直接吃掉 0-100**，所以想要老版本那种温和手感，正确做法是把 `shift time` 做**短**（现代双离合方向），而不是保留部分推力。
+- **`shift time = N` 精确断油 N tick**（不是 N-1、也不是 N+1）。`updateGear()` 在**每 tick 最先**把 `shiftTimer` 减一，然后 `forwardDriveAccel()` 才读它，所以计时器为正的那 N 个 tick 各自都乘上 `cut = 0`；最后那个 tick 读到的已经是 0，正好恢复出力。
+- **动力中断只在 W 分支生效**，所以松油门滑行时的降挡是无声无息的，不会出现"滑行中一顿"。
+- **甩尾中仍然选挡**（`updateGear()` 无条件跑，没有任何甩尾守卫）。这是刻意的——挡位跟随车轮——但要有意识地知道它的副作用：甩尾中过弯掉速会降挡，而降挡带来的推力阶跃会扰动甩尾的配平。
+
+---
+
+### 2.4 换挡期间引擎**不空转**
+
+#### 它曾经空转过（两版，都已撤销）
+
+换挡"轰一脚"是这个模型里最容易被想要的东西，也被做过两次、撤过两次：
+
+| 版本 | 做法 | 为什么撤掉 |
+| --- | --- | --- |
+| v1：部分断油 | `cut = 0.35`，保留 35% 推力 | 换成"真断油"以表达真实的换挡顿挫 |
+| v2：换挡 blip | `Powertrain.shiftRpm(...)` + `SHIFT_BLIP_SPINUP_SECONDS = 0.18 s`，接地时转速脱离车轮、向红线自由升转 | 用户要求"换挡时引擎不应该空转，仅保留腾空时的空转" → **整体撤销** |
+
+v2 还撞上一个物理事实：**这套引擎的换挡点就在红线上**（功率峰值被 `Math.min(…, redline)` 钳住），所以 blip 根本没有上升余量，只能表现为"平压在 7000 然后掉到 5169"，看不到任何"轰"的效果。
+
+#### 现在：换挡就是扭矩中断
+
+```
+接地（grounded）：
+    rpm = rpmAt(|v|, 当前挡)        // 换挡前后都是这一条，没有第三个分支
+```
+
+**发动机不脱离车轮，就没有理由空转。** 接地时转速**恒**由车速经齿比推导，换挡期间也一样——`updateEngineSpeed()` 只有**两态**：接地 → `rpmAt(速度, 挡)`；腾空 → `airborneRpm(油门, 当前, dt)`。`Powertrain` 里**只剩 `airborneRpm` 一个自由升转入口**，全仓库没有 `shiftRpm` / `preShiftRpm` / `SHIFT_BLIP` 的残留。
+
+于是"换挡"这件事在模型里**只由一处表达**：`SHIFT_TORQUE_SCALE = 0.0` 的扭矩中断。转速的"掉"是**齿比的算术结果**，不是被模拟出来的动作：
+
+```
+换挡后转速 = 换挡点 × (新挡总齿比 / 旧挡总齿比)
+```
+
+实测（V8，`shiftUp = 7000`，race 胎 0.36，由各箱齿比直接算出）：
+
+| 变速箱 | 1→2 换挡点 | 换挡后转速 | 掉的转速 |
+| --- | --- | --- | --- |
+| `trans_4sp` | 53.1 km/h | 4571 | 2429 |
+| `trans_6sp` | 41.4 km/h | 5169 | 1831 |
+| `trans_8sp` | 39.0 km/h | 5582 | 1418 |
+| `trans_12sp` | 39.1 km/h | 6060 | 940 |
+
+这也解释了为什么 `attachmentsdatasample.md` 里说"**挡数越多，换挡后转速掉得越少**"：`trans_4sp` 的相邻齿比步长是 0.653、`trans_6sp` 是 0.736、`trans_8sp` 是 0.797、`trans_12sp` 是 0.866——步长越接近 1，掉转越少。
+
+#### 掉转"看得见"靠的是显示缓动，不是物理
+
+新挡转速是**单 tick 阶跃**到位（`trans_6sp` 那一下就是 7000 → 5169）。看到与听到的平滑来自**唯一的**一处缓动（`VehicleWheelEntity.updateEngineSpeed`），规则在 `Powertrain.displayEase(shiftTimer)`：
+
+```java
+public static float displayEase(int shiftTimer) {
+    if (shiftTimer >= MIN_SHIFT_EASE_TICKS) {          // 换挡中：时间常数 = 剩余窗口 / 5
+        float tauSeconds = Math.max(1.0e-4F, shiftTimer / 20.0F / 5.0F);
+        return 1.0F - (float) Math.exp(-0.05 / tauSeconds);
+    }
+    return 1.0F - (float) Math.exp(-0.05 / DISPLAY_RESPONSE_SECONDS);  // 非换挡：固定 0.2 s
+}
+```
+
+- `DISPLAY_RESPONSE_SECONDS = 0.20F`，在 20 Hz 下即每 tick 吃掉 0.7 的差值。
+- `MIN_SHIFT_EASE_TICKS = 2`：短于 2 tick 的换挡退回基础响应——更快的箱应该读成"瞬间咬合"，而不是抖一下。
+- 缓动**只在实体里做一次**，HUD 指针、引擎音效的混音、旁观者读的同步 `RPM` 三处读的是**同一个已缓动的数**。这一条是硬约束：混音器里曾经有一次独立缓动（`RPM_EASE`），当缓动被绑到换挡窗口时，两处各算一遍就会走偏。
+
+#### 为什么缓动必须绑在换挡窗口上
+
+这是同一个坑踩了两次的地方——**固定常数无论取多少，都只能对某一个 `shift time` 正确**：
+
+| 做法 | `shift time` | 结果 |
+| --- | --- | --- |
+| 固定 0.45/tick | 10 tick | **8 tick 才落到 1% 以内** → 窗口关掉时掉转还没播完，一大半掉转被吃掉 |
+| 固定 0.7/tick | 10 tick | **4 tick 就掉完 99%** → 剩下 6 tick（0.3 s）转速纹丝不动地等在断油里，指针"停"在换挡中途 |
+| 由剩余窗口推导 | **任意** | 扫降恰好在窗口关闭时落到位 |
+
+实测（`shift time` = 4 / 6 / 10 / 20 tick，窗口关闭时的完成度）：**99.1% / 99.9% / 100.0% / 100.0%**。
+
+**副产物**：`shift time` 现在**同时**决定断油时长与掉转快慢，两者永远对齐。把 `shift time` 调小，掉转自动变快，不会再留空档。
+
+#### 两个随之而来的细节
+
+- **换挡状态不落地**：腾空分支直接 `shiftTimer = 0`（"空中没有换挡能活着落地：落地时是咬合的，不是换挡中途"）。
+- **音效的"松油"也绑同一个窗口**：`EngineSoundManager.throttleEase(vehicle)` 用同一个 `MIN_SHIFT_EASE_TICKS` 与同一个"剩余窗口 / 5"推导——换挡被算作**松油门**（`SHIFT_TORQUE_SCALE = 0` 就是断了），否则会出现"耳朵已经回到带载音色、变速箱还在断油"的矛盾。详见 [engine-sound.md](engine-sound.md) §3.3。
+
+---
+
+### 2.5 断油限转器（红线的"闪烁"）
+
+#### 现实逻辑
+
+真实发动机撞到红线不是把转速**钉住**，而是**周期性地切断喷油**：转速掉一点、恢复喷油又爬上去、再切一次，如此往复。这个在红线下方来回踞动的摆动，就是驾驶者听到的限转器"**跳**"（bouncing off the limiter）。若不模拟它，转速表会冻结在红线上，声音也像合成器。
+
+#### 模型：占空比开关
+
+`VehicleWheelEntity.revLimiter(rpm)` 只作用在**显示的转速**（`displayRpm`，即指针、音效、同步 `RPM` 读的那个数），是三个常数：
+
+| 常数 | 值 | 含义 |
+| --- | --- | --- |
+| `LIMITER_HZ` | `4.0` | 断油—恢复的循环频率（8 tick 一周期） |
+| `LIMITER_DUTY` | `0.4` | 每个周期里断油占的比例（**3 tick 断油 + 5 tick 恢复**） |
+| `LIMITER_DROP_RATIO` | `0.05` | 谷底深度，**红线的 5%** |
+
+```
+revLimiter(rpm):
+    若 rpm < redline:  直接返回 rpm            // 没到限转器，什么都不做
+    limiterPhase += LIMITER_HZ × DT
+    limiterPhase -= floor(limiterPhase)        // 保持在 [0,1)，精度不会漂
+    若 limiterPhase >= LIMITER_DUTY:  return redline          // 恢复供油：坐回红线
+    return redline × (1 - LIMITER_DROP_RATIO × (1 - limiterPhase / LIMITER_DUTY))
+```
+
+- 门槛是 `rpm < redline` 就**原样放行**，所以日常驾驶完全不受影响；只有真的撞上限转器（低挡拉尽、腾空给油拉满）才会闪。
+- **限转器不是物理改动**。它和曾经那个换挡 blip 一样只塑造读数：`driveAccel()` 自己从车速重新推导转速，所以限转器**不可能**反馈进加速度，客户端也**不可能**因此与服务端分叉。
+- `limiterPhase` 是**无同步的本地状态量**，与 `boost` / `slip` 同类：两端跑同样的 tick 序列就一致（只有 `exp` 与取模，没有随机）。
+
+V8 的数值：谷底 = `7000 × 0.95 = 6650` rpm，所以指针在 **6650 ↔ 7000** 之间踞动。
+
+#### 为什么是 4 Hz，而不是真车的 8~12 Hz
+
+受**两个采样限制**，而且两个都必须考虑：
+
+1. **游戏 tick 是 20 Hz**：9.5 Hz 只有 **2.1 采样/周期**，已越过 20 Hz 能表示的上限，波形会**混叠成错误图案**；
+2. **音效还有转速缓动**（`displayEase` 在非换挡时每 tick 吃 0.7 ≈ 一个 **4 Hz 低通**）。
+
+也就是说 9.5 Hz 会**既混叠、又被缓动抹掉**，听感几乎什么都不剩。改成 4 Hz（8 tick 一周期）后两项都落进可承载范围。频率还刻意避开了机械抖动的 `JITTER_HZ = 6.3`，两者不会打拍。
+
+> 记录一次返工：这一版**先按 9.5 Hz 写完并通过编译**，是用无头探针量出"2.1 采样/周期"之后才回头改成 4 Hz 的。教训是"照搬真车数值"在这个 20 Hz 的仿真里必然踩坑。
+
+> **实测标注**：devlog 记的是"探针侧"的数字——转速表摆幅 **350 rpm**，而音效实际收到 **241 rpm（保留 69%）**（即缓动吃掉约 31% 的摆幅）。这两项均**未做真机试听**，摆幅的听感大小仍待验收。
+
+---
+
+### 2.6 倒挡
 
 #### 现实逻辑
 
 倒挡不是"反向的第一挡"，而是变速箱里一个**独立的固定挡位**：
 
-- 齿比通常与 1 挡相当甚至略大（约 3–5:1），因为它要克服同样的起步阻力，而且倒车时驾驶者视野差、需要低速可控；
+- 齿比通常与 1 挡相当甚至略大（约 3–5:1），因为它要克服同样的起步阻力，而倒车时视野差、需要低速可控；
 - 它同样经过**主减速比**，所以严格算下来倒挡极速 ≈ 1 挡极速。现实中之所以倒车不会开那么快，是驾驶者自觉 + 部分车型的 ECU 限速，**不是机械上做不到**；
 - 倒挡**没有同步器**，所以必须停车才能挂入——这就是"停稳才挂得上倒挡"的来源；
-- 倒挡**没有自动换挡**概念：它是固定挡，不存在挡位表；
-- 涡轮在倒挡同样起压（只要转速和负载够了），虽然现实中很少用到。
+- 倒挡**没有自动换挡**概念：它是固定挡，不进挡位表；
+- 涡轮在倒挡同样起压（只要转速和负载够），虽然现实中很少用到。
 
-#### 模型
-
-倒挡复用同一套扭矩曲线与涡轮，只是把齿比换成 `reverse ratio`：
+#### 模型：复用同一条扭矩曲线与同一个涡轮，只换齿比
 
 ```
 rpm_倒(v)   = max(idle, |v| / (2π·R) × |reverseRatio| × F × 60)
@@ -274,73 +455,97 @@ rpm_倒(v)   = max(idle, |v| / (2π·R) × |reverseRatio| × F × 60)
 倒挡极速    = redline × 2π·R / (60 × |reverseRatio| × F)
 ```
 
-**倒挡极速改由齿比推导，不再用 `maxSpeed/6` 这个魔法常量。** 这样"倒挡能开多快"就完全由 `reverse ratio` 决定，语义干净，而且和前进挡用的是同一套公式。
+**倒挡极速改由齿比推导，不再用 `maxSpeed/6` 这个魔法常量。** 这样"倒挡能开多快"完全由 `reverse ratio` 决定，语义干净，而且和前进挡用同一套公式。`reverse ratio` 的**绝对值越大，倒挡越慢**。
 
-`reverse ratio` 的**绝对值越大，倒挡越慢**。按 V8 的齿比（`redline 7000`、`F 6.41`、`R 0.35`）算：
+按出货数据实测（红线到极速，race 胎 0.36）：
 
-| `reverse ratio` | 倒挡极速 | 说明 |
-| --- | --- | --- |
-| -3.2 | 45 km/h | "与 1 挡同齿比"，物理上最真实，但倒车偏快 |
-| **-4.8** | **30 km/h** | **等价于旧行为（旧 `maxSpeed/6` ≈ 30 km/h），推荐默认** |
-| -6.0 | 24 km/h | 更保守，大车/重车手感 |
+| 变速箱 | `reverse ratio` | `final drive` | V8（7000） | L6（6000） | 柴油 V8（5200） | 电动机（12000） |
+| --- | --- | --- | --- | --- | --- | --- |
+| `trans_4sp` | -6.02 | 5.26 | **30.0 km/h** | 25.7 | 22.3 | 51.4 |
+| `trans_6sp` | -5.39 | 5.88 | **30.0 km/h** | 25.7 | 22.3 | 51.4 |
+| `trans_8sp` | -4.94 | 6.41 | **30.0 km/h** | 25.7 | 22.3 | 51.4 |
+| `trans_12sp` | -4.56 | 6.94 | **30.0 km/h** | 25.7 | 22.3 | 51.4 |
+| `trans_ele` | -7.83 | 6.94 | 17.5 | 15.0 | 13.0 | **30.0** |
 
-所以本方案的 `reverse ratio` 默认值从 -3.2 调整为 **-4.8**：既保留旧手感，又把它从一个魔法常量变成一条可解释、可调的齿比。
+四款多挡箱的 `reverse ratio × final drive` 都被标定在同一个值上（约 **31.7**），所以**同一台引擎配任何一款多挡箱，倒挡极速都相同**——这是有意的：`reverse ratio` 随 `final drive` 反比调整，换箱不会连带改掉倒挡手感。电动机配 `trans_ele` 恰好也是 30.0 km/h（7.83 × 6.94 = 54.3，红线 12000 抵消了更小的减速比）。
 
-#### 行为与代码改动
+#### 行为与代码
 
-`updateLongitudinal` 的倒挡分支（[:2016](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L2016)）**只改 S 分支**：
+`updateLongitudinal` 的倒挡分支（[VehicleWheelEntity.java:2530](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L2530)）**只有 S 分支走动力总成**：
 
 ```java
 if (this.reversing) {
     if (s) {
-        // 倒挡推进：走扭矩曲线 + 涡轮，用倒挡齿比放大
-        forward -= powertrain.driveAccelReverse(this.speed) * DT;
+        forward -= this.reverseDriveAccel() * DT;          // 走扭矩曲线 × 倒挡齿比 × 涡轮
+        forward = this.applyGrade(forward, gradeAccel);
     } else if (w) {
-        forward += massScaled(REVERSE_BRAKE) * DT;   // W = 刹停，常量不变
+        forward += massScaled(REVERSE_BRAKE) * DT;         // W = 刹停，常量 6.0 m/s²，不变
     } else {
-        forward += massScaled(NATURAL_DECEL) * DT;   // 滑行，常量不变
+        forward += massScaled(NATURAL_DECEL) * DT;         // 滑行，常量不变
     }
-    forward = Math.max(forward, -powertrain.reverseTopSpeedMs());
+    forward = Math.max(forward, -this.reverseMaxSpeed());  // 按方向封顶
     if (forward >= 0.0) { forward = 0.0; this.reversing = false; }
 }
 ```
 
 要点：
 
-- **只有 S（倒车加速）走动力总成**。**W 在倒挡语义上是"刹停然后往前开"，不是发动机扭矩**，所以 `REVERSE_BRAKE` 保持常量；滑行的 `NATURAL_DECEL` 同理（本次不做发动机制动）。把 W 也改成扭矩会让"刹停"这个动作变得又慢又不可控。
-- **倒挡免费获得涡轮迟滞**：`driveAccelReverse` 用同一个 `boost` 状态与同一条扭矩曲线，所以倒车也有起压与迟滞——真实，而且不需要额外代码。
-- **转速是真实推导的**，不再需要原方案里那个"倒挡转速只做显示、用 `[idle, shiftUp]` 对 `[0, 倒挡极速]` 线性映射"的假值。这是相对原方案的一个简化：倒挡既然走了齿比，转速自然就有定义，仪表可以直接显示。
-- **挂 R 时给一次换挡削减**（可选，建议做）：在 `this.reversing` 由 `false` 翻转为 `true` 的那一 tick 设 `shiftTimer = shiftTime`，模拟"停稳后挂入倒挡"。只有一行，且这是倒挡唯一能体现"挂挡"动作的地方。
-- **`gearFor()` 对倒挡不生效**：倒挡不进挡位表、不参与自动换挡。倒挡时 `gear` 固定记为 `R`。
-- **`rebuildVelocity` 的封顶要分方向**：现在是 `speed`（标量大小）统一封在 `getMaxSpeed()`（[:2093](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L2093)）。倒挡必须改成封在 `powertrain.reverseTopSpeedMs()`，否则齿比推导出来的倒挡上限会被前进挡的极速盖掉，倒挡能一路加到 180。
+- **W 在倒挡里的语义是"刹停然后往前开"，不是发动机扭矩**，所以 `REVERSE_BRAKE = 6.0 m/s²` 保持常量、按质量缩放；滑行的 `NATURAL_DECEL` 同理（本次不做发动机制动）。把 W 也改成扭矩会让"刹停"这个动作变得又慢又不可控。
+- **挂入条件**：`speed < REVERSE_ENTER_SPEED = 0.5 m/s` 且仍按着 S，并且此刻不在倒挡。进入时顺手清掉 `drifting` / `recovering` / `slip`（倒挡不甩尾）；`forward` 一旦回到 `>= 0` 就自动退出倒挡。
+- **`REVERSE_ACCEL = 2.0 m/s²` 是回退值**：只在**没有动力总成**（没装变速箱、或引擎没写 `engine` 块）时使用。有总成时它不起作用——但常量本身仍留在代码里作为旧路径的手感。
+- **倒挡免费获得涡轮迟滞**：`driveAccelReverse` 用同一个 `boost` 状态与同一条扭矩曲线，所以倒车也有起压与迟滞，不需要额外代码。
+- **转速是真实推导的**：`rpmReverse()` 同样带 `max(idle, …)` 钳制，所以停稳挂倒挡时转速表指怠速，倒车时有真实读数（不是假值、也不是死针）。
+- **封顶必须按方向分岔**（[VehicleWheelEntity.java:2666](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L2666)）：`rebuildVelocity` 里 `cap = reversing ? min(getMaxSpeed(), reverseMaxSpeed()) : getMaxSpeed()`。不分岔的话，齿比推导出来的倒挡上限会被前进挡极速盖掉，车能一路倒着开到 190。
+- **`gearFor()` 对倒挡不生效**：倒挡不进挡位表、不参与自动换挡。倒挡中 `shiftTimer` 也不为它重置。
+- **转向在倒挡里镜像**（[VehicleWheelEntity.java:2393](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L2393)）：`int turn = this.reversing ? (a ? 1 : -1) : (a ? -1 : 1)`——倒车轨迹方向与前进时**在驾驶者看来一致**（A 让车尾往左摆），这是真车的倒车行为。**前轮的视觉转向角不翻转**（真车方向盘与轮子是机械联动的）。
 
 #### 挡位编码（HUD / 同步）
 
-`GEAR` 这个 `entityData`（Int）用一套编码同时表达 R / N / 前进挡：
+`GEAR` 这个 `entityData`（Int）用一套编码同时表达 R / N / 前进挡（`gearForDisplay()`，[VehicleWheelEntity.java:2716](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L2716)）：
 
-| 值 | 含义 | HUD |
+| 值 | 条件 | 含义 |
 | --- | --- | --- |
-| `-1` | R（倒挡） | 现有的 `r.png` |
-| `0` | N（静止，`\|v\| < 0.5` 且未挂倒挡） | 现有的 `n.png` |
-| `1..N` | 前进挡 | 数字文本 |
+| `-1` | `reversing` | R（倒挡） |
+| `0` | 无动力总成且未倒车，**或**有总成且 `speed < 0.5` | N（静止 / 空挡） |
+| `1..N` | 其余 | 前进挡（写数字文本） |
 
-这样 §7.1 里"数字挡位只在 `\|v\| >= 0.5 && !isReversing()` 时画"的规则正好对上：R 与 N 用贴图，1~N 用数字，三者互不打架。
+`-1` / `0` 落回现有的 `r.png` / `n.png` 贴图，`1..N` 直接 `drawString` 画数字——三者互不打架，单速箱（`trans_ele`）不需要任何特判就会显示成 R / N / D。
 
-### 2.5 轮胎半径（"wheel radius"）放在轮胎上
+> **一处未实现（原始方案里有、代码里没有）**：原方案建议在 `reversing` 由假翻真的那一 tick 设 `shiftTimer = shiftTime`，用来模拟"停稳后挂入倒挡"的一次动力中断。**当前代码没有做这一步**，所以挂 R 是瞬间接合的。要做的话是一行，在 `updateLongitudinal` 那个 `forward >= 0.0` 的翻转处。
 
-`wheel radius` 是**车轮转一圈走多远**的换算系数，也就是动力链的最后一环：`车速 = 车轮角速度 × 半径`。它和一挡齿比、主减速比在公式里的地位完全一样，所以**改变轮胎半径等于改变整车的"总齿比"**——半径越大越"高"，极速更高、加速更肉。
+---
 
-物理上它显然属于轮胎，所以它写在**轮胎配件**里（和 `maximum lateral g` / `overcoming heights` 并列），不在变速箱里。带来的效果是**换轮胎真的会改变极速**：
+### 2.7 轮胎半径（`wheel radius`）放在轮胎上
 
-| 轮胎 | 半径 | 相对基准的极速 |
+`wheel radius` 是**车轮转一圈走多远**的换算系数，也就是动力链的最后一环：`车速 = 车轮角速度 × 半径`。它和 1 挡齿比、主减速比在公式里的地位**完全一样**，所以改变轮胎半径等于改变整车的"总齿比"——**半径越大越"高"：极速更高、轮上力更小（加速更肉）**。
+
+物理上它显然属于轮胎，所以它写在**轮胎配件**里（和 `maximum lateral g` / `overcoming heights` 并列），不在变速箱里。字段是部件级顶层键：
+
+```json
+"wheel radius": 0.35        // 米；0 / 缺失 = 未声明
+```
+
+出货数据（`data/attachments/wheel/*.json`）：
+
+| 轮胎 | `wheel radius` | 相对 0.35 的极速 | 相对 0.35 的轮上力 | 质量 |
+| --- | --- | --- | --- | --- |
+| `wheel_race` | **0.36** | ×1.0286 | ×0.972 | 20 |
+| `wheel_offroad` / `wheel_sport` | **0.35** | ×1.000（基准） | ×1.000 | 30 / 25 |
+| `wheel_street` / `wheel_drift` | **0.34** | ×0.9714 | ×1.029 | 20 / 20 |
+
+打包内的半径跨度是 **0.34~0.36（±3%）**，也就是约 **±6% 的极速差**——有区别，但不至于让某一条轮胎变成唯一解。
+
+**回退规则**：没装轮胎、或轮胎没写这个字段时，用 `Powertrain.DEFAULT_WHEEL_RADIUS = 0.35`（也就是内置齿比当初标定所依据的那条半径）。所以既有数据不会因为这次调整而改变。`wheelRadius <= 0` 会被 `Powertrain` 构造函数替换成 0.35，解析阶段 `PackManager` 也只在 `> 0` 时才采用配件值。
+
+V8 + `trans_6sp` 的实测（同一条引擎、同一套齿比，只换轮胎）：
+
+| 轮胎半径 | 极速 | 0-100 |
 | --- | --- | --- |
-| `wheel_race` | 0.36 | ×1.029 |
-| `wheel_offroad` / `wheel_sport` | 0.35 | ×1.000（基准） |
-| `wheel_street` / `wheel_drift` | 0.34 | ×0.971 |
+| 0.34 | 179.5 km/h | 7.80 s |
+| 0.35 | 184.8 km/h | 7.40 s |
+| 0.36 | 190.1 km/h | 7.40 s |
 
-打包内的半径跨度是 ±3%（0.34~0.36），也就是约 ±6% 的极速差——有区别但不至于让某个轮胎变成唯一解。**没装轮胎、或轮胎没写这个字段时回退到 0.35**，所以既有数据不会因为这次调整而改变。
-
-> 由此产生的一个连带影响：**极速不再只由变速箱决定**。反推 `final drive` 时要先定好用哪条轮胎，并且建议按**最大的那条**（0.36）算，确保任何搭配都不超过 200 km/h 上限。这一条已经反映在 §5.4 的标定表里。
+> 由此产生的一个连带影响：**极速不再只由变速箱决定**。反推 `final drive` 时要先定好用哪条轮胎，并且建议按**最大的那条（0.36）**算，确保任何搭配都不超过 200 km/h 上限。
 
 ---
 
@@ -356,23 +561,11 @@ if (this.reversing) {
 2. **涡轮迟滞（turbo lag）**——从踩下油门到建立增压有一段延迟，因为涡轮叶轮有惯量、排气要先把它吹起来。所以涡轮车的动力响应是"先等半秒，然后猛地来"，而不是像自然吸气那样线性跟脚。
 3. **泄压阀（wastegate）**——增压到设定值后废气被旁通，增压不再上升，扭矩进入平台区。所以增压曲线是"从起压转速升到满压转速，然后持平"。
 
-还有一个容易被忽略的真实特征：**升挡之后增压会掉**。因为升挡后转速下降，排气能量减少，增压回落，然后随着转速重新爬升再建立起来。这是涡轮车"换挡后有个再加速空档"的原因，也是这套模型做出来之后最能体现价值的地方。
+还有一个容易被忽略的真实特征：**升挡之后增压会掉**。升挡后转速下降、排气能量减少，增压回落，然后随转速重新爬升再建立起来。这是涡轮车"换挡后有个再加速空档"的原因，也是这套模型做出来之后最能体现价值的地方。
 
-```
-        扭矩
-         ↑          ┌──────── 自然吸气
-         │       ╱──┘
-         │    ╱
-         │ ╱
-         └──────────────────→ rpm
-                  ┌───────── 涡轮：起压前贴着 NA，起压后整体上抬
-              ╱───┘
-           ╱  ← 这一段就是"迟滞 + 起压"
-```
+### 3.2 数据字段（强制进气配件）
 
-### 3.2 数据字段（涡轮配件）
-
-新建 `data/attachments/turbocharger/*.json`：
+`data/attachments/turbocharger/*.json`，部件级 `turbo` 块：
 
 ```json
 {
@@ -386,431 +579,428 @@ if (this.reversing) {
     "spin up ratio": 0.42,
     "full boost ratio": 0.75,
     "lag": 0.4
-  },
-  "recipe": [ "minecraft:iron_ingot 4", "minecraft:redstone 6", "minecraft:hopper 1" ]
+  }
 }
 ```
 
 | 字段 | 单位 | 含义 | 缺省 |
 | --- | --- | --- | --- |
-| `boost` | — | 满压时的扭矩增益，`0.45` = +45% | 必填 |
-| `spin up ratio` | **红线的比例** | 起压转速（`redline × 该值`），此处增压为 0 | 必填 |
+| `boost` | — | 满压时的扭矩增益，`0.45` = +45% | 0 |
+| `spin up ratio` | **红线的比例** | 起压转速（`redline × 该值`），此处增压为 0 | 0 |
 | `full boost ratio` | **红线的比例** | 满压转速（`redline × 该值`），此处达到 `boost` | 1.0 |
 | `lag` | 秒 | 一阶滞后时间常数（涡轮迟滞） | 0.4 |
 
-**两个关键转速是"红线的比例"而不是绝对 rpm。** 因为涡轮是**独立配件**，同一颗涡轮要能装到任何引擎上——写死 2500 rpm 的话，装在红线 6000 的 L6 上是 42% 处，装在红线 7000 的 V8 上就变成 36% 处，等于换了台引擎就得重调一次涡伦。写成比例之后，同一颗涡轮在每台引擎上都落在**功率带里的同一个相对位置**：
+**两个关键转速是"红线的比例"而不是绝对 rpm。** 因为强制进气是**独立配件**，同一颗涡轮要能装到任何引擎上——写死 2500 rpm 的话，装在红线 6000 的 L6 上是 42% 处，装在红线 7000 的 V8 上就变成 36% 处，等于换台引擎就得重调一次。写成比例之后，同一颗涡轮在每台引擎上都落在**功率带里的同一个相对位置**。
 
-| | L6（红线 6000） | V8（红线 7000） |
-| --- | --- | --- |
-| `spin up ratio 0.42` → 起压 | 2520 rpm | 2940 rpm |
-| `full boost ratio 0.75` → 满压 | 4500 rpm | 5250 rpm |
+出货三件的实测对照（`spin`/`full` 换算成各引擎的绝对 rpm）：
 
-（当前 `turbo_std` 的值就是按"原来 L6 上 2500/4500"反推出来的，所以 L6 的手感与旧数据完全一致。）
+| 配件 | `boost` | `spin up ratio` | `full boost ratio` | `lag` | 质量 | 在 V8（7000） | 在 L6（6000） | 在电动机（12000） |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `turbo_std` | +45% | 0.42 | 0.75 | 0.4 s | 35 | 2940 / 5250 rpm | 2520 / 4500 | 5040 / 9000 |
+| `turbo_twin` | +52% | 0.28 | 0.62 | 0.22 s | 55 | 1960 / 4340 rpm | 1680 / 3720 | 3360 / 7440 |
+| `supercharger` | +34% | 0.08 | 0.45 | **0.0 s** | 50 | 560 / 3150 rpm | 480 / 2700 | 960 / 5400 |
+
+- **三件共用同一个配件标签 `turbocharger`**，所以一件车只能装一件强制进气，底盘槽位不用改（槽位显示名是"强制进气"而不是"涡轮增压器"，否则装机械增压时名字是错的）。
+- **`lag = 0` 就是零迟滞**：`TurboSpec.step` 在 `lagSeconds <= 1e-6` 时**直接返回目标值**，不经过指数。这正是机械增压（皮带直驱）与涡轮（等排气吹起来）的本质差别——`supercharger` 从怠速 560 rpm 就开始建压、随踩随有；`turbo_twin` 起压点最低但仍有 0.22 s 的滞后。
+- **`Powertrain` 本来就只持有一个 `turbo` 字段**，所以从"只有涡轮"扩展到"三件强制进气"没有改任何代码。
 
 ### 3.3 物理公式
 
 ```
-增压目标   spinUp = spinUpRatio × redline，fullBoost = fullBoostRatio × redline
-          target = clamp01((rpm - spinUp) / (fullBoost - spinUp))
-增压值     boost += (target - boost) × (1 - exp(-DT / lag))      // 一阶滞后
+增压目标   spinUp    = spinUpRatio × redline
+          fullBoost = fullBoostRatio × redline
+          target    = clamp01((rpm - spinUp) / (fullBoost - spinUp))
+增压值     boost += (target - boost) × (1 - exp(-DT / lag))
 有效扭矩   T_eff = T(rpm) × (1 + boostGain × boost)
 ```
 
-- `boost ∈ [0,1]` 是**带状态的量**，与 `slip`/`drifting` 属于同一类"存在但不联网同步"的本地状态：两端跑同样的 tick 序列就一致。`Math.exp` 是同一段代码，不存在实现差异。
+- `boost ∈ [0,1]` 是**带状态的量**，与 `slip` / `drifting` 属于同一类"存在但不联网同步"的本地状态：两端跑同样的 tick 序列就一致。`Math.exp` 是同一段代码，不存在实现差异。
 - 用一阶滞后而不是硬延迟，是为了让增压**连续**——硬延迟会让扭矩出现跳变，在 `DT = 1/20 s` 的离散仿真里手感很糙。
-- `T_eff` 是**齿轮前的扭矩**，所以涡轮增益会被齿比放大，低挡的扭矩增益效果远大于高挡——这与真实一致。
-- `boost` 跟着 `rpm` 走，所以**腾空空转时也在演化**（§1.4）：空中给油能把增压拉起来，落地带着增压出来。
+- `span <= 1e-6`（起压点与满压点重合）时退化成开关：`rpm >= fullBoost` 就返回 1，否则 0。
+- `T_eff` 是**齿轮之前**的扭矩，所以涡轮增益会被齿比放大，低挡的扭矩增益效果远大于高挡——这与真实一致。
+- `boost` 的输入是 **`displayRpm`**（不是 `rpmAt`），所以**腾空空转与限转器都会连带影响增压**：空中给油能把增压拉起来，落地带着现成的增压出来；而限转器造成的转速踞动也会让增压跟着轻微摆动（两者都是"两端同样的 tick 序列 → 同样的结果"，不会分叉）。
 
 ### 3.4 与换挡的联动（模型的价值所在）
 
 把 `boost` 状态接到换挡上一跑，几个真实特征会**自动**出现，不需要额外代码：
 
-- 起步：怠速时 `rpm < spinUp`，增压≈0，所以涡轮版**起步瞬间的推力与自然吸气版几乎一样**——这就是"涡轮车起步不猛"；
-- 中段：转速越过 `fullBoost` 后扭矩整体上抬，中段加速明显强于 NA；
-- **换挡后掉压**：升挡 → 转速掉回 `fullBoost` 以下 → 增压按 `lag` 回落 → 再随转速爬升重建。这就是涡轮车"换挡后有个空档"的来源。
+- **起步**：怠速时 `rpm < spinUp`（V8 上 `turbo_std` 起压 2940 rpm，怠速只有 800），增压≈0，所以涡轮版**起步瞬间的推力与自然吸气版几乎一样**——这就是"涡轮车起步不猛"；
+- **中段**：转速越过 `fullBoost` 后扭矩整体上抬，中段加速明显强于 NA；
+- **换挡后掉压**：升挡 → 转速掉回 `fullBoost` 以下 → 增压按 `lag` 回落 → 再随转速爬升重建。这就是"换挡后有个空档"的来源。
 
-因此 §5 的标定里，涡轮版**不去追 0 km/h 的加速度目标**（那在物理上不成立），而是保留 NA 的起步、强化中段。
+V8 + `trans_6sp`（race 胎 0.36，`shift time = 10`，当前数据）的实测：
+
+| 配置 | 极速 | 0-100 |
+| --- | --- | --- |
+| 无强制进气 | 190.1 km/h | 7.40 s |
+| `turbo_std` | 190.1 km/h | **6.00 s** |
+| `turbo_twin` | 190.1 km/h | **5.75 s** |
+| `supercharger` | 190.1 km/h | **6.05 s** |
+
+**极速三者完全相同**（强制进气不改红线，红线才是极速的定义值）。差别全在加速与"响应"上：`supercharger` 的峰值增益最低（+34%）但**没有迟滞**，数字上不是最好，它买的是随踩随有。0-100 这一个数字**体现不出**这个差别——这正是"强制进气的价值不在峰值"的意思。
 
 ---
 
-## 4. 三者如何合成：纯模型类
+## 4. 动力总成装配
 
-四个量需要被**运行时物理**和**设计台估算**同时使用：
+### 4.1 四个量如何合成
+
+三份独立数据（引擎 `engine` / 变速箱 `gearbox` / 涡轮 `turbo`）加上两个来自别处的量（轮胎 `wheel radius`、底盘 `engine efficiency`），合成为**唯一的推力公式**：
 
 ```
-rpm(v,g)      = max(idle, |v| / (2π·R) × g × F × 60)
-torque(rpm)   = 曲线插值(引擎)
-boost         = 一阶滞后(涡轮, rpm)                    ← 有状态
-gearFor(v)    = 换挡车速表(变速箱)
-topSpeedMs    = redline × 2π·R / (60 × gears[末] × F)
-driveAccel(v) = T(rpm, boost) × g × F × η / (R × mass)   ← η = 底盘 engine efficiency
-// 倒挡：g 换成 |reverseRatio|，方向取负（§2.4）
-reverseTopSpeedMs = redline × 2π·R / (60 × |reverseRatio| × F)
+rpm(v,g)      = max(idle, |v| / (2π·R) × g × F × 60)          // R = 轮胎半径（轮胎配件）
+T(rpm)        = 扭矩曲线插值（两端钳制）
+T_eff(rpm,bo) = T(rpm) × (1 + boostGain × boost)               // 无涡轮 = 原曲线
+driveAccel(v) = T_eff(rpm(v,g), boost) × g × F × η / (R × mass)
+topSpeed      = redline × 2π·R / (60 × gears[末] × F)
 ```
 
-必须抽成一个**不依赖任何 MC 类型的纯类**（如 `com.cmhh.haloomnimotive.pack.model.Powertrain`），两边共用同一份实现。
+- `η` = 底盘的 `engine efficiency`（传动效率）。
+- **单位自洽**：`mass` 本来就是 kg、`acceleration` 本来就是 m/s²，所以 `N·m × 传动比 / m = N`，`N / kg = m/s²`，整条链路**不需要任何换算系数**。km/h 只在设计台和 HUD 里出现。
+- 推力**不做 `massScaled` 的 1.5 次方缩放**：扭矩是以真实 N·m 写的，所以这里就是诚实的 `a = F/m`（指数 1.0）。`massScaled`（`(REF_MASS/mass)^1.5`）留在刹车 / 滑行 / 倒挡常量那一侧。这个不对称是**已知并有意接受**的：重装车会比旧曲线模型下**相对**更容易加速，同时相对更难刹车。
 
-理由：现在设计台的 0-100 是**手写了一份曲线积分**（`timeToSpeedKmh`，[DesignDeskScreen.java:626](../src/main/java/com/cmhh/haloomnimotive/menu/client/DesignDeskScreen.java#L626)），而它用的是"每段取两端加速度的算术平均当作常数"——对 V8 还算准（5.19 s vs 真值 5.03 s），对 L6 **差得很离谱**（显示 9 s，真值 7.27 s）。换挡参与进来以后这个偏差只会更大。共用一份实现，设计台显示的数字和实际开出来的数字才必然一致。
-
-建议的类结构：
+`Powertrain` 是一个**不依赖任何 MC 类型的纯数学类**，运行时物理与设计台估算**共用同一份实现**，所以设计台显示的数字与实际开出来的数字**不可能漂移**。
 
 | 类型 | 来源 | 内容 |
 | --- | --- | --- |
 | `TorqueNode(double rpm, double torque)` | 引擎 | 曲线节点 |
-| `EngineCurve(double idleRpm, double redline, List<TorqueNode>)` | 引擎 `engine` 块 | 引擎本体 |
-| `Gearbox(List<Double> gears, double finalDrive, double reverseRatio, int shiftTimeTicks)` | 变速箱 `gearbox` 块 | 传动（不含轮胎半径、不含升挡转速，见下） |
-| `TurboSpec(double boostGain, double spinUpRatio, double fullBoostRatio, double lagSeconds)` | 涡轮 `turbo` 块 | 增压（转速按红线比例表达） |
+| `EngineCurve(idleRpm, redline, List<TorqueNode>)` | 引擎 `engine` 块 | 引擎本体 + `powerPeakRpm()` |
+| `Gearbox(List<Double> gears, finalDrive, reverseRatio, shiftTimeTicks)` | 变速箱 `gearbox` 块 | 传动（**不含**轮胎半径、**不含**升挡转速） |
+| `TurboSpec(boostGain, spinUpRatio, fullBoostRatio, lagSeconds)` | 强制进气 `turbo` 块 | 增压（转速按红线比例表达） |
 | `Powertrain(EngineCurve, Gearbox, double wheelRadius, @Nullable TurboSpec, double efficiency)` | `resolve` 聚合 | 上面的公式 + `timeToSpeed(target, mass)` |
 
-`Powertrain` 是**类而不是 record**，因为它持有几个由上面三份数据**推导**出来、且算一次就该缓存的值：升挡转速 `shiftUp`、每个挡的换挡车速表 `shiftSpeed[]`、正/倒挡极速。`gearFor()` 每个 tick 都要走那张表，不能每 tick 重算（重算要扫一遍扭矩曲线求功率峰值）。轮胎半径作为独立参数传入，而不是塞进 `Gearbox`——它来自轮胎配件。`equals`/`hashCode` 按值实现，因为 `VehicleWheelEntity` 用它判断"动力总成是否变了"来决定要不要重置挡位。
+`Powertrain` 是**类而不是 record**，因为它持有几个由上面几份数据**推导**出来、且算一次就该缓存的值：升挡转速 `shiftUpRpm`、每个挡的换挡车速表 `shiftSpeedMps[]`、正/倒挡极速。`gearFor()` 每个 tick 都要走那张表，不能每 tick 重扫扭矩曲线求功率峰值。`equals` / `hashCode` 按值实现，因为 `VehicleWheelEntity` 用它判断"动力总成是否变了"来决定要不要重置挡位与增压——`resolve()` 每次都构造新实例，用身份比较会导致换个保险杠就重置变速箱。
 
-`timeToSpeed` 就是 §6.2 设计台 0-100 用的无头仿真：从 0 开始按 `DT = 1/20` 逐 tick 施加 `driveAccel`、按同一张表换挡、按同一套滞后更新 `boost`，直到达到目标车速。它与游戏内跑出来**逐 tick 一致**。
+### 4.2 `engine efficiency`（传动效率）
 
----
-
-## 5. 兼容与迁移
-
-### 5.1 回退路径
-
-新模型**只在同时具备 `acceleration phase` 之外的完整数据时启用**，即：引擎有 `engine` 块、且装了变速箱。否则完全走现有 `AccelPhase` 路径，一行不改。
-
-这样打包内的三个引擎可以一个一个迁移，迁移期间旧引擎照常工作；第三方包里的引擎也不会突然失效。等三个引擎 + 变速箱数据齐了，可以考虑把 `AccelPhase` 那条路径整个删掉，届时是纯代码清理。
-
-### 5.2 `engine efficiency` 的语义变化与数值调整
-
-它现在是"缩放引擎曲线的**速度节点**"，也就是**底盘封顶极速**的手段（[PackManager.java:1060](../src/main/java/com/cmhh/haloomnimotive/pack/PackManager.java#L1060)）。按已确认的选择，它改为**传动效率**：只乘在轮上力上，**不再限制极速**。
+它现在是**传动效率**：只乘在轮上力上，**不再封顶极速**。这是相对旧语义（缩放引擎曲线的速度节点、也就是底盘封顶极速的手段）的**语义变更**，已经在 `PackManager` 里落地。
 
 后果要写清楚：**以后想用底盘限制极速，得改齿比或 `redline`**，没有一键手段了。
 
-**`m12.json` 里的老数值 `1` 需要调整。** 现在的 `1` 在旧语义下是"不做任何缩放"，但在新语义下它等于"传动零损耗"，这在物理上不存在——真实传动系（变速箱齿轮 + 传动轴 + 差速器）大约有 **10~15% 的损失**。所以：
-
 | 底盘 | `engine efficiency` | 效果 |
 | --- | --- | --- |
-| 现在 | `1` | 轮上力无损失（不真实，且让所有底盘一样） |
-| **建议** | **`0.85 ~ 0.90`** | 轮上力 ×0.88 左右，作为传动损耗 |
-| 低效率底盘（如重型履带/老旧车） | `0.7 ~ 0.8` | 同样的引擎在它上面明显更肉，作为底盘差异化的一个手段 |
+| 现状（m12） | `1` | 轮上力无损失（不真实，且让所有底盘一样） |
+| **建议** | **`0.85 ~ 0.90`** | 轮上力 ×0.88 左右，作为传动损耗（变速箱齿轮 + 传动轴 + 差速器约 10~15%） |
+| 低效率底盘（重型履带 / 老旧车） | `0.7 ~ 0.8` | 同样的引擎装上去明显更肉，作为底盘差异化的手段 |
 
-注意这个改动**只影响加速快慢，不影响极速**（极速由齿比与 `redline` 决定）。所以填数据时要重新对一次 §5.4 的起步目标——把 `η` 算进 `T(起步)` 的反推里：
+V8 + `trans_6sp` 的实测：`η = 1` → 0-100 **7.40 s**；`η = 0.88` → **8.20 s**；极速 **190.1 km/h 一字不变**。（`η` 只影响加速度，验证了语义变更。）
 
-```
-T(起步) = A0 × REF_MASS × R / (gears[1] × F × η)
-```
-
-即 `η = 0.88` 时扭矩需求比 `η = 1` 高约 14%。
+> **未落地**：`m12.json` 里的值仍是 `1`，所以现实中的传动损耗目前**没有被表达**。这也是本文件开头"只剩阶段 5 未做"指的那一件事。
 
 > 备注：如果以后发现"底盘封极速"这个能力还是需要，最自然的做法是把效率**同时乘到主减速比**上（`F_eff = F × η`）——那在物理上等价于换了个更短的尾牙，极速按比例下降，而且不需要新字段。本方案按已确认的"只影响轮上力"来做，这里只做记录。
 
-### 5.3 一个必须提前说明的局限
+### 4.3 质量与"起步不能超过约 0.8 g"这条填写规则
+
+`updateLateral` 把侧向力限制在 `maxLateralG × g`，但**纵向力没有任何上限**。今天这个问题被掩盖着，因为旧的加速度曲线在默认测试平台上大约只到 0.77 g。换成扭矩曲线后，如果有人写出能产生 >1.0 g 的曲线，车就会**在不打滑的情况下加速得比抓地力还猛**。
+
+**本版不引入纵向滑移 / 牵引力模型**——那是个新子系统，会改变所有既有手感。改为立一条**填写规则**：
+
+```
+T(idle) × gears[1] × F / (R × REF_MASS) ≤ 约 0.8 g        // REF_MASS = 3000
+```
+
+按出货数据实测的 1 挡起步加速度（`η = 1`、race 胎 0.36、按 `REF_MASS = 3000`）：
+
+| 引擎 | `T(idle)` | + `trans_4sp` | + `trans_6sp` | + `trans_8sp` | + `trans_12sp` |
+| --- | --- | --- | --- | --- | --- |
+| `carengine_l4` | 170 N·m | 0.59 g | 0.75 g | 0.80 g | 0.80 g |
+| `carengine_v6` | 230 N·m | 0.80 g | 1.02 g | 1.08 g | 1.08 g |
+| `carengine_l6` | 291 N·m | 1.01 g | 1.29 g | 1.36 g | 1.36 g |
+| `carengine_v8` | 351 N·m | 0.59 g | 0.76 g | 0.80 g | **0.80 g** |
+| `dieselengine_v8` | 350 N·m | 0.59 g | 0.76 g | 0.80 g | 0.80 g |
+| `electricmotor` | 690 N·m | 1.16 g | 1.49 g | 1.58 g | 1.58 g |
+
+⚠️ **这张表说明该规则现在大面积不成立。** V8 / 柴油 V8 配 `trans_12sp` 恰好压在 0.80 g 上，但 V6 配 4 挡以上、L6 配任何箱、电动机配任何多挡箱都**超了**（最高 1.58 g）。原因是这条规则当初是按"1 挡齿比 × 主减速 ≈ 17~18"标定的，而后来 6/8/12 速箱的该乘积升到了 **22.9 / 24.4 / 24.3**。这不是代码 bug，是**数据平衡欠账**：要么把扭矩曲线起步段压下来，要么先做牵引力模型。已在这里标注，不要在没决定方向前改数据。
+
+### 4.4 极速上限与标定表
+
+**平衡红线：极速控制在 200 km/h 以内**——作为地面载具的设定上限（世界尺度有限，再快没有意义，也难控）。填数据时把它当作一条**硬约束**。
+
+- 解析时会检查，超限记一条**告警日志**（`Powertrain.TOP_SPEED_WARN_KMH = 200.0`，**不阻断加载**）；
+- **按最大的那条轮胎（半径 0.36）来算**，因为极速现在同时受轮胎半径影响（§2.7）；
+- 四款多挡箱的 `末挡齿比 × final drive` 全部落在 **约 5.00**（4sp 5.00、6sp 4.998、8sp 5.00、12sp 4.997），所以**红线超过约 7364 rpm 就会顶破 200 km/h**。
+
+反推公式：
+
+```
+F          = redline × 2π·R × 3.6 / (60 × Vmax_kmh × gears[末])   // R 取最大的那条轮胎
+T(idle)    ≈ A0 × REF_MASS × R / (gears[1] × F × η)              // A0 = 起步目标加速度
+R_rev      = redline × 2π·R × 3.6 / (60 × Vrev_kmh × F)          // 倒挡齿比（绝对值）
+```
+
+出货数据的引擎标定（`η = 1`，配 `trans_6sp` 与 race 胎 0.36）：
+
+| 引擎 | 燃料 | `redline` | 自动 `shiftUp` | 扭矩峰值（N·m @ rpm） | 质量 | 配 `trans_6sp` 的极速 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `carengine_l4` | 汽油 | 5800 | 5800（=红线） | 210 @ 3400 | 130 | 157.5 km/h |
+| `carengine_v6` | 汽油 | 6200 | 6200（=红线） | 290 @ 3800 | 175 | 168.4 km/h |
+| `carengine_l6` | 汽油 | 6000 | 6000（=红线） | 330 @ 4000 | 200 | 162.9 km/h |
+| `carengine_v8` | 汽油 | 7000 | 7000（=红线） | 420 @ 4000 | 200 | 190.1 km/h |
+| `dieselengine_l4` | 柴油 | 4800 | **4175** | 430 @ 2000 | 190 | 130.3 km/h |
+| `dieselengine_v6` | 柴油 | 5000 | **4650** | 520 @ 2100 | 250 | 135.8 km/h |
+| `dieselengine_l6` | 柴油 | 4900 | **4675** | 620 @ 1900 | 290 | 133.1 km/h |
+| `dieselengine_v8` | 柴油 | 5200 | 5200（=红线） | 780 @ 2000 | 350 | 141.2 km/h |
+| `electricmotor` | 电动 | 12000 | **8500** | 900 @ 5000 | 500 | 119.7 km/h（配 `trans_ele`） |
+| `carengine_v12` | 汽油 | —— | —— | 560 @ 4500 | 300 | **数据不成立，见 §7.1** |
+| `dieselengine_v12` | 柴油 | —— | —— | 1050 @ 1800 | 480 | **数据不成立，见 §7.1** |
+
+- **`shiftUp` 那一列不是填的，是算的**（`EngineCurve.powerPeakRpm`，25 rpm 网格扫描后钳到红线）。汽油机都是"拉红线换挡"；**四台柴油 L4/V6/L6 的功率峰值落在 4175~4675 rpm**，即换挡点**早于红线**——这正是"柴油扭矩衰减快"的直接体现，也是"自动推导换挡点"这套设计唯一真正生效的地方。
+- 柴油族的设计取向：红线低（4800~5300）、扭矩峰值在**低转**（1800~2100）、质量大、可靠性为**正值**。结果是"**起步猛、上限低**"：极速只有同缸数汽油机的 70~75%，因为**红线直接决定极速**。
+- **`final drive` 不在引擎表里**：它属于变速箱，四款多挡箱各自把它标定到同一个约 190 km/h 的目标（以 V8 为准）。引擎表只负责"这台引擎有多少扭矩、红线在哪"。
+- **涡轮不改极速**（它不改红线），只把扭矩乘上去。
+
+> **200 km/h 的上限反过来压住了红线。** 四款多挡箱的末挡乘积都约等于 5.00，算下来红线超过约 **7364 rpm** 就会顶破 200。V12 原定的 7300 已经是贴着上限选的——它靠"低转就有大扭矩"而不是靠拉高转来体现排量。
+
+### 4.5 出口与回退：`Powertrain` 何时为 `null`
+
+`PackManager.resolve()` 里，动力总成**只在同时具备引擎扭矩曲线与变速箱时**才构造：
+
+```java
+Powertrain powertrain = null;
+if (engineCurve != null && gearbox != null) {
+    Powertrain candidate = new Powertrain(engineCurve, gearbox,
+            wheelRadius > 0 ? wheelRadius : Powertrain.DEFAULT_WHEEL_RADIUS, turbo, engineEfficiency);
+    String err = candidate.validate();
+    if (err != null) {
+        LOGGER.error("Vehicle '{}': ignoring drivetrain - {} (falling back to the acceleration curve)", vehicleId, err);
+    } else {
+        powertrain = candidate;
+        LOGGER.info("Vehicle '{}': drivetrain {}", vehicleId, candidate.describe());
+        if (candidate.topSpeedKmh() > Powertrain.TOP_SPEED_WARN_KMH) { ... 仅告警 ... }
+    }
+}
+double maxSpeed = powertrain != null ? powertrain.topSpeedMs() : getMaxSpeedFromPhases(phases);
+```
+
+所以 `powertrain == null` 有**四种**互不相同的来源，行为完全一样（整体回退到 `acceleration phase` 曲线）：
+
+| 情况 | 触发条件 |
+| --- | --- |
+| 没装变速箱 | `parts` 里没有 `transmission` 槽位，或该件没写 `gearbox` 块 |
+| 引擎没有扭矩曲线 | 引擎件没写 `engine` 块（例如第三方包的老件） |
+| 引擎数据被校验拒绝 | `parseEngine` 里 `validate()` 失败 → **返回 null 并记 error 日志**（见 §7.1） |
+| 变速箱 / 涡轮 / 半径 / 效率校验拒绝 | `Powertrain.validate()` 任一条失败 → 记 error 并回退 |
+
+回退时的行为要一字不差地保持旧版：`forwardDriveAccel()` / `reverseDriveAccel()` 走 `massScaled(getAcceleration(speed))` 与 `massScaled(REVERSE_ACCEL)`，`maxSpeed` 取曲线末节点的速度，HUD 保持"车速表 + R/D/N 贴图"，倒挡上限回到 `getMaxSpeed() / 6.0`。**没有动力总成的车在 HUD 上完全不显示转速表与挡位数字**（`hasDrivetrain()` 为 false）。
+
+`Powertrain.describe()` 在解析成功时打一条单行日志，这是判断"到底走没走齿比"最快的办法：
+
+```
+idle=800 redline=7000 shiftUp=7000 gears=6 final=5.88 rev=-5.39 R=0.36 boost=0.45 -> top=190.1km/h reverse=30.0km/h
+```
+
+**校验清单**（任一不满足即记 error 并回退，不让坏数据把游戏搞崩）：
+
+| 检查 | 防止 |
+| --- | --- |
+| `gears` **至少 1 个**，且每个 `> 0` 且有限 | 除零 / 无穷大极速 |
+| `final drive > 0` 且有限 | 除零 |
+| `reverse ratio != 0` 且有限 | 倒挡除零 / 无穷大倒挡极速 |
+| `torque` **至少 2 个节点** | 空曲线 |
+| `0 < idle rpm < redline` | 除零 / 空转速区间 |
+| `shift time >= 0`（负值在解析时夹到 0） | 负计时 |
+| 轮胎 `wheel radius > 0` 且有限 | 除零 |
+| `engine efficiency > 0` 且有限 | 零推力 / 无穷大推力 |
+| `boost >= 0`、`lag >= 0`、`0 <= spinUpRatio < fullBoostRatio <= 1` | 负增压 / 起压点越界 |
+| 极速 `<= 200 km/h` | **只用告警**，不阻断 |
+
+> 升挡转速**不需要校验**：它由 `powerPeakRpm()` 算出并钳到 `redline` 以内，**不可能**超过红线。
+
+### 4.6 一个必须提前说明的局限
 
 **旧的街机曲线无法被变速箱精确复现。**
 
 旧曲线是一条**单调下降**的加速度-速度曲线；而带变速箱的模型每挡内加速度是**随转速上升**的（`a ∝ T(rpm)·g`），换挡瞬间掉一截，整体是**锯齿状**。
 
-按各挡升挡点的车速反推所需扭矩，V8 大致是：1 挡需 310 N·m、2 挡需 434 N·m、3 挡需 480 N·m。单值函数 `T(rpm)` 不可能在同一个转速上同时等于 310 和 480——差距来自齿比步长 `g(前)/g(后) ≈ 1.4~1.67`。
-
-**结论**：**起步、极速、0-100 都能对上，但瞬时曲线对不上**，中段偏差约 ±25%（曲线越平越难拟合，V8T 可能到 ±35%）。这不是调参能解决的，是两种模型的本质差异。缓解办法是**用更多挡位、更密的齿比步长**（6 挡、步长比 ≈0.82 时偏差降到约 ±25% 以内）。
-
-这件事要写进文档，否则会陷入"怎么调都配不平"的无效劳动。
-
-### 5.4 标定表
-
-按目标极速反推主减速比，再按起步目标反推扭矩：
-
-```
-F         = redline × 2π·R × 3.6 / (60 × Vmax_kmh × gears[末])   // R = 轮胎半径（取最大的那条轮胎）
-T(起步)    = A0 × REF_MASS × R / (gears[1] × F × η)             // REF_MASS = 3000，η = engine efficiency
-T(换挡点)  ≈ A(v_entry) × mass × R / (g × F × η)                 // 中段形状做最小二乘拟合
-R_rev     = redline × 2π·R × 3.6 / (60 × Vrev_kmh × F)           // 倒挡齿比（绝对值）
-```
-
-**平衡红线：极速控制在 200 km/h 以内。** 这是作为地面载具的设定上限（世界尺度有限，再快没有意义，也难控）。填数据时把它当作一条**硬约束**：
-
-- 三种引擎的目标极速分别取 **160 / 180 / 195 km/h**，全部留出余量；
-- **按最大的那条轮胎（半径 0.36）来算**，因为极速现在同时受轮胎半径影响（§2.5）；
-- 解析时会检查所有组合，超限记一条**告警日志**（不阻断加载）。
-
-下表按 `gears = [3.5, 2.1, 1.4, 1.0, 0.8]`、**`η = 1`**（未计传动损耗）标定：
-
-| 引擎 | 燃料 | `redline` | 自动 `shiftUp` | 扭矩峰值（N·m @ rpm） | 质量 | 配 `trans_6sp` 的极速（race 胎 0.36） |
-| --- | --- | --- | --- | --- | --- | --- |
-| `carengine_l4` | 汽油 | 5800 | 5800（功率峰值） | 210 @ 3400 | 130 | 157.5 km/h |
-| `carengine_v6` | 汽油 | 6200 | 6200（功率峰值） | 290 @ 3800 | 175 | 168.4 km/h |
-| `carengine_l6` | 汽油 | 6000 | 6000（功率峰值） | 330 @ 4000 | 200 | 162.9 km/h |
-| `carengine_v8` | 汽油 | 7000 | 7000（功率峰值） | 420 @ 4000 | 200 | 190.1 km/h |
-| `carengine_v12` | 汽油 | 7300 | 7300（功率峰值） | 560 @ 4500 | 300 | 198.2 km/h |
-| `dieselengine_l4` | 柴油 | 4800 | 4800（功率峰值） | 430 @ 2000 | 190 | 130.3 km/h |
-| `dieselengine_v6` | 柴油 | 5000 | 5000（功率峰值） | 520 @ 2100 | 250 | 135.8 km/h |
-| `dieselengine_l6` | 柴油 | 4900 | 4900（功率峰值） | 620 @ 1900 | 290 | 133.1 km/h |
-| `dieselengine_v8` | 柴油 | 5200 | 5200（功率峰值） | 780 @ 2000 | 350 | 141.2 km/h |
-| `dieselengine_v12` | 柴油 | 5300 | 5300（功率峰值） | 1050 @ 1800 | 480 | 143.9 km/h |
-| `electricmotor` | 电动 | **12000** | 8500（功率峰值，单速下无关紧要） | 900 @ 5000 | 500 | 119.7 km/h |
-
-> **柴油族的设计取向**：红线低（4300→5300）、扭矩峰值出现在**低转**（1800~2100）、质量大、可靠性为**正值**（柴油机更耐用）、油耗略低。
-> 结果就是"**起步猛、上限低**"：柴油每一台的 0-100 都不输同缸数汽油机，但极速只有它们的 70~75%（130~144 vs 157~198）。这是红线直接决定极速的必然结果，也正是柴油机的真实性格。
-
-> **极速只由 `redline` 决定**（同一套齿比下），与扭矩无关——所以这一列就是各引擎的红线排序。
-> 而 **200 km/h 的上限反过来压住了红线**：四款变速箱的 `末挡齿比 × final drive` 都约等于 5.0，
-> 算下来红线超过约 **7350 rpm** 就会顶破 200。V12 的 7300 已经是贴着上限选的，它靠"低转就有大扭矩"而不是靠拉高转来体现排量。
->
-> V6（6200）与 L6（6000）红线相近，区别在性格：V6 转得更高、极速略高；L6 低转更厚实（`T(1000)` 291 vs 230）。
-
-> **`final drive` 不在引擎表里**：它属于变速箱，四款箱子各自把它标定到同一个 190 km/h 目标（见 [attachmentsdatasample.md](attachmentsdatasample.md) 的变速箱对比表）。
-> 引擎表只负责"这台引擎有多少扭矩、红线在哪"。涡轮不改极速（它不改红线），只把扭矩乘上去。
-
-自检：极速 `= redline × 2π × 轮胎半径 / (60 × 末挡齿比 × final drive)`。配 `trans_6sp`（末挡 0.85、F 5.88）与 race 胎 0.36 → L6 162.9 / V8 190.1 km/h ✅（全组合 ≤ 200 见 §8）
-
-> **m12 的 `η` 定下来之后要回乘一次。** 上表按 `η = 1` 算；若按 §5.2 把 m12 的传动效率设为 `0.88`，那么**扭矩列全部 × 1.136**（291→331、351→399、420→477、330→375、240→273）。极速列**不受影响**。
-
-**`carengine_v8t` 的迁移方式**：它不再是独立的引擎数据，而是 **`carengine_v8` + `turbo_std`** 的组合：
-
-```json
-"turbo": { "boost": 0.45, "spin up ratio": 0.42, "full boost ratio": 0.75, "lag": 0.4 }
-```
-
-涡轮版**起步扭矩与 V8 相同**（怠速时增压≈0，物理上就该如此），中段靠增压上抬约 30–45%；195 km/h 的极速则来自更矮的主减速比（5.92 vs 6.41）——**这正是"涡轮给加速、齿比给极速"的真实分工**，也是拆成独立部件之后才表达得出来的东西。
-
-> 若想更贴近旧 V8T 那条"起步就 9.0 m/s²"的曲线：那在物理上不成立（怠速时涡轮没起压）。如果确实要那个手感，应该给一个**机械增压**属性的配件（起压转速可低至怠速），而不是涡轮。可作为后续扩展。
-
-### 5.5 数值边界检查（解析时校验）
-
-以下任一不满足就**记错误日志并回退到 `AccelPhase` 路径**，不要让坏数据把游戏搞崩：
-
-| 检查 | 防止 |
-| --- | --- |
-| `gears.length >= 2`，且每个 `> 0` | 除零 / 无穷大极速 |
-| `torque.length >= 2`、`0 < idle < redline` | 空曲线 / 除零 |
-| `finalDrive > 0`、轮胎 `wheelRadius > 0` | 除零 |
-| `reverseRatio != 0` 且有限 | 倒挡除零 / 无穷大倒挡极速 |
-| `boost >= 0`、`0 <= spinUpRatio < fullBoostRatio <= 1` | 负增压 / 除零 / 起压点越界 |
-| `shiftTime >= 0` | 负计时 |
-| 极速 `<= 200 km/h` | **告警**（不阻断）。超限时记日志，便于填数据时发现失衡 |
-
-> 升挡转速不再需要校验：它由 `powerPeakRpm()` 算出并钳到 `redline` 以内，**不可能**超过红线。
+**结论**：**起步、极速、0-100 都能对上，但瞬时曲线对不上**，中段偏差约 ±25%（曲线越平越难拟合）。这不是调参能解决的，是两种模型的本质差异。缓解办法是**用更多挡位、更密的齿比步长**。这件事要写进文档，否则会陷入"怎么调都配不平"的无效劳动。
 
 ---
 
-## 6. 与现有系统的衔接
+## 5. 客户端 / 服务端与服务端权威
 
-### 6.1 代码改动清单
+### 5.1 物理跑两遍
 
-| 位置 | 改动 |
-| --- | --- |
-| **新建** `pack/model/` 下的 `TorqueNode` / `EngineCurve` / `Gearbox` / `TurboSpec` / `Powertrain` | 纯数学，无 MC 依赖 |
-| `PackManager.parseAttachmentFile`（[:658](../src/main/java/com/cmhh/haloomnimotive/pack/PackManager.java#L658)） | 解析 `engine` / `gearbox` / `turbo` 三个块，位置与现有 `high-speed steering lock`（[:687](../src/main/java/com/cmhh/haloomnimotive/pack/PackManager.java#L687)）的嵌套写法一致 |
-| `PartAppearance` / `ResolvedVehicle` | 各加对应字段。注意 `PartAppearance` 是 27 个位置参数的 record，加字段就是一处全量改动 |
-| `PackManager.resolve`（[:979](../src/main/java/com/cmhh/haloomnimotive/pack/PackManager.java#L979)） | 聚合三者成 `Powertrain`；**有动力总成时跳过 `AccelPhase` 的缩放块**（[:1061](../src/main/java/com/cmhh/haloomnimotive/pack/PackManager.java#L1061)），并用 `powertrain.topSpeedMs()` 设置 `maxSpeed` |
-| `VehicleWheelEntity` 字段与 `applyResolvedAttributes`（[:464](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L464)） | 存 `powertrain`、`gear`、`shiftTimer`、`boost`；动力总成变化时重置这四个 |
-| `VehicleWheelEntity.updateLongitudinal`（[:2015](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L2015)） | 方法开头加换挡块与甩尾守卫；**W 分支（[:2030](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L2030)）** 把 `massScaled(getAcceleration(speed))` 换成 `powertrain.driveAccel(...)` |
-| `VehicleWheelEntity.rebuildVelocity`（[:2091](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L2091)） | 封顶值改为动力总成给出的极速（有总成时），否则维持原样；**并按方向分岔**：倒挡封 `reverseTopSpeedMs()`，前进封 `topSpeedMs()` |
-| `VehicleWheelEntity.updateLongitudinal` 倒挡分支（[:2016](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L2016)） | **只有 S 分支**改用 `powertrain.driveAccelReverse(speed)`，上限改 `powertrain.reverseTopSpeedMs()`；W 与滑行分支的常量不动（§2.4） |
-| 倒挡挂入（`this.reversing` 翻转处，[:2038](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L2038)） | 设 `shiftTimer = shiftTime`，模拟"停稳后挂挡"的动力中断（可选，建议做） |
-| `reverseMaxSpeed()`（[:530](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L530)） | 删除，由 `powertrain.reverseTopSpeedMs()` 取代（无动力总成时保留旧实现作为回退） |
-| `VehicleWheelEntity.syncPhysicsFromServer`（[:1681](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L1681)） | 重置 `gear` / `shiftTimer` / `boost`，否则重新上车后会带着上一次的残留值 |
-| 腾空分支（[:1756-1769](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L1756-L1769)） | ① 加一行重置 `shiftTimer`，避免"带着换挡状态落地"；② **新增空转转速**：按油门把 `rpm` 拉向 `idle + 油门×(redline-idle)`（一阶滞后，§1.4），`boost` 照常跟随；③ 落地时把 `rpm` 切回推导值 |
-| `updateGForces`（[:2127](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L2127)） | 新增 `RPM` / `GEAR` 两个 `entityData` |
-| `HaloOmniMotiveClient.onRenderGui`（[:180](../src/main/java/com/cmhh/haloomnimotive/HaloOmniMotiveClient.java#L180)） | 转速条 + 转速数字 + 挡位数字 |
-| `DesignDeskScreen`（[:549](../src/main/java/com/cmhh/haloomnimotive/menu/client/DesignDeskScreen.java#L549)） | 极速与 0-100 改用 `Powertrain` |
-| `data/base/m12.json` | 加 `"transmission"` 与 `"turbocharger"` 两个槽位 |
-| `lang/en_us.json` / `zh_cn.json` | 加 `haloomnimotive.tag.transmission` / `haloomnimotive.tag.turbocharger` |
+`VehicleWheelEntity` 的物理在**两端各跑一次**：
 
-**不用动的**（重要，别过度改动）：
+- **服务端**是权威：它跑 `runPhysicsAndMove()`，并把 `SPEED` / `STEER` / `LAT_G` / `LONG_G` / `REVERSING` / `RPM` / `GEAR` / `BOOST` / `THROTTLE` 写进 `entityData`；
+- **驾驶端的客户端**做**预测**：`isControlledByLocalInstance()` 为真时它跑同一套 `runPhysicsAndMove()`，并把预测出的位置每 tick 用 `ServerboundMoveVehiclePacket` 发上去。服务端的 `handleMoveVehicle` **把服务端载具重新锚定到驾驶端预测的位置**上，而服务端位置包**不会**被应用回驾驶端（`handleMoveEntity` 跳过本地受控实体）。所以预测是唯一在动的那个，零输入延迟。
+- **远程客户端 / 停着的车**不跑物理，只按同步位置与偏航插值跟随。
 
-- **刹车 `brakeAccel()`**：它是"抓地力 × 重量"，与动力总成无关。
-- **自然减速 `NATURAL_DECEL`**：本次不引入发动机制动（那是另一个特性，需要 `f(rpm, gear)`，会改变每一次滑行手感）。
-- **倒挡的 W（刹停）与滑行分支**：`REVERSE_BRAKE` / `NATURAL_DECEL` 保持常量。倒挡**只有 S（倒车加速）分支**改走动力总成（§2.4）——W 在倒挡语义上是"刹停然后往前开"，不是发动机扭矩，改成扭矩会让刹停又慢又不可控。`REVERSE_ACCEL` 则被齿轮模型取代，可以删。
-- **甩尾/滑移/侧向抓地那一套**：只加"甩尾时冻结挡位"一行守卫，其余不碰。
+这就是为什么 §2.3 里"挡位必须是车速的纯函数"不是洁癖：**它是客户端与服务端不产生速度分叉的前提**。`updatePhysics()` 不在空中跑（[VehicleWheelEntity.java:2204](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L2204)），而启动计时**必须在空中也继续走**，所以 `updateEngineStart()` 被放在 `tick()` 里、**先于任何物理**（[VehicleWheelEntity.java:2061](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L2061)）——它是引擎状态，不是牵引状态。
 
-### 6.2 关于质量缩放
+### 5.2 同步了什么、没同步什么
 
-现在的 `massScaled(x) = x × (REF_MASS/mass)^1.5`（[:162](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L162)），指数是 1.5。而动力总成给的是诚实的 `F/m`，指数是 1.0。
+`entityData`（`SynchedEntityData`）里与动力总成有关的字段：
 
-**建议动力总成直接用 1.0，把参考质量的框架留在刹车/滑行那侧**，因为扭矩是以真实 N·m 写的，不是参考质量单位。
-
-| 整车质量 | `(3000/m)^1.5` | `3000/m` | 差异 |
+| Accessor | 类型 | 谁读 | 是否承重 |
 | --- | --- | --- | --- |
-| 2975（默认测试平台） | 1.013 | 1.008 | **0.5%，看不见** |
-| 3600（重装） | 0.760 | 0.833 | ~10% |
+| `SEATS` | CompoundTag | `getControllingPassenger()` / `hasDriver()` | **是**（启动计时靠它两端对齐） |
+| `RPM` | Float | HUD 转速表（旁观者）、引擎音效 | 否（**只是读数**） |
+| `GEAR` | Int | HUD 挡位（旁观者） | 否（**只是读数**） |
+| `BOOST` | Float | 增压表（旁观者） | 否（**只是读数**） |
+| `THROTTLE` | Float | 引擎音效的带载/松油混合 | 否（**只是读数**） |
+| `SPEED` / `STEER` / `LAT_G` / `LONG_G` / `REVERSING` | Float/Float/Float/Float/Boolean | 远程渲染、轮子自转、HUD | 部分是（远程只做显示） |
 
-也就是重装车会比现在**相对**更容易加速（同时相对更难刹车，因为刹车仍走 1.5 次方）。默认测试平台上几乎无感。这个不对称要记录在案，但不要为了凑 1.5 而发明一个 `(REF_MASS/m)^0.5` 的补丁因子。
+**没有专门的"挡位"或"转速"同步字段之外的东西**：`displayRpm` / `gear` / `shiftTimer` / `boost` / `limiterPhase` 全都是**本地字段**，`RPM`/`GEAR`/`BOOST` 只是把它们**广播出去给旁观者看**。读取一律走"本地受控用预测值、其它客户端用同步值"的同一个模式：
 
-### 6.3 纵向抓地没有上限
+```java
+getDisplayRpm()   -> isControlledByLocalInstance() ? this.displayRpm : entityData.get(RPM)
+getDisplayGear()  -> isControlledByLocalInstance() ? gearForDisplay() : entityData.get(GEAR)
+getDisplayBoost() -> isControlledByLocalInstance() ? this.boost : entityData.get(BOOST)
+getDisplaySpeed() -> isControlledByLocalInstance() ? this.speed : entityData.get(SPEED)
+```
 
-`updateLateral` 把侧向力限制在 `maxLateralG × g`，但**前向力没有任何上限**。今天这个问题被掩盖着，因为手写的曲线在测试平台上大约只到 0.77 g。
+⚠️ **绝不能用同步值去做"纠正"逻辑。** `updateGForces()`（写这些 accessor 的地方）是在 `updatePhysics()` 里调用的，而 `updatePhysics()` **两端都跑**——所以驾驶端自己每 tick 也在往同一批 accessor 写值，它和服务端的写入是**互相覆盖**的关系。拿它当权威去校正本地状态会打架。这些字段存在的原因是**诊断分叉**（服务端日志）与**给旁观者/音效提供接口**，不是权威来源。
 
-换成扭矩曲线后，如果有人写出能产生 >1.0 g 的曲线，车就会**在不打滑的情况下加速得比抓地力还猛**。
+### 5.3 为什么挡位不会分叉（这是全章的重点）
 
-**本版不引入纵向滑移/牵引力模型**——那是个新子系统，会改变所有既有手感。改为立一条**填写规则**：`T(起步) × gears[1] × F / (R × REF_MASS) ≤ 约 0.8 g`（§5.4 的表就是按这条规则算的）。
+| 量 | 会不会分叉 | 为什么 |
+| --- | --- | --- |
+| **挡位** | **不会** | `gearFor(|v|)` 是**纯函数**，同一 `v` 必然给出同一挡。只要两端车速一致，挡位就一致 |
+| `shiftTimer` | 不会 | 由挡位变化触发的倒计时，挡位一致 → 倒计时一致 |
+| `boost` | 不会 | 一阶滞后 + `exp`，两端从同样的 tick 序列、同样的 `redline`/`lag` 出发，逐 tick 相同 |
+| `displayRpm` | 不会 | `displayEase(shiftTimer)` 是纯函数；非换挡时是固定常数 |
+| `limiterPhase` | 不会 | 只由 `LIMITER_HZ × DT` 累加与取模，无随机 |
+| `startupTicksLeft` | 不会 | 由**已同步的** `SEATS`（`getControllingPassenger()`）在两端同 tick 触发，确定性倒计时 |
+| `drifting` / `slip` / `reversing` | 理论上会，但**自我收敛** | `reversing` 在 0.5 m/s 附近翻转，那时受力几乎为零；`slip`/`drifting` 只影响偏航速率，而甩尾本身是指数衰减的 |
+
+**挡位不一样**：它直接决定驱动力，是动力链里最大的一项，一旦两端不一致会**正反馈进车速**。做成纯函数后，只要两端车速一致，挡位就必然一致，不存在"只有一边升了挡"这种分叉。
+
+**代价只有一点：阈值只有一条，所以没有滞回。** 这是**明知而接受的取舍**，不是遗漏：
+
+- 同一挡内受力不会反转 `dv` 的符号；刹车时的降挡附加推力也压不过刹车力；
+- 但**车速停在阈值上**时，`gearFor` 会随车速的微小摆动在相邻两挡之间反复横跳（hunting）。这是纯函数挡位表的**直接后果**，不是偶发。**当前用两道与阈值无关的闸门压制它：反向换挡冷却（0.5 s）与踩油门降档保持（1 s）**，都在 `updateGear()` 里、都在减速挡位判定**之后**，见 §2.3。
+- **曾经试过把降档判断点本身下移（真正的滞回，两条线），两版都撤销了**：`downSpeedMps[]` + `DOWNSHIFT_GAP_FRACTION`、`gearFor` 加第二个参数 `currentGear`。失败原因是**几何**——1→2 的齿比落差 26%，而"降档转速比升挡低 15%"换算到 2 挡仍高于 1 挡的升挡车速，两条线**交叉**，2 挡根本无法保持（实测 40 tick 内换 26 次）；改成在两条升挡线之间插值虽不再交叉，但会把降档线推到贴着本挡升挡线，**改坏升挡手感**（一有阻力就掉挡、要推两次才上 2 挡）。**所以那两版已从代码里彻底删除**，`Powertrain` 只有 `shiftSpeedMps[]` 与 `gearFor(double)`。
+- 另有一个更早的"只对相邻一挡生效"的保持式防抖，也已撤销。
+- 冷却那条闸门的实证（当时窗口为 0.5 s）：它**只能挡住紧接着半秒内**的反向要求，车速以 1 s 以上周期在阈值附近摆动时换挡次数与**完全不加规则时一模一样**（20 s/5 s/2 s/1 s 周期分别是 2/8/20/40 次）。真正让"阈值上 ±2 km/h 摆动换挡 0 次"的是**新增的踩油门降档保持**（它要求需求不间断）。
+
+### 5.4 启动时间不需要新增同步字段
+
+`startup time`（§1.2）是另一个"看起来必须同步、其实不必"的例子：
+
+- 计时在两端的**同一个 tick** 启动，因为触发条件是 `hasDriver()`，而它读的是 `getControllingPassenger()` → **已同步的 SEATS 映射**（与船同源）；
+- 之后就只是 `startupTicksLeft--`，**确定性的倒计时**；
+- 因此**没有 `STARTUP` 字段**，两端各自算出同一个 `isEngineRunning()`。
+
+**这为什么是必须的**：引擎推力是驾驶端**预测**的物理量。如果启动计时两端不一致，那几 tick 里就有一端给推力、另一端不给 → 速度分叉。
+
+`updateEngineStart()` 还有两个刻意的细节：
+
+- **先自减、后启动**（[VehicleWheelEntity.java:810](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L810)）。第一版是"先赋 40 再自减"，于是挂载那一 tick 就把计数从 40 减到 39，实际只挡了 **39 tick**。现在 `startup time = 40` 精确地挡住 **40 tick（2.00 s）**。
+- **在上升沿启动，且下车清零**：`startupTicksLeft` 只有在**没有司机**时才被清零，所以离开再回来会重新点火，但**启动中途下车再上车会保留剩余时间**（发动机已经在转了）——除非中间至少空过一个 tick。
 
 ---
 
-## 7. 仪表与设计台
+## 6. 设计台与仪表
 
-### 7.1 仪表
+### 6.1 HUD 转速表
 
-**表盘复用现有贴图 —— 把速度表改成转速表。** 现有的 `0.png`~`56.png` 这套 57 帧表盘原本映射"车速/极速"，现在映射 **`rpm / redline`**。
+**表盘复用现有贴图——把速度表改成转速表。** 现有的 `0.png`~`56.png` 这 57 帧表盘原本映射"车速 / 极速"，在有动力总成的车上映射 **`rpm / redline`**（[HaloOmniMotiveClient.java:229](../src/main/java/com/cmhh/haloomnimotive/HaloOmniMotiveClient.java#L229)）：
+
+```java
+double rpm     = vehicle.getDisplayRpm();
+double redline = vehicle.getRedlineRpm();
+boolean tacho  = vehicle.hasDrivetrain() && redline > 0.0;
+int frame      = tacho ? (int) Math.round(tachFrame) : dialFrame(vehicle);
+```
 
 - **表盘中央的数字仍是车速**：表盘扫的是转速、数字读的是车速，两个读数互补（转速表里套一个速度数字）。
-- **红线闪烁**跟着表盘走：有动力总成时按 `rpm >= redline × 0.92` 判断，无动力总成仍是"超过 80% 极速"。
-- **老车（无动力总成）完全不变**：表盘仍是车速表、中央仍是车速数字。有动力总成才会切到转速表盘。
+- **表针不再自己缓动**。`tachFrame` 只是"把已经缓动过的 `getDisplayRpm()` 落到帧上"——缓动已经在**源头**（`VehicleWheelEntity.updateEngineSpeed` 的 `Powertrain.displayEase`）做过一次了（[HaloOmniMotiveClient.java:164](../src/main/java/com/cmhh/haloomnimotive/HaloOmniMotiveClient.java#L164)）。**在这里再缓动一次会叠成两个指数**，把一次换挡的掉转在约 2.5 tick 内收完，而不是用满 `shift time`——这正是当初"掉转看起来和换挡对不上"的成因之一。
+- **红线闪烁**跟着表盘走：有动力总成时按 `rpm >= redline × 0.92` 判断，无动力总成时仍是"超过 80% 极速"。注意这与 §2.5 的限转器**不是**同一件事：限转器改的是 `displayRpm` 本身（物理读数），闪烁是**画**的判定。
+- **老车（无动力总成）完全不变**：表盘仍是车速表、中央仍是车速数字、挡位仍是 `d/n/r` 贴图，且速度表**不做平滑**（瞬时映射）。
+- 帧纹理在 `preloadHudTextures()` 里一次性全部塞进 `TextureManager`（`0..56` 车速帧、`hp0..hp28`、`g-6..g6`、`r/d/n`、`tb0..tb30`、准星），避免运行中首次引用某帧时闪一下缺失贴图。
 
-**增压表（有强制进气时才画）**：`tb0`~`tb30`（64×32）映射 **boost 0~1**，与生命值条同尺寸、同样**居中套在表盘上**、同一 y。`lag` 让增压本身成为连续量，但换挡与松油门仍会让它一 tick 掉很多，所以它**和转速表用完全相同的平滑规则**（同一条指数逼近、同一个时间常数），扫过中间帧而不是跳帧。
+**增压表（有强制进气时才画）**：`tb0`~`tb30`（64×32）映射 **boost 0~1**，与生命值条同尺寸、同样**居中套在表盘上**、同一 y。它读的是 `getDisplayBoost()`，也就是**已经过同一套缓动的 `boost`**——所以它也**不再二次缓动**，只落帧。
 
-**表针是平滑的，不会跳帧。** 转速本身极不平滑——换挡一 tick 掉几千转、怠速钳制、落地弹跳——直接按帧号赋值会看到贴图"啪"地跳过去。所以帧号在**客户端 tick** 里向目标做指数逼近（`TACH_FRAME_EASE = 0.45`，每 tick 吃掉 45% 的差值），贴图就会**快速轮播经过中间帧**，而不是跳到目标帧。步进放在 tick 里而不是渲染里，是为了让扫过速度与帧率无关。
-
-增压表的实际扫针（V8 + `trans_6sp`，起步前 2.2 秒，每格 1/20 秒）：
-
-| 配件 | 真实目标帧（tb） | 平滑后显示帧 |
-| --- | --- | --- |
-| `turbo_std` | `0 …(13 格无增压)… 3 6 10 13 17 20 24 27 30` | `0 … 1 3 6 9 13 16 20 23 26 28 29 30` |
-| `turbo_twin` | `0 …(9 格)… 3 6 9 13 16 19 23 27 30` | `0 … 1 3 6 9 12 15 19 22 26 28 29 30` |
-| `supercharger` | `3 3 3 4 6 9 12 15 18 21 25 28 30` | `3 3 3 3 5 7 9 12 15 17 21 24 27 28 29 30` |
-
-读法：`turbo_std` 前 13 格（0.65 秒）增压表**一动不动**（转速没到起压点），然后快速扫上去；`turbo_twin` 9 格就起压；`supercharger` **从第 1 帧就有读数**（怠速就在建压）——这正是三种配件最直观的区别。显示帧总是落后目标帧几格再收敛，这就是"平滑扫过"而不是"跳帧"。
-
-实测的扫针速度（L6，红线 6000，满量程 56 帧）：
-
-| 情形 | 帧变化 | 用时 | 帧序列 |
-| --- | --- | --- | --- |
-| 怠速 → 红线 | 7 → 56 | 8 tick（0.40 s） | 7 29 41 48 52 54 55 56 |
-| 换挡掉转 | 56 → 32 | 7 tick（0.35 s） | 56 45 39 36 34 33 32 |
-| 小抖动 | 28 → 30 | 3 tick（0.15 s） | 28 29 29 30 |
-
-大跳变是一条快速拖影、小变化两三个 tick 就稳住、读数不变时完全静止。**觉得太慢就把 `TACH_FRAME_EASE` 调大**（1.0 = 瞬间跳到目标，即旧行为），太快就调小。上下车会重新对基线（新车的表针直接落在当前读数，不会从上一辆车的指针位置扫过来）。**老车的速度表仍是瞬时映射**，不受影响。
-
-**挡位显示**：
+**挡位显示**（`getDisplayGear()` 的 `-1 / 0 / 1..N` 编码，见 §2.6）：
 
 | 状态 | 显示 |
 | --- | --- |
-| 倒挡 | `r.png` 贴图（保留） |
-| 静止 / 空挡 | `n.png` 贴图（保留） |
-| 有动力总成的前进挡 | **文字数字 1..N**，画在原来 `d` 贴图的位置 |
-| 无动力总成的行驶中 | `d.png` 贴图（保留） |
+| 倒挡（`-1`） | `r.png` 贴图 |
+| 静止 / 空挡（`0`） | `n.png` 贴图 |
+| 有动力总成的前进挡（`1..N`） | **文字数字 1..N**，画在原来 `d` 贴图的位置 |
+| 无动力总成的行驶中 | `d.png` 贴图 |
 
-> 档位数字用 `gui.drawString` 直接画文字，**不需要任何数字贴图**。位置沿用 `d/n/r` 贴图所在的那条高度带（贴图第 6~10 行 → `HUD_SCALE × 6` 像素处），水平居中于表盘。
+> 挡位数字用 `gui.drawString` 直接画文字，**不需要任何数字贴图**。`hasDrivetrain()` 会懒解析（`resolveVehicle()`），所以对"还没 tick 过"的客户端实例（引擎音效系统很早就来问）也有效。
 
-### 7.2 同步
+### 6.2 设计台
 
-新增 `RPM`(Float) / `GEAR`(Int) 两个 `entityData`，写法照抄现有的 `SPEED`/`STEER`（[:302](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L302) 定义、[:373](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L373) 默认值、[:2127](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L2127) 发布），读取方法照抄 `getDisplaySpeed()`（[:2576](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L2576)）：本地受控用预测值，其它客户端用同步值。`GEAR` 的 `-1 / 0 / 1..N` 编码见 §2.4。
+`DesignDeskScreen.buildSummaryLines` 只改两项，其余（重量 / 可靠性 / 生命值 / 跨越高度）不动：
 
-但要清楚它们**不承重**：驾驶者看的是本地预测值，目前也没有给旁观者看转速表的 HUD。它们的价值是**诊断分叉**（服务端日志）和为以后的引擎声音留接口。
+- **极速**：依旧读 `resolved.maxSpeed() × 3.6`，但有动力总成时 `maxSpeed` 就是 `powertrain.topSpeedMs()`。现有"末节点加速度为 0 才显示、否则显示**机密**"的规则**只保留给旧曲线路径**——那条规则的本意是"这条曲线没有上限"，而对有齿比的动力总成来说极速**永远有定义**（末挡到红线）。所以判据是 `powertrain == null && !engineCapsSpeed` 才显示机密。
+- **0-100**：
 
-⚠️ **不要用同步值去做"纠正"逻辑**。`updateGForces` 是在 `updatePhysics` 里调用的（[:1917](../src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L1917)），而 `updatePhysics` **两端都跑**——所以驾驶端自己每 tick 也在往同一批 accessor 写值，它和服务端的写入是互相覆盖的关系。拿它当权威去校正本地状态会打架。
+```java
+double t = powertrain != null
+        ? powertrain.timeToSpeed(100.0 / 3.6, resolved.mass())   // 无头仿真，含换挡与涡轮迟滞
+        : timeToSpeedKmh(resolved.accelerationPhases(), 100.0);  // 旧曲线积分
+accel = t < 0.0 ? "-" : (int) Math.round(t) + "s";
+```
 
-### 7.3 设计台
+`Powertrain.timeToSpeed(targetMs, mass)` 是一次**无头回放**：以 `DT = 1/20 s` 从 0 开始，按同一张换挡表换挡、按同一个 `SHIFT_TORQUE_SCALE` 断油 `shiftTimeTicks`、按同一套 `stepBoost` 推进增压，直到达到目标车速（上限 120 s，够不到返回 `-1.0`，设计台显示 `-`）。**它与游戏内跑出来的结果逐 tick 一致**，因为两边用的是同一份实现。
 
-`buildSummaryLines`（[:549](../src/main/java/com/cmhh/haloomnimotive/menu/client/DesignDeskScreen.java#L549)）只改两项，其余（重量/可靠性/生命值/跨越高度）不动：
+要点：
 
-- **极速**：`powertrain.topSpeedMs() × 3.6`。现有"末节点加速度为 0 才显示、否则显示机密"的规则**只保留给旧路径**——那条规则的本意是"这条曲线没有上限"，而对有齿比的动力总成来说极速**永远有定义**。有个反直觉的细节：**现在的 V8T 就是显示"机密"的**（它末节点是 `0.1` 而非 `0`），换成动力总成之后它会正确地显示 200 km/h。
-- **0-100**：用 `Powertrain.timeToSpeed(target, mass)` 做无头仿真。它**必须接收整车质量**——现在设计台完全忽略质量，新算法不能忽略（`a = F/m`）。这是更准的数字（极速/0-100 会随轮胎、保险杠等质量变化而变化），但**显示值会变**，要当作已知变更来预期。
-
-> 顺带修掉一个既有偏差：L6 的 0-100 会从显示的 **9 s 变成约 7.3 s**（真值）。这是修 bug，不是退化。
-
----
-
-## 8. 实施阶段
-
-| 阶段 | 内容 | 可验证的产物 |
-| --- | --- | --- |
-| **0** | 纯模型类（含倒挡公式）+ 解析 + 聚合 + 校验日志。**没有任何东西读它** | 游戏行为与改动前**逐 tick 一致**；坏数据只记日志并回退 |
-| **1** | 接入运行时（换挡、推力、极速来源、**倒挡 S 分支**、**腾空空转转速**、`rebuildVelocity` 分方向封顶、`reverseMaxSpeed()` 退位），**只迁移 `carengine_l6`** | 上游戏开 L6：起步、160 km/h 封顶、换挡点位置、顿挫手感、**倒挡约 30 km/h 封顶且 W 能正常刹停**、**跳台时给油转速能吼起来**。V8/V8T 必须不变 |
-| **2** | 迁移 V8；加变速箱配件；把 V8T 拆成 V8 + 涡轮 | 三个引擎都能开；涡轮的迟滞/掉压/中段增益可感 |
-| **3** | 仪表（转速条、转速数字、挡位数字、红线闪烁、**R/N/1~N 编码**） | 驾驶时可读转速与挡位，倒挡显示 R |
-| **4** | 设计台改用 `Powertrain` | 极速与 0-100 与实车一致 |
-| **5** | **把 m12 的 `engine efficiency` 从 `1` 调到 `0.85~0.90`**，并按 §5.4 的折算回乘扭矩；核对三种引擎极速都在 200 km/h 以内 | 数据平衡到位 |
-| **6** | 更新 [new-physics.md](new-physics.md) §1/§3/§7（引擎曲线、极速、倒挡上限几处描述已过时） | 文档与实现同步 |
-
-**建议先只做 0–2 三个阶段**，那就是"能上游戏开起来验证"的最小闭环。3/4 阶段的数字会随着 1/2 的调参而变，做早了要返工。
-
-### 已落地的实测数值
-
-`Powertrain` 是无 MC 依赖的纯数学，可以直接脱离游戏跑（`javac` 编译那几个 model 文件 + 一个 main）。以下是**实际数据、实际代码**跑出来的（整车质量取 `/haloomi test` 平台的 3065 kg）：
-
-| 配置 | 轮胎半径 | 极速 | 起步（1 挡 v=0） | 0-100 | 0-160 |
-| --- | --- | --- | --- | --- | --- |
-| L4 汽油 + `trans_6sp` | 0.36 | 157.5 km/h | 3.61 m/s²（0.37 g） | 13.90 s | — |
-| V6 汽油 + `trans_6sp` | 0.36 | 168.4 km/h | 4.81 m/s²（0.49 g） | 9.95 s | — |
-| L6 汽油 + `trans_6sp` | 0.36 | 162.9 km/h | 6.05 m/s²（0.62 g） | 8.75 s | 20.65 s |
-| V12 汽油 + `trans_6sp` | 0.36 | 198.2 km/h | 7.63 m/s²（0.78 g） | **4.75 s** | **10.60 s** |
-| L4 柴油 + `trans_6sp` | 0.36 | 130.3 km/h | 7.06 m/s²（0.72 g） | 10.80 s | — |
-| L6 柴油 + `trans_6sp` | 0.36 | 133.1 km/h | 7.09 m/s²（0.72 g） | 7.55 s | — |
-| V8 柴油 + `trans_6sp` | 0.36 | 141.2 km/h | 7.11 m/s²（0.72 g） | 5.70 s | — |
-| V12 柴油 + `trans_6sp` | 0.36 | 143.9 km/h | 7.13 m/s²（0.73 g） | **4.60 s** | — |
-| `electricmotor` + **`trans_ele`（单速）** | 0.36 | **119.7 km/h**（全场最低） | 7.61 m/s²（0.78 g） | **3.45 s**（全场最快） | — |
-| V8 + `trans_4sp` | 0.36 | 190.1 km/h | 5.69 m/s²（0.58 g） | 6.90 s | 15.75 s |
-| V8 + `trans_6sp` | 0.36 | 190.1 km/h | 7.29 m/s²（0.74 g） | 6.35 s | 15.05 s |
-| V8 + `trans_8sp` | 0.36 | 190.0 km/h | 7.75 m/s²（0.79 g） | 6.30 s | 14.75 s |
-| V8 + `trans_12sp` | 0.36 | 190.1 km/h | 7.73 m/s²（0.79 g） | **6.20 s** | **14.45 s** |
-| V8 + `turbo_std` + `trans_6sp` | 0.36 | 190.1 km/h（不变） | 7.29 m/s² | **4.85 s** | **10.95 s** |
-| V8 + `trans_6sp` | 0.35 | 184.8 km/h | 7.50 m/s²（0.76 g） | 6.30 s | 15.00 s |
-| V8 + `trans_6sp` | 0.34 | 179.5 km/h | 7.72 m/s²（0.79 g） | 6.40 s | 15.00 s |
-| L6 + `trans_12sp` | 0.36 | 163.0 km/h | 6.41 m/s²（0.65 g） | 8.45 s | 20.15 s |
-| V8 + `trans_6sp`，`η = 0.88` | 0.36 | 190.1 km/h（**不变**） | 6.42 m/s² | 7.15 s | 17.05 s |
-
-- **电动**是"加速最快 + 极速最低"的极端：0-100 **3.45 s**（比第二快的柴油 V12 快 1.15 s）而极速只有 **119.7 km/h**，
-  并且是**单速箱**（`trans_ele`，永不换挡，只有 R/N/D）。
-  它的扭矩曲线是典型的电车形状：**1000~5000 rpm 平坦的 690→900 N·m，之后进入恒功率区**（扭矩随转速反比降到 12000 rpm 的 375）。
-  ⚠️ 起步点仍被 0.8 g 规则压在 **690 N·m**；真实电动机会在 0 rpm 就给满扭矩，那正是这条规则最不允许的（没有纵向牵引力模型时，2~3 g 起步只是"不打滑地暴力加速"）。想让它更像真电车，需要先做牵引力/打滑模型或放宽起步上限。
-- **柴油 vs 汽油**（同缸数对比）：柴油每一台的 0-100 都**不输汽油**（L4 10.80 vs 13.90、V8 5.70 vs 6.35、V12 4.60 vs 4.75），
-  但**极速只有汽油的 70~75%**（130~144 vs 157~198）——红线直接决定极速，而柴油红线低 25~30%。这就是"起步猛、上限低"的柴油性格。
-- **四款变速箱极速相同**（都是 190 km/h），挡数越多加速越快、但越重越贵——是一条纯粹的升级路径。
-  这四行同时验证了"多挡 = 更密齿比 + 更短换挡"确实换来了更好的加速。
-- **换挡点**（`trans_6sp`，V8 红线 7000，R=0.36）：1→2 @41.4、2→3 @56.1、3→4 @76.2、4→5 @103.6、5→6 @140.5 km/h。
-- **倒挡**：四款箱子都标定在 **30.0 km/h**（`reverse ratio` 随 `final drive` 反比调整），§2.4 的表得到验证。
-- **轮胎半径真的改变极速**：同一套 V8 + `trans_6sp`，半径 0.34 → 179.5、0.36 → 190.1 km/h。
-- **200 km/h 上限已对全部组合校验通过**（2 引擎 × 4 变速箱 × 3 轮胎 = 24 种），最大值 190.1 km/h；
-  最快起步 0.79 g，也在 §6.3 的约 0.8 g 规则之内。
-- **涡轮的实际效果**：极速**完全不变**（它不改红线），0-100 从 6.35 s 降到 4.85 s、0-160 从 15.05 s 降到 10.95 s——纯粹是"涡轮给加速"。
-- **`η = 0.88` 只影响加速度、极速一字不变**，验证了 §5.2 的语义变更。
-
-**顺带加的调试工具**：`/haloomi test [engine] [transmission] [turbo]`。不带参数仍是原来的 V8 + 无变速箱（旧路径基准）；带参数就能直接开上带齿比的车，例如
-`/haloomi test carengine_v8 trans_12sp turbo_std`。
+- **它必须接收整车质量**（`resolved.mass()`）。旧的设计台 0-100 **完全忽略质量**，新算法不能忽略（`a = F/m`）。这是更准的数字（换轮胎、换保险杠都会改变质量，从而改变 0-100），但**显示值会变**，要当作已知变更来预期。
+- 目标车速超过 `topSpeedMs` 时直接返回 `-1.0`（无论扭矩曲线怎么说都够不到），所以"这台车能不能跑 100"由**齿比**决定，不是由扭矩决定。
+- 显示时 `Math.round` 取整秒。
+- 有一处**已知的显示约定不一致**：0-100 用**整车质量**，而 §4.3 那条 0.8 g 填写规则用的是 `REF_MASS = 3000`。所以"设计台说 0.80 g 起步"与"设计台说 0-100"在重车上会讲两个略有出入的故事。
 
 ---
 
-## 9. 验证方式
+## 7. 已知限制与未做
 
-- `./gradlew build` 通过；`./gradlew runClient` 进游戏。
-- **阶段 0 的回归**：装旧引擎（仍带 `acceleration phase`）的车，行为与改动前完全一致。
-- **阶段 1/2 的手感**：用 `/haloomi test` 出生一台车（[VehicleCommands.java:33](../src/main/java/com/cmhh/haloomnimotive/command/VehicleCommands.java#L33)），验证：
-  - 起步时 1 挡转速爬升，到红线附近升挡且有一瞬动力衰减；
-  - 松油门滑行转速随车速下降、挡位逐级降下来，不会一顿一顿；
-  - 末挡跑不过红线对应车速，**实际极速与设计台显示的极速一致**；
-  - 甩尾过程中**挡位不跳**；
-  - **倒挡**：停稳后按 S 能挂入（有一瞬动力中断）、倒挡极速约 30 km/h 封顶（不再能倒着开 180）、倒挡时转速表有真实读数、W 能正常刹停并退出倒挡、`rebuildVelocity` 不会用前进挡极速盖掉倒挡上限、涡轮版倒挡也有迟滞；
-  - 涡轮版：起步与 NA 版接近、中段明显更强、**升挡后有一段推力回落再重建**（迟滞）。
-  - **滞空空转**：从跳台起飞后给油，转速平滑拉向红线、松油回落到怠速；转速表在空中**不再是死针**；落地瞬间转速切回车速推导值；涡轮版落地后增压比 NA 版更高（空中建立起来的）；
-  - **空中不得有任何位置/速度影响**：腾空给油只改转速与增压，车的轨迹与腾空前完全一致（物理仍冻结）。
-- **多人**：另一名玩家看到你的车时转速/挡位同步正确（读同步值而非本地预测）。
-- **设计台**：极速 / 0-100 与实车跑出来的一致（两者共用 `Powertrain`，不一致就是 bug）。
+### 7.1 ✅ 已修复：两台 V12 引擎曾**根本走不到动力总成**
 
----
+`carengine_v12.json` 与 `dieselengine_v12.json` 曾各有两个独立致命的问题，**现已修好**：
 
-## 10. 本次不做的事（明确边界）
+1. **`engine` 块里没有 `redline` 字段**。`PackManager.parseEngine` 的缺省值是 `0.0`，于是 `EngineCurve.validate()` 的 `0 < idle < redline` 不成立 → **返回 `null` 并记一条 error 日志**，整个 `engine` 块被丢弃。**已补上 `redline`：`carengine_v12 = 7300`、`dieselengine_v12 = 5300`** —— 这两个值不是新定的，而是**它们的扭矩曲线末节点的 rpm**（其余 9 台引擎全是这个规律）。
+2. **JSON 的 `sound` 块末尾有多余逗号**（`"volume": 0.7,` 后面直接 `}`）。Gson 宽松模式会接受，但严格校验会报错。**已删除**。
+
+**曾经的后果**：这两台引擎拿不到 `engineCurve`，`powertrain` 恒为 `null` → 始终走 `acceleration phase` 回退曲线，扭矩曲线完全没被使用，HUD 也不显示转速表。
+
+**修复后实测**（`tools/EngineAudit.java`，用真实 `EngineCurve` / `Powertrain` 类 + 真实配件数据）：**11 台引擎全部通过 `validate()`**，其中
+
+| 引擎 | 红线 | 配 `trans_6sp` + race 胎 0.36 的极速 | 倒挡极速 | 起步（3000 kg） |
+| --- | --- | --- | --- | --- |
+| `carengine_v12` | 7300 | **198.2 km/h** | 31.3 | 0.79 g |
+| `dieselengine_v12` | 5300 | **143.9 km/h** | 22.7 | 0.79 g |
+| `carengine_v8`（对照） | 7000 | 190.1 km/h | 30.0 | 0.76 g |
+
+> **顺带审计了全部 11 台**（不只是报错的 V12）：全部通过校验、功率峰值都落在 `[idle, redline]` 内、全部 43 个包内 JSON 严格有效。
+
+**同一次审计查出的两点，已确认不是缺陷**：
+
+- **`electricmotor` 配多挡箱会算出 325.9 km/h**，超 200 km/h 上限。但它**装不上**多挡箱：`electricmotor` 声明了 `requirement: {attachment tag: transmission, attachment condition: electric}`，而 `trans_ele` 是唯一带 `condition: electric` 的变速箱。配它自己的单速箱是 **119.7 km/h**，且单速箱**从不升挡**（恒 1 挡），符合 §2.2 对单速箱的说明。**不是缺陷，未改动数据。**
+- **全部 11 台的扭矩首节点都是 1000 rpm，而 `idle` 是 800**，与"首节点应在 idle 或更低"这条填写规则不符。效果是静止起步查到 1000 rpm 的扭矩。**这是全体一致的调校选择**（首节点值本身就是"起步扭矩"，且 V12 的 `T(1000)` 正是按"起步不超 0.8 g"定的），**已决定保持现状**。
+
+### 7.2 本次不做的事（明确边界）
 
 | 不做 | 原因 |
 | --- | --- |
-| 发动机声音 | 整个音效系统都不存在（无 `SoundEvent` 注册、无 `sounds.json`、无 `.ogg`）。`RPM` 同步是它的前置，先把同步落了，声音另开一轮 |
 | 失速 / 熄火 / 离合惯性 | 已确认不做。怠速钳制是它的替身 |
 | 发动机制动（挡位相关的滑行阻力） | 需要 `f(rpm, gear)`，会改变每一次滑行手感，是独立特性 |
-| 纵向牵引力 / 打滑 | 新子系统；本版用填写规则代替（§6.3） |
-| 滞回换挡 | 无状态挡位表本来就稳定，多一个状态多一处分叉风险 |
-| 液力变矩器 / 锁止离合 | 本版用怠速钳制代替 |
+| 纵向牵引力 / 打滑 | 新子系统；本版用 §4.3 的填写规则代替 |
+| 液力变矩器 / 锁止离合 | 本版用扭矩中断 + 怠速钳制代替 |
 | 每轮独立扭矩 / 差速器 | 工程量与收益不成比例 |
-| 油耗 | `tankSize` / `fuel` / `maxFuelConsumption` 目前是**解析了但运行时从不读取**的死字段。动力总成落地后，油耗挂到"转速 × 负载"上是自然的下一步，但那是另一轮 |
+| 换挡 blip（换挡时引擎空转） | **做过，已整体撤销**（§2.4）。接地时发动机不脱离车轮，就没有理由空转 |
+| 换挡滞回 / 冷却 / 防抖 | **三种都做过，已全部撤销**（§5.3）。挡位现在是完全无状态的单阈值纯函数 |
+| 油耗 | `tank size` / `fuel` / `max fuel consumption` 目前是**解析了但运行时从不读取**的死字段。把它挂到"转速 × 负载"上是自然的下一步，但那是另一轮 |
 | 增压过压损伤 | 可以挂到 `reliability` 上，但属于可靠性系统的扩展 |
+| `engine efficiency` 调到 0.85~0.90 | **本文件开头"只剩阶段 5"指的就是它**。`m12.json` 仍是 `1`（§4.2） |
 
 **后续可扩展**（已确认方向，本版不做）：
 
 | 扩展 | 前置条件 / 说明 |
 | --- | --- |
-| **手动挡** | 调参成熟后再做。本方案的模型**天然支持**：`gearFor()` 已经是纯函数，手动挡只需要在它外面加一层"玩家选择的挡位"覆盖，并在超转时断油、低转时拖挡。新增两个按键（升/降挡）+ 一个 C2S 包即可，服务端把玩家挡位当作权威值下发。**本版不做，但不要写出妨碍它的结构**（比如把挡位硬编码成只读的派生值——留一个"手动覆盖"的缺口） |
-| 发动机声音 | 以 `RPM` 同步为接口，音调随转速、音量随负载。**§1.4 的空转转速是它的前置**——没有空转，跳台时就没有转速可发声 |
-| 离合接合的空转（空中带挡给油转轮子） | §1.4 现在按"离合分离"处理，空中给油只是空转。要做成"离合接合"版本，需要一个**车轮转动惯量**模型（油门让轮子在空中加速，落地时轮速与车速不一致 → 顿挫/打滑），并且要引入纵向牵引力模型（§6.3 说明本版不做）。工程量明显更大，等牵引力那套落地后再考虑 |
-| 油耗 | 挂到"转速 × 负载"，顺带把 `tankSize` 这三个死字段激活 |
+| **手动挡** | 调参成熟后再做。本方案的模型**天然支持**：`gearFor()` 已经是纯函数，手动挡只需要在它外面加一层"玩家选择的挡位"覆盖，并在超转时断油、低转时拖挡。新增两个按键（升/降挡）+ 一个 C2S 包即可，服务端把玩家挡位当作权威值下发。**本版不做，但不要写出妨碍它的结构** |
+| 离合接合的空转（空中带挡给油转轮子） | §1.4 现在按"离合分离"处理，空中给油只是空转。要做成"离合接合"版本需要一个**车轮转动惯量**模型（油门让轮子在空中加速，落地时轮速与车速不一致 → 顿挫/打滑），并且要引入纵向牵引力模型。工程量明显更大 |
+| 纵向牵引力 / 打滑模型 | 它是解锁三件事的前置：① §4.3 那条 0.8 g 规则（尤其电动机 1.58 g 的违规）；② 真实电车的满扭矩起步；③ 上面那条"离合接合的空转" |
+| 挂倒挡时的动力中断 | §2.6 末尾那条一行改动 |
 
 ---
 
-## 11. 字段速查
+## 8. 字段速查
 
 ### 引擎 `engine`（`data/attachments/engine/<id>.json`）
 
@@ -822,10 +1012,11 @@ R_rev     = redline × 2π·R × 3.6 / (60 × Vrev_kmh × F)           // 倒挡
 ### 变速箱 `gearbox`（`data/attachments/transmission/<id>.json`）
 
 ```json
-"gearbox": { "gears": [3.5,2.1,1.4,1.0,0.8], "final drive": 6.19, "reverse ratio": -4.8, "shift time": 4 }
+"gearbox": { "gears": [3.90,2.88,2.12,1.56,1.15,0.85], "final drive": 5.88,
+             "reverse ratio": -5.39, "shift time": 10 }
 ```
 
-### 涡轮 `turbo`（`data/attachments/turbocharger/<id>.json`）
+### 强制进气 `turbo`（`data/attachments/turbocharger/<id>.json`）
 
 ```json
 "turbo": { "boost": 0.45, "spin up ratio": 0.42, "full boost ratio": 0.75, "lag": 0.4 }
@@ -837,26 +1028,101 @@ R_rev     = redline × 2π·R × 3.6 / (60 × Vrev_kmh × F)           // 倒挡
 "wheel radius": 0.35
 ```
 
+### 部件级字段（不在上面四个块里）
+
+```json
+"startup time": 40          // 引擎配件顶层；tick。多引擎取最大值
+```
+
+### 底盘侧字段（`data/base/<id>.json`）
+
+```json
+"engine efficiency": 1      // 传动效率 η，> 0。只乘轮上力，不再封顶极速（§4.2）
+```
+
+### 出货变速对比（`final drive` / `reverse ratio` 已按"V8 极速 ≈190 km/h、倒挡 ≈30 km/h"标定）
+
+| 变速箱 | 挡数 | 齿比 | 步长比 | `final drive` | `reverse ratio` | `shift time` | 质量 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `trans_4sp` | 4 | 3.4 / 2.22 / 1.45 / 0.95 | 0.653 | 5.26 | -6.02 | 10 | 70 |
+| `trans_6sp` | 6 | 3.9 / 2.88 / 2.12 / 1.56 / 1.15 / 0.85 | 0.737 | 5.88 | -5.39 | 10 | 95 |
+| `trans_8sp` | 8 | 3.8 / 3.03 / 2.42 / 1.93 / 1.54 / 1.23 / 0.98 / 0.78 | 0.797 | 6.41 | -4.94 | 10 | 115 |
+| `trans_12sp` | 12 | 3.5 / 3.03 / 2.63 / 2.27 / 1.97 / 1.71 / 1.48 / 1.28 / 1.11 / 0.96 / 0.83 / 0.72 | 0.866 | 6.94 | -4.56 | 10 | 150 |
+| `trans_ele` | 1（单速） | 1.96 | — | 6.94 | -7.83 | 0 | 150 |
+
+### 常数汇总
+
+| 常量 | 值 | 位置 |
+| --- | --- | --- |
+| `SHIFT_TORQUE_SCALE` | `0.0` | `Powertrain`（换挡期间保留的扭矩） |
+| `AIRBORNE_SPINUP_SECONDS` | `0.25` | `Powertrain`（腾空空转时间常数） |
+| `DISPLAY_RESPONSE_SECONDS` | `0.20F` | `Powertrain`（**非换挡**时的显示缓动时间常数） |
+| `MIN_SHIFT_EASE_TICKS` | `2` | `Powertrain`（短于此退回基础缓动） |
+| `DEFAULT_WHEEL_RADIUS` | `0.35` | `Powertrain`（没装轮胎时的半径） |
+| `TOP_SPEED_WARN_KMH` | `200.0` | `Powertrain`（**只告警**） |
+| `LIMITER_HZ` / `LIMITER_DUTY` / `LIMITER_DROP_RATIO` | `4.0` / `0.4` / `0.05` | `VehicleWheelEntity`（断油限转器） |
+| `REVERSE_ACCEL` | `2.0` m/s² | `VehicleWheelEntity`（**无动力总成时的回退值**） |
+| `REVERSE_BRAKE` | `6.0` m/s² | `VehicleWheelEntity`（倒挡里 W 的刹停，恒定） |
+| `REVERSE_ENTER_SPEED` | `0.5` m/s | `VehicleWheelEntity`（进入倒挡的速度门槛） |
+| `REF_MASS` | `3000.0` kg | `VehicleWheelEntity`（`massScaled` 与 0.8 g 规则的参考质量） |
+
 ### 公式汇总
 
 ```
+// --- 引擎 ---
 rpm(v,g)      = max(idle, |v| / (2π·R) × g × F × 60)          // R = 轮胎半径（轮胎配件）
 T(rpm)        = 扭矩曲线插值（两端钳制）
+T_eff(rpm,bo) = T(rpm) × (1 + boostGain × boost)               // 无强制进气 = 原曲线
+shiftUp       = 功率峰值 rpm = argmax(T(rpm) × rpm)，钳到 redline 以内
+
+// --- 变速箱 ---
+shiftSpeed[g] = shiftUp × 2π·R / (60 × gears[g] × F)           // 第 g 挡到升挡转速时的车速
+gearFor(v)    = 1; while (g < n && |v| >= shiftSpeed[g]) g++    // 纯函数，单阈值，含端点
+换挡后转速     = 换挡点 × (新挡总齿比 / 旧挡总齿比)                 // 掉转是齿比的算术结果，不是模拟出来的
+
+// --- 推力与极速 ---
+driveAccel(v) = T_eff(rpm(v,gearFor(v)), boost) × gearFor(v) × F × η / (R × mass)
+topSpeed      = redline × 2π·R / (60 × gears[末] × F)
+倒挡极速       = redline × 2π·R / (60 × |reverseRatio| × F)
+倒挡推力       = T_eff(rpm_倒, boost) × |reverseRatio| × F × η / (R × mass)   // 方向取负
+
+// --- 强制进气 ---
 spinUp        = spinUpRatio × redline；fullBoost = fullBoostRatio × redline
 target        = clamp01((rpm - spinUp) / (fullBoost - spinUp))
 boost        += (target - boost) × (1 - exp(-DT / lag))
-gearFor(v)    = 1; while (g < n && |v| >= shiftSpeed[g]) g++
-shiftUp       = 功率峰值 rpm = argmax(T(rpm) × rpm)，钳到 redline 以内
-shiftSpeed[g] = shiftUp × 2π·R / (60 × gears[g] × F)
-topSpeed      = redline × 2π·R / (60 × gears[末] × F)
-driveAccel(v) = T(rpm) × (1 + boostGain × boost) × gearFor(v) × F × η / (R × mass)
 
-// 倒挡（§2.4）：g → |reverseRatio|，推力方向取负；不进挡位表
-reverseTopSpeed = redline × 2π·R / (60 × |reverseRatio| × F)
-driveAccelRev(v) = T(rpm_倒) × (1 + boostGain × boost) × |reverseRatio| × F × η / (R × mass)
+// --- 显示 ---
+displayEase(shiftTimer) = shiftTimer >= 2 ? 1 - exp(-0.05 / (shiftTimer/20/5))
+                                          : 1 - exp(-0.05 / 0.20)
+revLimiter(rpm) = rpm < redline ? rpm
+                : limiterPhase >= 0.4 ? redline
+                : redline × (1 - 0.05 × (1 - limiterPhase/0.4))     // limiterPhase += 4.0 × DT，取小数部分
 
-// 腾空空转（§1.4）：转速脱离车速，改由油门控制；不参与受力
+// --- 腾空空转（§1.4）：转速脱离车速，改由油门控制；不参与受力 ---
 rpmTarget = idle + |油门| × (redline - idle)
-rpm      += (rpmTarget - rpm) × (1 - exp(-DT / spinUp))     // spinUp ≈ 0.2~0.3 s
-// 落地即 rpm = rpmFromSpeed(v, gear)，boost 保留
+rpm      += (rpmTarget - rpm) × (1 - exp(-DT / 0.25))              // 落地即 rpm = rpmAt(v, gear)，boost 保留
 ```
+
+### 设计台 0-100 的无头仿真（`Powertrain.timeToSpeed`）
+
+```
+v = 0；boost = 0；gear = 1；shiftTimer = 0；DT = 1/20
+循环（上限 120 s）：
+    若 gearFor(v) != gear:  gear = gearFor(v); shiftTimer = shiftTime
+    cut = shiftTimer > 0 ? 0.0 : 1.0
+    若 shiftTimer > 0: shiftTimer--
+    v = min(topSpeed, v + driveAccel(v, gear, mass, boost) × cut × DT)
+    boost = stepBoost(boost, rpmAt(v, gear))
+    若 v >= 目标: 返回 t
+返回 -1（够不到：目标 > topSpeed，或 120 s 内没到）
+```
+
+---
+
+> **文档范围与验证状态**
+> 本文件的 §0~§2.3 沿用原文；§2.4 起为按当前代码与出货数据重建的内容。
+> 代码事实来自 `Powertrain` / `Gearbox` / `EngineCurve` / `TurboSpec` / `PackManager.resolve` / `VehicleWheelEntity` 的直接阅读；数据事实来自 `src/main/resources/packs/default_vehicle/data/` 下 11 台引擎 / 5 款变速箱 / 3 件强制进气 / 5 条轮胎的 JSON。
+> **上表所有 0-100、极速、倒挡极速、掉转、起步 g 值**是用一份忠实复刻 `Powertrain` / `timeToSpeed` / `shiftTime` / `stepBoost` 语义的离线脚本、喂入上述真实数据算出的（其中"历史核对"一节复现了 devlog 记的旧数据 V8 6.30 s、EV 3.45 s，用来确认模型本身没写错）。**这些数字没有在游戏里跑过**——不代表开起来的手感已被验证。
+> devlog 里记录的实测值（限转器 350/241 rpm、`displayEase` 的 4/6/10/20 tick 完成度、换挡掉转 7000→5169 等）原样引用并已标注来源。
+> 其它文档中指向旧编号的交叉引用（`§5.2` 传动效率、`§5.4` 标定表、`§6.3` 纵向抓地）需要按本文件的新编号重新对照：传动效率是 **§4.2**、标定表与 200 km/h 上限是 **§4.4**、0.8 g 填写规则是 **§4.3**。
+

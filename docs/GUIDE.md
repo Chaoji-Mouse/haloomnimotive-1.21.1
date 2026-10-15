@@ -273,7 +273,7 @@
 - **相机**：`view` 定义炮手第一/第三人称机位；`crosshair` 是投影准心贴图。
 - **武器**：`weapon` 数组（目前只取第一项驱动开火）——弹药、`rpm`、热量/过热、伤害、初速、散布、射程与伤害衰减，以及：
   - `magazine size` / `reload time` / `reload amount`：写了 `magazine size` 就变成**弹匣供弹**（开火从弹匣扣、不满自动逐发装填），不写就是弹链（每发直接从背包扣）；
-  - `fire mode`：`automatic` 按住连发；`single`/`semi` 一次扳机一发；
+  - `fire mode`：`automatic`（缺省）按住连发；`single`/`semi` 一次扳机一发；`rapid` **点射**——一次扳机按 `rapid number` 发一轮齐射，打完必须松手再按（按下去就承诺打完这一轮）；
   - `explosion`：命中时额外爆炸（`radius`/`damage`/`knockback`/`destroy blocks`）。
 - 开火键是**鼠标左键**（硬绑定），弹药品类见术语表与 [content.md](content.md) §1.1。
 - 逐字段注释见 [attachmentsdatasample.md](attachmentsdatasample.md) 的 `m41hmg` 段。

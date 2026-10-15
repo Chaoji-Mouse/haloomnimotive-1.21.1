@@ -106,7 +106,7 @@ G 力：
 
 > ⚠️ **`WHEEL_RADIUS`（0.7）与配件数据里的 `"wheel radius"`（默认 0.35）是两个不同的东西**，别混：
 > - 本表的 `WHEEL_RADIUS` 是 **Java 里的视觉常量**（`VehicleWheelEntity` 顶部），只决定**轮子贴图转多快**，不影响任何物理；
-> - 轮胎配件 JSON 里的 `"wheel radius"` 是**物理量**（米），参与齿比：车轮转速 × 半径 = 车速，所以改它会改变**极速**（[powertrain.md](powertrain.md) §2.5）。
+> - 轮胎配件 JSON 里的 `"wheel radius"` 是**物理量**（米），参与齿比：车轮转速 × 半径 = 车速，所以改它会改变**极速**（[powertrain.md](powertrain.md) §2.7）。
 | `STEER_MAX` | ≈30° | 前轮满舵角 = `atan(WHEELBASE/TURN_RADIUS)` ≈ 30°（由转弯半径 8 与轮距 4.63 推导） |
 | `STEER_SMOOTH_RATE` | 8 /s | 前轮转角跟随速率 |
 | `TILT_RATE` | 4 /s | 车身倾斜平滑速率 |
@@ -125,3 +125,44 @@ G 力：
 - **倾斜纯视觉**：碰撞箱保持水平，陡坡上轮子可能不贴地。
 - **轮子自转是整体旋转**：刹车盘等随轮子一起转。
 - **远程观众**依赖同步 `SPEED`（每 tick 更新，网络延迟下略滞后）。
+
+## 8. 受伤镜头「踢」的部分刻插值（一个通用陷阱）
+
+受伤时司机镜头会按随机方向甩出再回正（sin 曲线，`KICK_TOTAL_TICKS = 16` tick = 0.8 s，8 tick 出 + 8 tick 回），峰值 yaw/pitch/roll = ±30°/±20°/±15° 乘伤害缩放 `min(1, 伤害/15)`。
+
+**它曾经卡顿，根因是漏了部分刻插值**：
+
+| | |
+| --- | --- |
+| `kickTicks` 由 `updateVisualState()` 每 **tick** 递增 | **20 Hz** |
+| `getKickOffsetYaw/Pitch/Roll()` 由 `ViewportEvent.ComputeCameraAngles` 每 **帧**读取 | 30–144+ FPS |
+
+于是相机被一串**按 20 Hz 阶梯**的离散值驱动，而画面其余部分每帧都在平滑更新 —— 高刷新率下这个反差反而**更明显**（每帧位移更小、阶梯不变）。
+
+**实测**（`tools/KickProbe.java`，yaw 峰值 30°）：
+
+| 帧率 | 旧：最大帧间跳变 | 旧：完全不动的帧 | 新：最大帧间跳变 | 新：不动的帧 |
+| --- | --- | --- | --- | --- |
+| 30 fps | 5.85° | 36% | 3.92° | 4% |
+| 60 fps | **5.85°** | **67%** | **1.96°** | **0%** |
+| 144 fps | **5.85°** | **86%** | **0.82°** | **0%** |
+
+峰值处包络变化率 117.8 °/s：一个 **tick**（50 ms）走 5.89°，一个 **帧**（60 fps）只该走 1.96°。旧代码把 3 帧的量压在 1 帧里，再空转 2 帧，每秒 20 次 —— 这就是"卡顿"。
+
+**修法**（与 `getPitch` / `getRoll` / `getWheelAngle` 同一套契约）：
+
+- 新增 `prevKickTicks`，每 tick 在 `kickTicks++` 之前记下旧值；
+- `getKickOffset*(double partialTick)` 用 `Mth.lerp(partialTick, prevKickTicks, kickTicks)` 求插值进度，再喂给 sin 包络；
+- 结束判定同时看 `prevKickTicks` 与 `kickTicks`，否则**最后一 tick 会被截断**在上一 tick 的值（5.85°）而不是插值到 0；
+- 结束判定必须看**独立的动画时钟**（`kickProgress`），**不能**看 `(kickTicks, prevKickTicks)` 这一对 ——
+  这正是一个真实 bug 的来源：`prevKickTicks` 一旦 `kickTicks` 到达上限就**不再前进**（上限的定义就是如此），
+  所以 `kickTicks >= TOTAL && prevKickTicks >= TOTAL` 这种守卫**永远不可能成立**。结果是踢动结束后每帧仍在算
+  `sin(π × lerp(partialTick, 15, 16) / 16)`，形成一个 **5.85°（峰值的 19.5%）的永久残差**，随帧率与 tick 的拍频摆动 —— 即"受伤后屏幕一直抖动"。`kickProgress` 越过上限继续计数，才真正到达 TOTAL 并停住。进度另做 0…TOTAL 钳制，避免部分刻把它推过端点让正弦翻过去。
+- 新一次受伤重启踢动时（`kickTicks = 0`）**必须同时把 `prevKickTicks` 归零**，否则下一帧会从旧进度**倒着扫回**峰值；
+- **刻意不提供无参重载**。名字 `getKickOffsetYaw()` 完全看不出它是阶梯值，留着它就等于留着再次踩坑的机会；要求必须传部分刻，这个错误就不可能"顺手"犯出来。
+
+> **实测**（`tools/KickSettleProbe.java`）：受伤后 60 秒、18001 帧采样 ——
+> 旧：偏移在 **+0.000 … +5.853°** 之间摆动（永不停止）；新：**恒为 0**。
+> 而动画本身（16 tick，0→峰→0，逐 tick 数值）两者**完全一致**，修复只改变结束之后。
+
+> **通用教训**：任何"每 tick 递增的状态 + 每帧读取的消费方"都必须插值。本项目里 `getPitch` / `getRoll` / `getWheelAngle` / `getSteerAngle` 都已经这样做了，踢动是漏掉的一个。`ComputeCameraAngles` 的 `getPartialTick()` 返回 **double**（不是 `DeltaTracker`，也别写成 `(float)` 强转 —— 那是有损转换，直接编译报错）。

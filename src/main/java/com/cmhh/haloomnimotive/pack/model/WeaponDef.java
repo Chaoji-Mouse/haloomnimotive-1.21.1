@@ -24,8 +24,14 @@ import net.minecraft.world.item.Items;
 //   magazine size - rounds the gun's magazine holds; 0 (absent) = belt feed straight from the inventory
 //   reload time   - ticks per loading cycle of the magazine. Note: TICKS, unlike `life` (seconds)
 //   reload amount - rounds inserted into the magazine per loading cycle
-//   fire mode     - "automatic" holds to fire; anything else ("single"/"semi") is one round per press
+//   fire mode     - "automatic" holds to fire; "rapid" fires a fixed BURST per press; anything else
+//                    ("single"/"semi") is one round per press
+//   rapid number  - rounds one press fires in "rapid" mode (the burst length); ignored by other modes
 //   explosion     - optional impact blast of the round (ExplosionDef); NONE = plain kinetic impact
+//   sound         - optional audio (WeaponSoundSpec); EMPTY = silent. Per WEAPON rather than per part,
+//                   because a part can carry several weapons (m79roc has a rocket and a missile). Covers both
+//                   the shot itself (`fire`) and what the round hits (`hit` / `super_hit` / `kill`, the
+//                   latter two keyed off the damage dealt - see ImpactSoundDispatcher)
 public record WeaponDef(
         String ammo,
         int rpm,
@@ -43,7 +49,14 @@ public record WeaponDef(
         int reloadTimeTicks,
         int reloadAmount,
         String fireMode,
-        ExplosionDef explosion) {
+        // Rounds ONE trigger press fires when `fire mode` is "rapid" (a burst): the press squeezes off this
+        // many rounds at the weapon's `rpm` and then stops, and the trigger must be released before the next
+        // burst (see VehicleWheelEntity.updateWeaponSlot). Ignored by every other fire mode, and a value < 1
+        // is read as 1 (which is "one round per press" = the historical non-automatic behaviour, so data
+        // that omits the key is harmless either way).
+        int rapidNumber,
+        ExplosionDef explosion,
+        WeaponSoundSpec sound) {
 
     // Rounds per tick -> ticks between shots. rpm 600 = 10 rps = one round every 2 ticks.
     public int intervalTicks() {
@@ -59,9 +72,23 @@ public record WeaponDef(
 
     // Hold-to-fire vs one round per trigger press (see VehicleWheelEntity.updateWeaponSlot). An absent
     // or empty `fire mode` keeps the historical hold-to-fire behaviour, so packs written before the
-    // field existed are unaffected.
+    // field existed are unaffected. "rapid" is NOT automatic: it fires a burst per press (see rapid()).
     public boolean automatic() {
         return this.fireMode.isEmpty() || this.fireMode.equalsIgnoreCase("automatic");
+    }
+
+    // Burst fire: one trigger press fires rapidCount() rounds at `rpm` and then stops, and a trigger held
+    // down after that does nothing until it is released and pressed again - the mode a gun uses when its
+    // rate of fire is a property of the BURST rather than of a held trigger (a two-rocket salvo, a
+    // three-round tap). A `rapid number` of 1 behaves exactly like "single".
+    public boolean rapid() {
+        return this.fireMode.equalsIgnoreCase("rapid");
+    }
+
+    // Rounds one press fires in "rapid" mode. Never below 1, so a missing or nonsensical value degrades to
+    // a single round instead of a burst that can never finish and would wedge the trigger.
+    public int rapidCount() {
+        return Math.max(1, this.rapidNumber);
     }
 
     // Rack-fed gun: a `magazine size` turns the gun into a magazine feeder, so it fires from its own

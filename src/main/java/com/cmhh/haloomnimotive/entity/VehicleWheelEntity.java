@@ -6,8 +6,13 @@ import com.cmhh.haloomnimotive.pack.PackManager;
 import com.cmhh.haloomnimotive.pack.model.AccelPhase;
 import com.cmhh.haloomnimotive.pack.model.AttachmentBinding;
 import com.cmhh.haloomnimotive.pack.model.AttachmentDef;
+import com.cmhh.haloomnimotive.pack.model.ChassisSoundSpec;
+import com.cmhh.haloomnimotive.pack.model.EngineSoundSpec;
+import com.cmhh.haloomnimotive.pack.model.GradePhysics;
+import com.cmhh.haloomnimotive.pack.model.HitboxDef;
 import com.cmhh.haloomnimotive.pack.model.ResolvedObb;
 import com.cmhh.haloomnimotive.pack.model.PartAppearance;
+import com.cmhh.haloomnimotive.pack.model.PartSoundSpec;
 import com.cmhh.haloomnimotive.pack.model.Powertrain;
 import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
 import com.cmhh.haloomnimotive.pack.model.SeatDef;
@@ -35,6 +40,7 @@ import net.minecraft.world.damagesource.DamageTypes;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.entity.EntityDimensions;
+import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.MoverType;
@@ -53,6 +59,8 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 import net.neoforged.fml.util.ObfuscationReflectionHelper;
+
+import javax.annotation.Nullable;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
@@ -136,9 +144,27 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private static final double TILT_DEG_PER_G = 6.0;                 // degrees of body lean per g of acceleration at REF_MASS (user-specified 6°/g; scaled by mass via tiltDegPerG)
     private static final double TILT_RAY_RANGE = 8.0;                 // blocks, downward raycast range below the locator
 
-    // --- Vehicle dimensions (blocks; the ~6 block long model overhangs the square box, tune in-game) ---
-    public static final float WIDTH = 2.0f;   // square collision footprint side (user changed 2.6 -> 2)
-    public static final float HEIGHT = 2.2f;  // collision height
+    // --- Vehicle collision box (blocks) ---
+    // The vanilla axis-aligned box the game actually collides the vehicle with: walls stop it, kerbs step it
+    // up under maxUpStep, and F3+B draws it in white. Its size is DATA (the chassis `hitbox` field, see
+    // HitboxDef) and is applied per vehicle, so a compact buggy and a tank can finally differ in what they
+    // fit through.
+    //
+    // DEFAULTS are what the entity was hardcoded to before the field existed (2.0 x 2.2, the m12 tuning):
+    //   - the EntityType is built with them, so an unresolved instance (design-desk preview, or a vehicle
+    //     whose id has not synced yet) is still collidable, and
+    //   - a chassis that authors no `hitbox` resolves to HitboxDef.DEFAULT, i.e. exactly the old behaviour.
+    // Kept in sync with HitboxDef.DEFAULT by construction: both read these two constants.
+    public static final float DEFAULT_WIDTH = HitboxDef.DEFAULT.width();
+    public static final float DEFAULT_HEIGHT = HitboxDef.DEFAULT.height();
+    // The live box, updated from the resolved chassis (applyResolvedAttributes). These two + getDimensions
+    // are the whole mechanism - see the note on refreshDimensions there for how vanilla learns about them.
+    private float boxWidth = DEFAULT_WIDTH;
+    private float boxHeight = DEFAULT_HEIGHT;
+    // Set when the resolved chassis changes the box, consumed by the next tick's refreshHitbox(). Deferred
+    // rather than applied on the spot because resolution can happen while the vehicle is being loaded or
+    // seated, and rebuilding the box there would move a vehicle that is mid-placement (see refreshHitbox).
+    private boolean hitboxDirty;
     private static final double MAX_FALL_SPEED = 15.0; // m/s, terminal fall velocity (off ledges)
 
     // --- Mass & weight scaling (data-driven from the resolved chassis, see docs/m12datasample.md) ---
@@ -187,9 +213,56 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private Powertrain powertrain;
     // Derived per tick, not synced-by-authority: the gear is a pure function of speed (Gearbox.gearFor)
     // so the client's prediction and the server's simulation agree by construction (docs §2.3). `gear`
-    // caches that value for the HUD/sync, `shiftTimer` counts the torque cut of a shift in progress.
+    // caches that value for the HUD/sync, `shiftTimer` counts down the power interruption of a shift in
+    // progress. It is decremented in updateGear() BEFORE forwardDriveAccel() reads it, so a `shift time`
+    // of N cuts the drive for exactly N ticks (the last one at shiftTimer == 1).
     private int gear = 1;
     private int shiftTimer;
+    // --- Two independent brakes on gear hunting, both requested explicitly ---
+    //
+    // 1) REVERSE-SHIFT COOLDOWN (0.5 s). After an upshift the next DOWNSHIFT is refused for
+    //    GEAR_SHIFT_COOLDOWN_TICKS, and after a downshift the next UPSHIFT is. It blocks only the OPPOSITE
+    //    direction, so consecutive shifts the same way - a drift stepping down, a climb stepping up - are
+    //    never held up. That is the property that matters: a cooldown on BOTH directions would delay every
+    //    legitimate shift, which a drift cannot afford (its speed falls fast enough to cross several
+    //    thresholds inside the window).
+    //
+    // 2) ON-THROTTLE DOWNSHIFT HOLD (1 s). While the pedal is down, a demanded downshift has to persist for
+    //    GEAR_DOWNSHIFT_HOLD_TICKS before it is taken. Off throttle it is immediate. A dip under power is
+    //    usually a shift's own torque cut or a hill, not a reason to drop a gear; a real loss of speed
+    //    persists, so it still downshifts - just a second later.
+    //
+    // The two cover different cases. The cooldown bounds how OFTEN the boundary can be crossed; the hold
+    // rejects TRANSIENT demands. Neither changes where the thresholds are, so the shift points themselves
+    // are untouched.
+    private static final int GEAR_SHIFT_COOLDOWN_TICKS = 11;  // 0.55 s: see the note on decrement order
+    // 1 s of unbroken demand on throttle. 21 rather than 20 because the counter is INCREMENTED on the same
+    // tick it is tested, so the demand is satisfied on the tick the count BECOMES the target: 21 gives
+    // exactly 1.00 s (measured), 20 gave 0.95 s.
+    private static final int GEAR_DOWNSHIFT_HOLD_TICKS = 21;
+    private int gearCooldownTicks;
+    // Which direction the cooldown blocks: +1 = upshifts blocked (a downshift just happened),
+    // -1 = downshifts blocked (an upshift just happened), 0 = nothing blocked.
+    //
+    // NOTE on the tick count: the cooldown is DECREMENTED at the top of updateGear and compared after, so
+    // the tick that takes it to 0 is already unblocked. GEAR_SHIFT_COOLDOWN_TICKS is therefore one more than
+    // the number of blocked ticks wanted - 11 gives 10 blocked ticks = 0.50 s (measured).
+    private int gearCooldownDir;
+    // Consecutive ticks a downshift has been demanded while the pedal is down (see above). Reset whenever
+    // the demand goes away, so it measures an UNBROKEN demand.
+    private int gearDownHoldTicks;
+    // Cranking time left before the engine will run, in ticks (`startup time`). While this is positive the
+    // engine makes no torque, no rpm and no noise - only the ignition one-shot plays.
+    //
+    // Derived on BOTH sides from the synced driver, with no extra synced field: `getControllingPassenger()`
+    // reads the synced SEATS map, so both sides see the driver arrive on the same tick and count down
+    // identically. That matters because the engine's torque is part of the physics the driver's client
+    // predicts - a crank timer that disagreed between the two would be a speed divergence.
+    private int startupTicksLeft;
+    // The resolved `startup time`, cached for the HUD/sound side and to re-arm the crank on a mount.
+    private int startupTicksTotal;
+    // Whether a driver was aboard last tick, so the crank starts on the RISING edge (see updateEngineStart).
+    private boolean hadDriverLastTick;
     // Turbo boost level in [0,1] - a first-order lag towards the rpm-dependent target, carried here
     // because it is stateful (docs §3.3). 0 whenever there is no turbo.
     private double boost;
@@ -198,6 +271,69 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // is also why it is a field rather than a pure function. Either way it NEVER feeds the thrust model
     // - driveAccel() derives its own rpm from road speed, so the gear/thrust path stays pure.
     private double displayRpm;
+
+    // Throttle pedal magnitude 0..1 for THIS tick (0 = released), mirrored to remote clients through THROTTLE.
+    // Drives the engine sound's on-throttle / coasting blend, so it is deliberately a plain 0..1 LEVEL rather
+    // than the signed input: reverse counts as "pulling" too, and only "is the engine being asked to work"
+    // matters to the audio. It is display state only - the thrust model reads the controller directly.
+    private double throttleLevel;
+
+    // --- Rev limiter (the "fuel cut" flicker at the redline) ---
+    // A real limiter does not pin the engine speed: it cuts injection periodically, so the speed seesaws a
+    // little below the redline and recovers, over and over. That wobble - most obvious free-revving, where an
+    // unloaded engine climbs onto the limiter instantly - is what a driver hears as the limiter "bouncing".
+    // Without it the tacho simply sits frozen on the redline and sounds synthetic.
+    //
+    // WHY 4 Hz AND NOT THE REAL 8-12 Hz: everything here is sampled once per TICK (20 Hz), and the audio adds
+    // an rpm easing on top whose 0.7-per-tick factor is itself a ~4 Hz low-pass. A limiter rate of 9.5 Hz
+    // gives only 2.1 samples per cycle - past what 20 Hz can represent, and squarely inside what the easing
+    // removes - so the flicker would alias to a wrong pattern AND be smoothed out of the sound. Modelling the
+    // cut as a duty-cycled switch at 4 Hz (8 ticks per cycle) puts it where both the readout and the audio
+    // can actually carry it:
+    //     3 ticks cut (saw down) + 5 ticks restored (recover) -> a fast, clearly audible stutter.
+    // Raise LIMITER_HZ toward 8 for realism and the flicker gets progressively softer until it disappears.
+    private static final double LIMITER_HZ = 4.0;         // cut-and-recover cycles per second
+    private static final double LIMITER_DUTY = 0.4;       // fraction of each cycle spent with fuel cut
+    private static final double LIMITER_DROP_RATIO = 0.05; // trough depth, as a fraction of the redline
+    // Kept OFF the mechanical pitch jitter's 6.3 Hz (EngineSoundManager.JITTER_HZ) so the two cannot beat.
+    private double limiterPhase;
+
+    // Engine audio block from the equipped engine part's `sound` field (null = silent engine): the loop
+    // folder plus its master gain and per-layer rev knots. Only the CLIENT reads it (the engine sound
+    // system resolves which loops exist), but it is derived here so both sides agree and the client never
+    // re-walks the pack.
+    @Nullable
+    private EngineSoundSpec engineSound;
+
+    // The equipped engine's audio block, or null when there is no engine / it authors no `sound`.
+    // The client's engine sound system resolves it into playing voices; see docs/engine-sound.md.
+    // Resolves lazily (like getModelLocation) so it is valid even before this instance's first tick.
+    @Nullable
+    public EngineSoundSpec getEngineSound() {
+        this.resolveVehicle();
+        return this.engineSound;
+    }
+
+    // Chassis one-shot audio (fall / crash / hurt / skid / brake), resolved from the base spec. Never null -
+    // a chassis that authors no audio yields ChassisSoundSpec.EMPTY. Read by the client's vehicle sound
+    // system; see ChassisSoundSpec and docs/engine-sound.md.
+    public ChassisSoundSpec getChassisSound() {
+        ResolvedVehicle v = this.resolveVehicle();
+        return v != null ? v.sound() : ChassisSoundSpec.EMPTY;
+    }
+
+    // The equipped WHEEL's one-shot audio, or null when no wheel is fitted / it authors no `sound`. A tire is
+    // the natural home for skid, brake and blowout noise, so the sound system prefers this over the chassis
+    // block for those events and falls back to the chassis when there is none (see VehicleSoundManager).
+    @Nullable
+    public PartSoundSpec getTireSound() {
+        ResolvedVehicle v = this.resolveVehicle();
+        if (v == null) {
+            return null;
+        }
+        PartAppearance wheel = v.equippedParts().get("wheel");
+        return wheel != null ? wheel.partSound() : null;
+    }
 
     // Full-lock front-wheel visual angle, from the chassis turning radius (bicycle model).
     private float steerMaxDeg() {
@@ -243,12 +379,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // Block-smashing curve (unchanged): the hardest block the vehicle can break rises linearly from 0 at
     // 10 km/h to BREAK_HARDNESS_MAX at 14 km/h, and stays capped there. LOGS are the one special case -
     // smashable once the vehicle reaches BREAK_LOG_SPEED_KMH, regardless of the hardness curve.
-    // Each block destroyed costs a flat BREAK_COST_KMH of speed (see breakSpeedLoss).
+    //
+    // NOTE: destroying a block costs NO speed. A flat cost per block used to be charged here (10 km/h of
+    // speed lost for each one), and it made driving through terrain feel like being braked by it: a row of
+    // blocks stopped the vehicle almost dead even though each one broke instantly.
     private static final double BREAK_SPEED_MIN_KMH = 10.0;
     private static final double BREAK_SPEED_FULL_KMH = 14.0;
     private static final double BREAK_HARDNESS_MAX = 0.4;
     private static final double BREAK_LOG_SPEED_KMH = 30.0; // logs break at/above this speed
-    private static final double BREAK_COST_KMH = 10.0;      // speed lost per destroyed block
     // Extra upward reach of the smash sweep when the vehicle is pushed up into a ceiling: the roof
     // blocks are only known after move(), so the hull is swept a little further up to catch them.
     private static final double CEILING_SMASH_SWEEP = 0.2;
@@ -274,12 +412,18 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // weapon's `heat` cap latches the gun overheated, and it then cools by `cooldown` heat per tick until
     // heat is back at 0 before it can fire again. An idle trigger (or an unmanned slot) cools the same
     // way. Shot spacing is intervalTicks.
+    //
+    // `burstLeft` is the `rapid` fire mode's live burst (see updateWeaponSlot): while it is above 0 the gun
+    // keeps shooting whether or not the trigger is still held, so a press commits to its whole burst, and
+    // it stays 0 for every other fire mode. It is per-SLOT state like heat, so it belongs to the gun rather
+    // than to the gunner - a gunner who bails mid-burst leaves the burst to finish on its own.
     private static final class TurretState {
         final WeaponDef weapon;
         int heat;
         boolean overheated;
         int shotCooldown;
         boolean triggerHeld; // last tick's trigger state: a non-automatic gun fires on the rising edge
+        int burstLeft;       // rounds still to fire in the active `rapid` burst (0 = no burst running)
         int magazine;        // rounds currently racked (magazine-fed guns only; see updateReload)
         int reloadTicks;     // ticks left in the current loading cycle
 
@@ -368,10 +512,73 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private static final EntityDataAccessor<Integer> GEAR = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.INT);
     // Turbo boost level 0..1 for the driver's boost gauge (0 = no forced induction / off boost).
     private static final EntityDataAccessor<Float> BOOST = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
+    // Throttle pedal, 0..1 magnitude (0 = released). The engine SOUND system blends its on-throttle and
+    // coasting (_i) layer sets by this, so remote viewers hear the same pedal as the driver. Synced for the
+    // same reason the other display fields are: without it an observer could only guess.
+    private static final EntityDataAccessor<Float> THROTTLE = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.FLOAT);
+    // Bumped once per ATTACK / explosion that damaged the hull, and ONLY by those - collision and fall
+    // damage go through setHealth directly and must not touch it. The client's sound system watches it
+    // change to fire the `hurt` one-shot (VehicleSoundManager), which is the only reason it exists.
+    //
+    // It has to be its own field rather than a read of HEALTH: a wall hit drops HP just like a bullet does,
+    // so HP alone cannot tell "I was shot" from "I hit a wall", and the two have different sounds. It also
+    // has to be SYNCED rather than a packet because `hurt` is server-only (VehicleWheelEntity.hurt returns
+    // immediately on the client) while the pack's one-shots can only be played by the client, which builds
+    // its own `Sound` - see the note at the top of VehicleSoundManager.
+    //
+    // A counter rather than a flag so that two hits between two client ticks are not collapsed into one, and
+    // typed long so it can never wrap onto a value the client has seen before.
+    private static final EntityDataAccessor<Long> HURT_EVENTS = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.LONG);
+    // Bumped once per round that actually LEAVES THE BARREL. The client's weapon sound system watches it
+    // change to fire the shot's audio (VehicleSoundManager), which is the only reason it exists.
+    //
+    // It has to be synced rather than a packet because a pack's weapon audio is not registered in any
+    // `sounds.json`, so only this mod's own client code can play it - the same reason every other pack
+    // one-shot is detected client-side (see the note at the top of VehicleSoundManager). And it has to be
+    // counted rather than derived from TURRET_FIRING, because that is a hold-trigger FLAG: it stays true for
+    // a whole burst, so it says "firing" but not "fired one round", and at 600 rpm a burst is ten rounds a
+    // second. A monotonic counter carries every shot.
+    //
+    // One counter for the whole vehicle rather than one per turret slot: `TURRET_COUNT` is a data-driven
+    // fixed size and adding an accessor per slot for a value that is almost always zero is not worth it.
+    //
+    // KNOWN LIMIT, and it is a real one: the counter carries HOW MANY rounds were fired, not WHICH weapon
+    // fired them. So with two weapons aboard that BOTH author a `sound` folder, one trigger pull would play
+    // both folders at once (the client cannot tell which gun the count came from). It does not bite today -
+    // `m79roc` is the only multi-weapon part and neither of its weapons (rocket, missile) ships audio, and
+    // `updateWeaponSlot` only ever drives `weapons().get(0)` - but a second armed turret WOULD expose it.
+    // Fixing it means syncing the firing slot alongside the count, which then needs a rule for two slots
+    // firing in the same tick; that is worth doing when a second weapon actually gets audio, not before.
+    private static final EntityDataAccessor<Long> WEAPON_FIRED = SynchedEntityData.defineId(VehicleWheelEntity.class, EntityDataSerializers.LONG);
+
+    // ⚠️ DO NOT ADD ANOTHER `SynchedEntityData.defineId` FIELD TO THIS CLASS.
+    //
+    // It looks like a harmless, standard thing to do, and in this class it is FATAL. Verified in game:
+    //
+    //   19 accessors (this list)              -> the game runs, the design desk opens, no error
+    //   20 accessors (+1 more, anywhere)      -> IllegalStateException: Entity class VehicleWheelEntity
+    //                                            has not defined synched data value N
+    //                                            thrown from Entity.<init> -> SynchedEntityData$Builder.build
+    //
+    // That kills the vehicle AND every screen that touches it (the design desk preview constructs one via
+    // `VehicleViewport`), because the throw happens inside the entity CONSTRUCTOR, before any world data is
+    // involved.
+    //
+    // Why: `ClassTreeIdRegistry.define` numbers an accessor `getLastIdFor(class) + 1`, and that lookup WALKS
+    // UP THE SUPERCLASS TREE. Vanilla `Entity` registers EIGHT values under its own class
+    // (DATA_SHARED_FLAGS_ID .. DATA_TICKS_FROZEN), so this class's accessors are numbered from 8 - measured
+    // in game as `[8, 9, ... 26]`. `Builder.itemsById` is sized from the highest id + 1, which leaves slots
+    // 0..7 that nothing in this class ever fills, and `Builder.build()` walks the array and throws on the
+    // first null it finds. The headroom that makes 19 work is not understood well enough to rely on; the
+    // only safe rule is to not add a field.
+    //
+    // If new per-vehicle state must reach remote clients, use a custom payload (`network/`) or derive it
+    // from data that is already synced - not a new accessor.
 
     // --- Animation state (client-side visuals; see docs/m12-animation.md) ---
-    private float wheelAngle;        // rad, accumulated wheel spin (from speed)
+    private float wheelAngle;        // rad, accumulated wheel spin (from speed, or from slip)
     private float prevWheelAngle;    // rad, for partial-tick interpolation
+    private boolean prevWheelSpin;   // slip state last frame, for getWheelSpin(partialTick)
     private float steerAngle;        // degrees, front-wheel visual steering
     private float prevSteerAngle;    // degrees, for partial-tick interpolation
     private float visualPitch;       // degrees, client-side total tilt (terrain + G-force), nose up/down
@@ -379,11 +586,24 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private float prevVisualPitch;   // degrees, for partial-tick interpolation
     private float prevVisualRoll;    // degrees, for partial-tick interpolation
 
+    // --- Grade (slope) state, for the uphill deceleration (see GradePhysics) ---
+    // The RAW terrain gradient at the wheels, in degrees, + = climbing in the forward direction.
+    // Kept separate from visualPitch because that is deliberately SMOOTHED and mixed with the
+    // G-force body lean, and physics wants the un-smoothed ground angle with no lean in it.
+    //
+    // Measured in updateVisualTilt, which runs on BOTH sides in the same order (updateObbState,
+    // after the move), so client prediction and the server read the SAME slope and cannot drift -
+    // the same reason the visual tilt was moved there for the OBB layer.
+    private double terrainPitch;
+    private boolean terrainPitchValid; // false until the first measurement: no slope known, no drag
+
     // --- Client-side damage camera kick (local driver): on damage the view smoothly rotates to a
     // random offset then smoothly rotates back (sin curve). Set in updateVisualState. ---
     private static final int KICK_TOTAL_TICKS = 16; // ~0.8s: 8 ticks out, 8 ticks back
     private float prevHealthClient = -1.0f; // last tick's synced HP (damage detection)
-    private int kickTicks;                  // progress through the kick animation
+    private int kickTicks;                  // increments while the kick advances, capped at KICK_TOTAL_TICKS
+    private int prevKickTicks;              // last tick's progress, for partial-tick interpolation
+    private double kickProgress;            // the animation's own clock; keeps counting PAST the cap
     private double kickTargetYaw;           // random peak yaw offset (degrees)
     private double kickTargetPitch;         // random peak pitch offset (degrees)
     private double kickTargetRoll;          // random peak roll offset (degrees)
@@ -454,6 +674,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         builder.define(RPM, 0.0F);
         builder.define(GEAR, 0);
         builder.define(BOOST, 0.0F);
+        builder.define(THROTTLE, 0.0F);
+        builder.define(HURT_EVENTS, 0L);
+        builder.define(WEAPON_FIRED, 0L);
     }
 
     @Override
@@ -539,11 +762,26 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.tankSize = v.tankSize();
         this.maxLateralG = Math.max(0.1, v.maxLateralG());
         this.overcomingHeights = Math.max(0.1, v.overcomingHeights());
+        this.startupTicksTotal = Math.max(0, v.startupTicks());
         this.electronicStability = v.electronicStability();
         this.accelerationPhases = v.accelerationPhases();
         this.fuel = v.fuel();
         this.maxFuelConsumption = v.maxFuelConsumption();
         this.maxSpeed = Math.max(1.0, v.maxSpeed());
+        // Engine audio block, straight off the equipped engine part's `sound` field. Only an ENGINE carries
+        // one, so this is silent unless a real engine is fitted - and swapping engines swaps the loop set
+        // with no extra bookkeeping (the client keys its sound off this spec).
+        PartAppearance enginePart = v.equippedParts().get("engine");
+        this.engineSound = enginePart != null ? enginePart.sound() : null;
+        // The chassis's own collision box (see the field block above). Only the FIELDS are set here; the
+        // entity's live box is rebuilt in tick() via refreshHitbox(), because vanilla's dimension refresh
+        // carries side effects this entity must control (see there).
+        HitboxDef hitbox = v.hitbox() != null ? v.hitbox() : HitboxDef.DEFAULT;
+        if (this.boxWidth != hitbox.width() || this.boxHeight != hitbox.height()) {
+            this.boxWidth = hitbox.width();
+            this.boxHeight = hitbox.height();
+            this.hitboxDirty = true;
+        }
         // Drivetrain. A CHANGED drivetrain (or gaining/losing one) resets the derived state, so swapping
         // a gearbox can never leave a gear index the new one does not have (docs §2.8). Compared by
         // value, not identity: resolve() builds a fresh Powertrain per call, so an identity check would
@@ -597,6 +835,66 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return this.maxSpeed * 3.6;
     }
 
+    // --- Traction limit (when the tires break loose) ---------------------------------------------
+    //
+    // Until this existed the thrust model had NO friction limit: whatever the engine made went to the
+    // ground. On the flat that is invisible, but on a climb it produces the wrong picture. Standing on a
+    // slope, `driveAccel` asks for up to ~1.6 g while the tires can only ever pass mu*cos(theta) = 0.61 g,
+    // and the model happily applied the 1.6 g - so instead of the wheels spinning and the vehicle staying
+    // put, the vehicle held a speed the tires could not possibly have generated.
+    //
+    // The limit is a FORCE budget, so it is expressed as an acceleration and compared against what the
+    // throttle is demanding. Gravity's own pull down the slope is not a traction cost - it does not come
+    // through the contact patch - so it is left out of the demand; it just acts on the vehicle afterwards,
+    // which is what produces the "spinning wheels, vehicle not climbing" behaviour for free.
+    //
+    // Longitudinal traction available, as a multiple of the tire's `maximum lateral g`.
+    //
+    // NOT a fudge factor: a tire's LONGITUDINAL friction limit really is higher than its LATERAL one, by
+    // roughly 10-30% in practice, because a rolling contact patch develops its grip along the direction of
+    // travel. `maximum lateral g` is by name the lateral figure, so this converts it into the traction
+    // capacity the drive wheels actually have.
+    //
+    // The value is also what keeps the shipped data driving the way it always has, and that is not a
+    // coincidence - it is the same physical fact. With the m12's `engine efficiency` of 1 the engines ask
+    // for this much in 1st gear, against the offroad tire's 0.800 g lateral figure:
+    //
+    //     V8         0.873 g   -> gripped from 1.11x upward
+    //     V12 / D-V12 0.908 g  -> gripped from 1.135x upward
+    //
+    // 1.15 is the smallest round value that leaves ALL the shipped engines gripping on level ground, so
+    // flooring it from a standstill still moves the vehicle. Lower it and the V12s spin on the flat; the
+    // limit then only bites once a slope has lowered the ceiling below what the drivetrain is asking for.
+    //
+    // Consequence worth stating plainly: the shipped vehicles are grip-limited at the very top of their
+    // launch (0.87-0.91 g of thrust against 0.92 g of longitudinal grip). That is a property of the
+    // existing tuning - a chassis with `engine efficiency` of 0.85-0.90, as docs/powertrain.md has long
+    // suggested, would have margin here - and not of this feature.
+    private static final double LONGITUDINAL_GRIP_SCALE = 1.15;
+
+    // Grip while the tires are already spinning, as a fraction of the longitudinal ceiling. A sliding tire
+    // grips LESS than a rolling one - that is the whole difference between static and kinetic friction, and
+    // it is what makes losing grip a trap rather than a nuisance: the force that broke the tires loose can
+    // no longer be passed once they have broken loose. Holding a slope therefore takes less throttle than
+    // recovering from a spin on it, which is exactly how a real car on a steep grade behaves.
+    private static final double SLIP_GRIP_FRACTION = 0.75;
+    // How much faster than road speed the wheels are shown turning while they slip. Purely visual: the
+    // wheels are the only readout of this state, so it has to be obvious (see updateWheelSpin).
+    private static final double SLIP_WHEEL_VISUAL_SCALE = 3.0;
+    // Smoke per wheel while slipping, matching a hard drift's count (which reaches 4 at 45 deg of slide).
+    private static final int SLIP_SMOKE_COUNT = 3;
+
+    private boolean wheelSpin;    // tires are slipping: they spin, the vehicle does not
+
+    // Turn rate (rad/s) a spinning-wheel vehicle can still reach while the driver holds steering, i.e. the
+    // donut rate: 1.4 rad/s is about 80 deg/s, a full rotation in ~4.5 s. Deliberately below OMEGA_CAP, and
+    // it is reached through the normal steering ramp (3.0 rad/s^2), so the rotation winds up in ~0.5 s
+    // rather than snapping on.
+    //
+    // Note this is a floor on the TARGET rate, not a bypass of the ramp or of steerSpeedDamp - at the ~zero
+    // speed a wheelspin happens at, steerSpeedDamp is 1.0 anyway.
+    private static final double SPIN_TURN_OMEGA = 1.4;
+
     // Braking deceleration (m/s^2): the reference brake at REF_MASS & grip 1.0 (BRAKE_REF) scaled by
     // the tire grip limit (a high-grip tire brakes harder; the offroad 0.8g reduces it) and the weight
     // (a = F/m). Used for S braking and the drift's lateral speed bleed. Tuned a bit stronger than the
@@ -605,8 +903,80 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return massScaled(BRAKE_REF * (this.maxLateralG / REF_GRIP));
     }
 
+    // The most tractive acceleration the tires can pass, m/s^2, on the slope the wheels are standing on.
+    //
+    // Newton along the normal: N = m*g*cos(theta), so the friction ceiling is mu*m*g*cos(theta) and the
+    // acceleration it can produce is mu*g*cos(theta) - mass cancels, exactly as it does for the grade
+    // resistance itself. On the flat that is the familiar mu*g (0.8 g for the offroad tire, matching
+    // brakeAccel's own ceiling, which is why braking and traction agree about what the tires can do).
+    //
+    // Uses the RAW terrain pitch, the same value the grade resistance uses, so the two cannot disagree
+    // about which slope they are talking about.
+    private double tractionLimitAccel() {
+        if (!this.terrainPitchValid) {
+            return this.maxLateralG * GRAVITY * LONGITUDINAL_GRIP_SCALE; // no slope measured yet: assume flat
+        }
+        double clamped = Math.max(-GradePhysics.MAX_GRADE_DEG,
+                Math.min(GradePhysics.MAX_GRADE_DEG, this.terrainPitch));
+        double cos = Math.cos(Math.toRadians(clamped));
+        return this.maxLateralG * GRAVITY * LONGITUDINAL_GRIP_SCALE * cos;
+    }
+
+    // Whether the tires can pass what is being asked of them, and the drive force they actually deliver.
+    //
+    // `driveAccel` is what the drivetrain makes available; `gradeAccel` is gravity's pull ALONG the slope
+    // (+ = uphill). Both are accelerations, and the contact patch has to supply BOTH: one to hold the
+    // vehicle against the slope, one to actually push it.
+    //
+    // THAT SUM IS THE WHOLE POINT, and leaving the grade out was the bug. On a climb the drivetrain's own
+    // demand can be small while the slope is enormous - a vehicle stuck on a 35 degree grade in 1st at
+    // walking pace asks for only ~5 m/s^2 of thrust while the grade needs ~6.9 to be held at all. Compared
+    // against the tires alone that reads "not slipping", which is exactly wrong: the tires are being asked
+    // for ~12 m/s^2 and can pass 7.4, so they break loose and the vehicle does not move. Counting the grade
+    // makes the reported symptom (stuck on a slope, wheels spinning) come out of the model instead of being
+    // special-cased.
+    //
+    // The delivered force is capped at the slip ceiling and then the grade is subtracted by the caller
+    // (applyGrade), so a break-loose on a steep enough slope yields a net of zero/negative and the vehicle
+    // stays put - while `wheelSpin` is true, which is what drives the wheel rotation, the free-revving
+    // engine and the smoke.
+    //
+    // Sets `wheelSpin`, which the wheel animation, the engine speed and the tire smoke all read.
+    //
+    // Called from the two places that apply drive thrust (forward and reverse). Both sides evaluate it on
+    // the same tick from the same inputs - `terrainPitch`, `mass` and `maxLateralG` are derived identically
+    // on the client and the server, so it cannot make the driver's prediction diverge.
+    private double applyTractionLimit(double driveAccel, double gradeAccel) {
+        if (driveAccel <= 0.0) {
+            this.wheelSpin = false;
+            return driveAccel;
+        }
+        double limit = this.tractionLimitAccel();
+        if (limit <= 0.0) {
+            this.wheelSpin = true;
+            return 0.0;
+        }
+        // Friction must carry the thrust AND hold the vehicle on the slope. The grade term is signed:
+        // downhill it is negative, i.e. the slope helps and costs the tires nothing.
+        //
+        // The thrust is scaled by the pedal. `driveAccel` is what the drivetrain can make; what the tires
+        // are ASKED for is what the engine is actually delivering at the driver's throttle. Leaving the
+        // pedal out judged a gentle part-throttle climb against the full-throttle demand and spun the wheels
+        // on any slope at all. The grade is NOT scaled - the slope has to be held whatever the pedal does,
+        // which is why easing off does not lose grip.
+        double demanded = driveAccel * Mth.clamp(this.getThrottleLevel(), 0.0, 1.0)
+                + Math.max(0.0, gradeAccel);
+        if (demanded <= limit) {
+            this.wheelSpin = false;
+            return driveAccel;
+        }
+        this.wheelSpin = true;
+        // A sliding tire grips less than a rolling one. Never hand back more than was asked for.
+        return Math.min(driveAccel, limit * SLIP_GRIP_FRACTION);
+    }
+
     // Reverse gear's top speed: the drivetrain's reverse ratio at redline when one is fitted, otherwise
-    // the legacy 1/6 of top speed (docs/powertrain.md §2.4 - the ratio replaced that magic constant).
+    // the legacy 1/6 of top speed (docs/powertrain.md §2.6 - the ratio replaced that magic constant).
     private double reverseMaxSpeed() {
         return this.powertrain != null ? this.powertrain.reverseTopSpeedMs() : this.getMaxSpeed() / 6.0;
     }
@@ -629,17 +999,51 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         if (this.shiftTimer > 0) {
             this.shiftTimer--;
         }
-        int next = this.powertrain.gearFor(this.speed);
-        if (next != this.gear) {
-            this.gear = Math.max(1, Math.min(this.powertrain.gearCount(), next));
-            this.shiftTimer = this.powertrain.shiftTimeTicks();
+        if (this.gearCooldownTicks > 0) {
+            this.gearCooldownTicks--;
+            if (this.gearCooldownTicks == 0) {
+                this.gearCooldownDir = 0; // served: both directions allowed again
+            }
         }
+        int next = this.powertrain.gearFor(this.speed);
+        if (next == this.gear) {
+            this.gearDownHoldTicks = 0; // the demand is gone, so any accumulated hold is void
+            return;
+        }
+        int direction = Integer.signum(next - this.gear);
+        boolean downshift = direction < 0;
+        boolean pedalDown = this.getThrottleLevel() > 0.0;
+        // The on-throttle hold counts the demand UP even while the cooldown is refusing the shift, so that
+        // the moment the cooldown expires a demand that has already persisted long enough fires at once -
+        // rather than the two rules stacking into a 1.5 s delay.
+        if (downshift && pedalDown) {
+            this.gearDownHoldTicks++;
+        } else {
+            this.gearDownHoldTicks = 0;
+        }
+        if (this.gearCooldownTicks > 0 && direction == this.gearCooldownDir) {
+            return; // the last shift still forbids going back this way
+        }
+        // On throttle a downshift must have persisted for the full hold; off throttle it is immediate.
+        if (downshift && pedalDown && this.gearDownHoldTicks < GEAR_DOWNSHIFT_HOLD_TICKS) {
+            return;
+        }
+        this.gear = Math.max(1, Math.min(this.powertrain.gearCount(), next));
+        this.shiftTimer = this.powertrain.shiftTimeTicks();
+        this.gearDownHoldTicks = 0;
+        // Arm the cooldown against the OPPOSITE direction: an upshift blocks the next downshift and vice
+        // versa. Computed from the direction BEFORE `gear` was overwritten.
+        this.gearCooldownDir = -direction;
+        this.gearCooldownTicks = GEAR_SHIFT_COOLDOWN_TICKS;
     }
 
     // Forward thrust (m/s^2) for this tick. With a drivetrain: geared torque through the current gear,
     // scaled by the shift cut, and NOT mass-scaled - the torque is authored in real N*m so the model is
     // the honest F/m (docs §6.2). Without one: the legacy curve at reference mass, exactly as before.
     private double forwardDriveAccel() {
+        if (!this.isEngineRunning()) {
+            return 0.0; // cranking: the starter motor turns the engine, it does not drive the wheels
+        }
         if (this.powertrain == null) {
             return massScaled(this.getAcceleration(this.speed));
         }
@@ -647,10 +1051,49 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return this.powertrain.driveAccel(this.speed, this.gear, this.mass, this.boost) * cut;
     }
 
+    // Advance the engine's crank, and start it when a driver arrives. Run once per tick, on BOTH sides.
+    //
+    // The crank starts on the RISING edge of "a driver is aboard" and then runs to completion; leaving and
+    // re-entering mid-crank keeps the remaining time (the engine is already turning over), but stepping into
+    // a vehicle whose engine is OFF starts a fresh crank.
+    private void updateEngineStart() {
+        boolean hasDriver = this.hasDriver();
+        if (!hasDriver) {
+            // Nobody aboard: the engine is off, so the next mount cranks from the start. (This also stops a
+            // half-cranked engine from finishing itself while the vehicle sits empty.)
+            this.startupTicksLeft = 0;
+        } else {
+            // Count the crank DOWN FIRST, then arm a fresh one. Arming before counting spent a tick on the
+            // mount tick itself, so a `startup time` of N held the engine back for only N-1 ticks.
+            if (this.startupTicksLeft > 0) {
+                this.startupTicksLeft--;
+            }
+            if (this.startupTicksLeft <= 0 && !this.hadDriverLastTick) {
+                this.startupTicksLeft = this.startupTicksTotal;
+            }
+        }
+        this.hadDriverLastTick = hasDriver;
+    }
+
+    // Whether the engine is RUNNING: a driver is aboard and the crank has finished. Everything the engine
+    // produces is gated on this - torque, rpm, boost, and the loop audio (the `start` one-shot is not, since
+    // it IS the cranking sound). A vehicle with no `startup time` is running the moment a driver sits down.
+    public boolean isEngineRunning() {
+        return this.hasDriver() && this.startupTicksLeft <= 0;
+    }
+
+    // Whether the engine is cranking right now (driver aboard, startup time still counting).
+    public boolean isEngineCranking() {
+        return this.hasDriver() && this.startupTicksLeft > 0;
+    }
+
     // Reverse thrust (m/s^2, applied backwards by the caller): the same engine through the reverse
     // ratio. Only this branch goes through the drivetrain - S is "drive backwards", while W while
     // reversing stays a brake (it means "stop, then go forward", not engine torque).
     private double reverseDriveAccel() {
+        if (!this.isEngineRunning()) {
+            return 0.0; // cranking: no combustion, so no torque in either direction
+        }
         if (this.powertrain == null) {
             return massScaled(REVERSE_ACCEL);
         }
@@ -658,17 +1101,75 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     }
 
     // Advance the engine speed the tacho and the turbo see, and step the boost towards its target.
-    // Grounded the engine speed is the wheels' (derived through the gearing); airborne the wheels are
-    // unloaded so it free-revs towards the throttle (docs §1.4). Both cases then step the same boost
-    // lag, which is why a jump that revs the engine lands with boost already built.
+    // Two cases, sharing one boost lag afterwards:
+    //   grounded - the crank is locked to the wheels through the gearing, so this is a pure read of the
+    //              speed the vehicle just reached. That holds THROUGH A SHIFT as well: a shift is a torque
+    //              interruption (see forwardDriveAccel), not a free-rev, so the new gear's rpm appears
+    //              immediately and only the easing below smooths the step. There is deliberately no
+    //              "blip" between gears.
+    //   airborne - the wheels are unloaded, so the crank is no longer tied to road speed and free-revs
+    //              towards the throttle (docs §1.4). This is the ONLY case that free-revs.
     private void updateEngineSpeed(boolean grounded, double throttle) {
         if (this.powertrain == null) {
             return;
         }
-        this.displayRpm = grounded
-                ? this.powertrain.rpmAt(this.speed, this.gear)
+        // Cranking: the engine is being turned over, not running. Its rpm belongs at 0 (a starter spins the
+        // crank at a few hundred rpm, and the tacho does not read it), and there is no exhaust to spin a
+        // turbo, so the boost target is 0 too. Gated here rather than at the callers because this is the one
+        // place both consumers - the gauge and the sound mixer - read from.
+        if (!this.isEngineRunning()) {
+            this.displayRpm = 0.0;
+            this.boost = 0.0;
+            return;
+        }
+        double target = grounded
+                ? (this.wheelSpin
+                        // Tires slipping: the crank is no longer tied to road speed either, so it free-revs
+                        // towards the throttle exactly as it does in the air. Without this the vehicle
+                        // standing still on a slope pinned the tacho at idle (rpmAt(0, gear) == idle) while
+                        // the driver held full throttle - the "the engine is not even turning" report.
+                        ? this.powertrain.airborneRpm(throttle, this.displayRpm, DT)
+                        : this.powertrain.rpmAt(this.speed, this.gear))
                 : this.powertrain.airborneRpm(throttle, this.displayRpm, DT);
+        // Ease towards the target HERE, at the single place both consumers read, rather than in the HUD and
+        // the sound mixer separately. Two reasons:
+        //   - the raw value steps by thousands of rpm in one tick on a shift, so neither the needle nor the
+        //     mix may follow it directly (see Powertrain.displayEase);
+        //   - a shift holds torque cut for the whole `shift time`, so the ease is tied to what is LEFT of
+        //     that window, making the sweep land exactly as the gearbox re-engages. A fixed rate used to
+        //     finish in ~4 ticks and leave the revs parked for the rest of a 10-tick shift.
+        // Airborne is a continuous free-rev and is eased by its own time constant, so it passes through.
+        if (grounded) {
+            this.displayRpm += (target - this.displayRpm) * Powertrain.displayEase(this.shiftTimer);
+        } else {
+            this.displayRpm = target;
+        }
+        this.displayRpm = this.revLimiter(this.displayRpm);
         this.boost = this.powertrain.stepBoost(this.boost, this.displayRpm, DT);
+    }
+
+    // The fuel-cut flicker, applied to the engine speed the tacho and the audio read (see LIMITER_*).
+    //
+    // Only bites once the engine is actually ON the limiter, i.e. the speed has reached the redline with
+    // throttle still asking for more - free-revving, a shift blip surging up, or a low gear wound out. Below
+    // that the value is passed through untouched, so ordinary driving is unaffected.
+    //
+    // Deliberately NOT a physics change: like the shift blip, this only shapes the readout. The thrust model
+    // re-derives its own rpm from road speed, so the limiter cannot feed back into acceleration and the
+    // client cannot diverge from the server.
+    private double revLimiter(double rpm) {
+        double redline = this.powertrain.redline();
+        if (rpm < redline) {
+            return rpm; // not on the limiter: nothing to cut
+        }
+        this.limiterPhase += LIMITER_HZ * DT;
+        this.limiterPhase -= Math.floor(this.limiterPhase); // keep it in [0,1) so precision never drifts
+        if (this.limiterPhase >= LIMITER_DUTY) {
+            return redline; // fuel restored: the engine sits back on the limiter
+        }
+        // Fuel cut: the crank coasts down through the cut window (a real cut is a switch, so the speed falls
+        // steadily rather than following a curve).
+        return redline * (1.0 - LIMITER_DROP_RATIO * (1.0 - this.limiterPhase / LIMITER_DUTY));
     }
 
     // Body lean per G, weight-scaled: the reference TILT_DEG_PER_G is tuned for REF_MASS; heavier
@@ -735,6 +1236,35 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     public Map<String, PartAppearance> getEquippedParts() {
         ResolvedVehicle v = this.resolveVehicle();
         return v == null ? Map.of() : v.equippedParts();
+    }
+
+    // One manned weapon emplacement: the slot index the seat refers to (AttachmentDef.index), the part that
+    // carries it, and its first weapon spec. Mirrors the walk in updateWeapons, so "which part owns slot N"
+    // has exactly one definition.
+    public record WeaponSlot(int index, PartAppearance part, WeaponDef weapon) {
+    }
+
+    // Every equipped weapon emplacement on this vehicle, in the same order updateWeapons fires them. The
+    // client's weapon sound system walks this to find the part (and its `muzzle` rig) behind a shot; the
+    // entity itself only needs the list, not the slot, so this is purely a lookup for the audio side.
+    public List<WeaponSlot> getWeaponSlots() {
+        ResolvedVehicle v = this.resolveVehicle();
+        if (v == null) {
+            return List.of();
+        }
+        List<WeaponSlot> out = new ArrayList<>();
+        for (PartAppearance part : v.equippedParts().values()) {
+            if (part.tag() == null || part.weapons().isEmpty()) {
+                continue;
+            }
+            AttachmentDef def = v.base().attachments().get(part.tag());
+            if (def == null) {
+                continue;
+            }
+            // Same "first weapon spec drives this version" rule as updateWeaponSlot.
+            out.add(new WeaponSlot(def.index(), part, part.weapons().get(0)));
+        }
+        return out;
     }
 
     public Map<String, AttachmentBinding> getBindings() {
@@ -1251,12 +1781,19 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // cooling outpaces its firing never reaches its `heat` cap at all. The overheat latch clears only
         // at heat 0, so the trigger cannot be tapped through it.
         boolean trigger = gunner instanceof Player && this.isFiring(gunner);
-        // `fire mode` gate: a non-automatic gun fires on the RISING edge of the trigger only, so one
-        // press is one round and a held trigger stays quiet until it is released and pressed again.
-        // Consumed here, ahead of the returns below, so the edge is never missed while cooling or
-        // reloading - a press during the interval is simply dropped (at rpm 600 that window is 2 ticks).
+        // `fire mode` gate. `pressed` is the RISING edge of the trigger and is consumed here, ahead of the
+        // returns below, so the edge is never missed while cooling or reloading - a press during the
+        // interval is simply dropped (at rpm 600 that window is 2 ticks).
         boolean pressed = trigger && !state.triggerHeld;
         state.triggerHeld = trigger;
+        // "rapid": a press commits the gun to a burst of `rapid number` rounds (see WeaponDef.rapid), so
+        // from here on it fires while the BURST is alive rather than while the trigger is held. A press
+        // during an already-running burst is deliberately ignored - re-tapping must not extend or restart
+        // it, which is what keeps the burst length equal to what the pack asked for.
+        if (weapon.rapid() && pressed && state.burstLeft <= 0) {
+            state.burstLeft = weapon.rapidCount();
+        }
+        boolean burstActive = state.burstLeft > 0;
         state.heat = Math.max(0, state.heat - weapon.coolingPerTick());
         if (state.heat <= 0) {
             state.overheated = false; // fully cooled: the gun is ready again
@@ -1268,10 +1805,23 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // The magazine top-up runs ahead of every firing gate below, so it is never skipped by the heat
         // latch or the shot interval. Firing does not interact with it at all - see updateReload.
         this.updateReload(state, weapon, gunnerPlayer);
-        if (state.overheated || state.shotCooldown > 0 || !trigger) {
-            return; // locked out by heat, between rounds, or the trigger is released
+        // Heat, the shot interval and the ammo are shared by every fire mode; only the weapon's RIGHT to
+        // fire this tick differs (a live burst or a held trigger). Note that a burst outlives the trigger:
+        // releasing the button mid-burst does not stop it, because the press already committed to the whole
+        // burst - and for the same reason the dry-rack and overheat returns below end the burst on the spot
+        // (see the deferred `burstLeft` decrement).
+        if (state.overheated || state.shotCooldown > 0) {
+            return; // locked out by heat, or between rounds
         }
-        if (!weapon.automatic() && !pressed) {
+        if (weapon.rapid()) {
+            if (!burstActive) {
+                return; // no burst running: this trigger is already spent - wait for a fresh press
+            }
+        } else if (weapon.automatic()) {
+            if (!trigger) {
+                return; // the trigger is released
+            }
+        } else if (!pressed) {
             return; // single/semi: this trigger is already spent - wait for a fresh press
         }
 
@@ -1295,6 +1845,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
 
         this.fireWeapon(part, weapon, gunner);
+        // Spend one round of the burst AFTER the shot that it paid for. The decrement is deliberately on the
+        // success path and not at the top of the tick: the ammo and heat returns above end a burst that can
+        // no longer shoot (rack empty, gun overheated), and spending the burst there would instead stall it
+        // - the gun would sit "mid-burst" for as long as the rack stayed dry and then resume firing rounds
+        // nobody asked for once the reload finished.
+        if (burstActive) {
+            state.burstLeft--;
+        }
         state.heat += Math.max(1, weapon.heatPerShot());
         if (weapon.heat() > 0 && state.heat >= weapon.heat()) {
             state.heat = weapon.heat();
@@ -1446,7 +2004,18 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
 
         LargeCaliberBulletEntity.shoot(this.level(), gunner, muzzle, fire,
                 weapon.initialSpeed(), (float) weapon.damage(),
-                weapon.decayStart(), weapon.range(), weapon.lifeTicks(), weapon.explosion());
+                weapon.decayStart(), weapon.range(), weapon.lifeTicks(), weapon.explosion(),
+                weapon.sound());
+        // A round has left the barrel: announce it. Placed after the spawn rather than at the top of the
+        // method so a slot with no seat (the early return above) never counts a shot that did not happen -
+        // the client plays one sound per count, and a phantom count would be an audible extra round.
+        this.entityData.set(WEAPON_FIRED, this.entityData.get(WEAPON_FIRED) + 1L);
+    }
+
+    // Monotonic count of rounds fired by this vehicle's weapons. The client's weapon sound system remembers
+    // the last value it saw and plays one shot's audio per unit of change; see WEAPON_FIRED.
+    public long getWeaponFiredEvents() {
+        return this.entityData.get(WEAPON_FIRED);
     }
 
     // Fallback zeroing that converges the round (spawned at `muzzle`) onto the gunner's FIXED centre-
@@ -1769,15 +2338,73 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // stale spawn positions that pinned the vehicle - "only moved after dismount". Prediction now
     // sends fresh positions, so the override is removed.)
 
-    // Collision box: default vanilla-style box from the EntityType's sized(width, height).
-    // Square footprint, bottom at the entity position. (Previously a custom rectangular box
-    // snapped to the nearest axis, which jumped orientation at 45-degree headings.)
+    // Collision box: the chassis's authored `hitbox` (see HitboxDef), NOT the EntityType's fixed size. Square
+    // footprint, bottom at the entity position. (Previously a custom rectangular box snapped to the nearest
+    // axis, which jumped orientation at 45-degree headings, then a single hardcoded 2.0 x 2.2 box.)
+    //
+    // WHY AN OVERRIDE IS ENOUGH: `Entity.getDimensions(pose)` is the one source of the entity's size - the
+    // constructor, spawn, dimension refresh, pose change and everything else all funnel through it - so a
+    // subclass that answers with its own box is, as far as vanilla is concerned, simply a differently sized
+    // entity. No mixin, and nothing else in the movement code has to know.
+    @Override
+    public EntityDimensions getDimensions(Pose pose) {
+        return EntityDimensions.scalable(this.boxWidth, this.boxHeight);
+    }
+
+    // The live collision box's dimensions, for the physics probes that have to sit relative to the box edge
+    // (the wall-thickness check, the collision sparks) rather than at a fixed offset from the vehicle centre.
+    public float getBoxWidth() {
+        return this.boxWidth;
+    }
+
+    public float getBoxHeight() {
+        return this.boxHeight;
+    }
+
+    // Rebuild the entity's live box after the resolved chassis changed it. Called once per affected tick from
+    // tick(), never from the resolver - see below for both reasons.
+    //
+    // WHY refreshDimensions IS NOT ENOUGH ON ITS OWN: vanilla's refreshDimensions() is written for ordinary
+    // mobs, whose POSITION is the centre of their box. It ends in reapplyPosition(), which re-derives the box
+    // from that centre - for this entity that means a floor at `getY() - height / 2`, i.e. the vehicle buried
+    // half a body deep in the ground - and on the SERVER it can additionally nudge a vehicle that GREW into
+    // terrain (fudgePositionAfterSizeChange). So the position is fully restored afterwards and the box is
+    // rebuilt from it, leaving exactly one thing changed: the size.
+    //
+    // WHY THE NUDGE IS DELIBERATELY DROPPED, even though it sounds useful: it is decided from server-only
+    // state, so honouring it would move the server's vehicle to a spot the driver's client never predicted -
+    // the client is the one running the physics here (see the control-flow note above), so that is a position
+    // desync rather than a rescue. Both sides therefore apply a size change identically, and a vehicle whose
+    // new box overlaps a block is resolved by the ordinary movement collision on the next tick, exactly as it
+    // would be for any other overlap.
+    private void refreshHitbox() {
+        this.hitboxDirty = false;
+        double x = this.getX();
+        double y = this.getY();
+        double z = this.getZ();
+        this.refreshDimensions();
+        // setPos (not moveTo): it rebuilds the box from the restored position without touching the
+        // old-position/-rotation pair, so a remote viewer's interpolation over this tick is unaffected.
+        this.setPos(x, y, z);
+    }
 
     // --- Tick / physics ---
     @Override
     public void tick() {
         super.tick();
         this.tickLerp();
+        // Rebuild the collision box first, if the resolved chassis changed it: everything below - physics,
+        // collision, sparks, the OBB layer - reads getBoundingBox(), and this tick is the first one where a
+        // newly resolved (or newly re-parts'd) chassis is known. Runs before the client/server split so both
+        // sides get the same box on the same tick, which matters because the driver's client predicts.
+        if (this.hitboxDirty) {
+            this.refreshHitbox();
+        }
+        // Advance the engine crank FIRST, on both sides and before any physics, so `isEngineRunning()` is
+        // settled for this tick before anything reads it. This is the only place it runs: `updatePhysics` is
+        // skipped while airborne, and the crank must keep counting whether or not the vehicle is on the
+        // ground (it is an engine state, not a traction state).
+        this.updateEngineStart();
         if (this.level().isClientSide) {
             // The driver's client predicts the vehicle (isControlledByLocalInstance is true when the
             // controlling passenger is the local player), so it renders smoothly with zero input lag;
@@ -1928,6 +2555,11 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             // its take-off velocity - but the driver may still ROTATE the chassis in place. That only
             // turns the facing (setYRot), never the velocity direction. No traction -> no drift/smoke.
             this.drifting = false; // no tire contact: drop the drift state so it can't trail smoke mid-air
+            this.wheelSpin = false; // ...and the same for wheel slip: nothing is touching the ground
+            // The pedal still counts: revving in mid-air is exactly when the loaded/coasting character should
+            // follow the driver's foot, since the engine is free-revving on throttle alone (docs §1.4).
+            Player airPedal = this.getControllingPassenger() instanceof Player p ? p : null;
+            this.throttleLevel = airPedal == null ? 0.0 : Math.min(1.0, Math.abs(airPedal.zza));
             this.slip = 0.0;
             this.shiftTimer = 0; // no shift survives a jump: land in gear rather than mid-shift
             Player airDriver = this.getControllingPassenger() instanceof Player p ? p : null;
@@ -1977,6 +2609,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         double oldX = this.getX();
         double oldZ = this.getZ();
         this.move(MoverType.SELF, this.getDeltaMovement());
+        // Fall height for the landing gate (FALL_DAMAGE_MIN_BLOCKS): the drop from the highest point of this
+        // airtime. Measured from where the entity ACTUALLY ended up, not from the intended displacement, and
+        // before the collision handling below because vanilla sets verticalCollisionBelow during the move.
+        this.trackFallDistance();
         if (debugLog) {
             HaloOmniMotive.LOGGER.info("vehicle_wheel move post pos={} hColl={}",
                     this.position(), this.horizontalCollision);
@@ -2009,6 +2645,13 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                         this.spawnCollisionSparks(impactSpeed);
                         this.applyCollisionDamage(impactSpeed);
                     }
+                    // Both sides see the rising edge, so the impact is exposed for the client's vehicle
+                    // sound system (which cannot use the damage amount - that is server-only). `hurt` is the
+                    // DECISION the damage would take, and it is evaluated on both sides for the same reason
+                    // the fall gate is: the formula depends only on the impact, so both sides agree, and the
+                    // client can gate the `crash` one-shot on it without being able to see HP.
+                    this.lastImpactSpeed = impactSpeed;
+                    this.lastImpactHurt = impactSpeed >= COLLISION_DAMAGE_THRESHOLD;
                     this.wasInCollision = true;
                 }
             } else {
@@ -2026,14 +2669,36 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             }
         }
         if (this.verticalCollisionBelow) {
+            // Landing, ONCE per landing. `verticalCollisionBelow` is set every tick the vehicle is standing on
+            // the ground, not only on the tick it arrives: gravity re-accumulates fallSpeed from zero each
+            // tick and move() is blocked downward again, so a parked vehicle reports a fresh 0.49 m/s impact
+            // 20 times a second. Firing on that made the `fall` one-shot repeat continuously, which was the
+            // "fall never stops playing" bug - it was invisible while a 4 m/s threshold sat in front of it,
+            // because 0.49 never cleared it.
+            //
+            // The RISING edge is the landing: a fall was in progress (nothing below last tick), and now there
+            // is. `fallSpeed` is still this tick's impact speed, so it is handed over before being cleared.
+            if (!this.wasOnGroundBelow) {
+                this.onLanded(this.fallSpeed);
+            }
             this.fallSpeed = 0.0;
         }
+        this.wasOnGroundBelow = this.verticalCollisionBelow;
 
         // Drift tire smoke: campfire-smoke particles at the 4 wheel locators so the driver and
         // nearby players see the rear kicking out. Spawned server-side only (the driver's client
         // predicts but does not spawn, so there is no double smoke).
-        if (!this.level().isClientSide && this.drifting && this.verticalCollisionBelow) {
-            this.spawnTireSmoke(); // only while actually on the ground (never mid-air)
+        //
+        // WHEEL SLIP uses the same particles: a tire spinning against the ground smokes for the same reason
+        // a drifting one does, and on a slope too steep to climb that smoke IS the feedback that says "the
+        // engine is working, the tires are not". Unlike a drift it is a constant, full-strength effect
+        // rather than one scaled by a slide angle, so it passes its own count.
+        if (!this.level().isClientSide && this.verticalCollisionBelow) {
+            if (this.drifting) {
+                this.spawnTireSmoke();
+            } else if (this.wheelSpin) {
+                this.spawnTireSmoke(SLIP_SMOKE_COUNT);
+            }
         }
 
         // Wheel dust: block particles kicked up under the tires while driving on the ground
@@ -2060,10 +2725,23 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         boolean d = driver != null && driver.xxa < 0.0f;
         double prevSpeed = this.speed; // for longitudinal G (accel/decel) this tick
 
+        // The pedal, as the engine SOUND understands it: the component of the driver's input that asks the
+        // engine to work. Forward while driving forward, backward while reversing (that is the accelerator in
+        // reverse, not a brake), and nothing otherwise - so coasting and braking are both "off throttle".
+        this.throttleLevel = driver == null ? 0.0
+                : Math.min(1.0, Math.abs(this.reversing ? driver.zza : Math.max(0.0f, driver.zza)));
+
         // DEBUG: throttled diagnostics (server only, remove after tuning)
         if (driver != null && !this.level().isClientSide && this.tickCount % 20 == 0) {
-            HaloOmniMotive.LOGGER.info("vehicle_wheel input zza={} xxa={} w={} s={} a={} d={} speed={} drifting={}",
-                    driver.zza, driver.xxa, w, s, a, d, (float) this.speed, this.drifting);
+            // `grade` is the raw terrain gradient at the wheels and `gradeAccel` the slope resistance it
+            // produced (GradePhysics). Both are logged because the whole feature is invisible otherwise:
+            // -0.05 net on a 5 degree hill and "the vehicle feels slow" look identical from the outside.
+            HaloOmniMotive.LOGGER.info("vehicle_wheel input zza={} xxa={} w={} s={} a={} d={} speed={} "
+                            + "drifting={} grade={}° gradeAccel={} m/s^2 mass={} mu={}",
+                    driver.zza, driver.xxa, w, s, a, d, (float) this.speed, this.drifting,
+                    String.format("%.1f", this.terrainPitch),
+                    String.format("%.2f", this.gradeResistance()),
+                    (int) this.mass, this.maxLateralG);
         }
 
         boolean steering = a != d;
@@ -2071,6 +2749,15 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         int turn = this.reversing ? (a ? 1 : -1) : (a ? -1 : 1);
         // Gripped target turn rate, speed-damped (steerSpeedDamp): a fast car reaches a smaller max lock.
         double omega = steering ? Math.min(this.speed / this.turnRadius, OMEGA_CAP * this.steerSpeedDamp()) : 0.0;
+        // WHILE THE TIRES ARE SPINNING the vehicle can still pivot, and it must: a real car doing donuts
+        // steers with the wheels turning far faster than the vehicle is travelling, using the lateral grip
+        // the spinning tire still has. The kinematic rate above is `speed / turnRadius`, so at the ~zero
+        // speed a wheelspin happens at it is ~zero - which made the vehicle unable to turn at all exactly
+        // when a donut is what the driver is asking for. This floor is independent of road speed and is
+        // reached through the same steering ramp, so the rotation spins up rather than snapping.
+        if (steering && this.wheelSpin) {
+            omega = Math.max(omega, SPIN_TURN_OMEGA);
+        }
         // Drift target may exceed the kinematic rate; floored so a low-speed drift rotates instead of
         // pushing wide, ramped in with speed (full by drift-entry speed, phases out above speed/8 > 1.5).
         double floorRamp = Mth.clamp((this.speed - DRIFT_FLOOR_START) / (DRIFT_FLOOR_FULL - DRIFT_FLOOR_START), 0.0, 1.0);
@@ -2095,8 +2782,11 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.updateRecovery();
         this.updateWallClamp();
         // Engine speed + boost for this tick. Grounded, the crank is locked to the wheels through the
-        // gearing, so this is a pure read of the speed the vehicle just reached (docs/powertrain.md §1.3).
-        this.updateEngineSpeed(true, 0.0);
+        // gearing, so this is a pure read of the speed the vehicle just reached (docs/powertrain.md §1.3) -
+        // EXCEPT while a shift is in progress, when the clutch is out and the crank free-revs off the
+        // throttle instead (§2.4). The throttle is passed for that blip: it was irrelevant to the grounded
+        // case before, so this call used to pass a literal 0.
+        this.updateEngineSpeed(true, driver != null ? driver.zza : 0.0f);
         this.updateGForces(prevSpeed);
     }
 
@@ -2195,18 +2885,25 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     }
 
     // Forward/brake/reverse: W accelerates via the engine curve (or the drivetrain's gearing), S brakes
-    // then reverses once stopped.
+    // then reverses once stopped. Uphill, the slope's own resistance is taken off the result (see below).
     private double updateLongitudinal(boolean w, boolean s, double forward) {
         this.updateGear();
+        // Gravity's component along the slope, m/s^2, for the ground the wheels are standing on:
+        // POSITIVE when that ground rises towards the front (it costs speed), NEGATIVE downhill (it
+        // adds speed), zero on the flat. Signature, derivation and the traction limit: GradePhysics.
+        double gradeAccel = this.gradeResistance();
         if (this.reversing) {
             if (s) {
                 // Reverse drive: the same torque curve and turbo, geared through `reverse ratio`
-                // (docs/powertrain.md §2.4). Without a drivetrain this keeps the old constant.
-                forward -= this.reverseDriveAccel() * DT;
+                // (docs/powertrain.md §2.6). Without a drivetrain this keeps the old constant.
+                forward -= this.applyTractionLimit(this.reverseDriveAccel(), gradeAccel) * DT;
+                forward = this.applyGrade(forward, gradeAccel);
             } else if (w) {
                 forward += massScaled(REVERSE_BRAKE) * DT;
+                forward = this.applyGrade(forward, gradeAccel);
             } else {
                 forward += massScaled(NATURAL_DECEL) * DT;
+                forward = this.applyGrade(forward, gradeAccel);
             }
             forward = Math.max(forward, -this.reverseMaxSpeed()); // cap reverse at its own redline speed
             if (forward >= 0.0) {
@@ -2214,12 +2911,22 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 this.reversing = false; // braked/coasted to a stop: exit reverse
             }
         } else if (w) {
-            forward += this.forwardDriveAccel() * DT;
+            // Driven: engine thrust first, then the slope. The order matters - the two are separate
+            // forces and the grade must be able to cancel the thrust COMPLETELY on a hill the engine
+            // cannot hold, which a clamp after each term would hide.
+            //
+            // The TRACTION LIMIT is applied to the thrust, not to the total: it is a ceiling on what the
+            // contact patch can pass, so it belongs before gravity's slope pull is added. That ordering is
+            // what makes a slope too steep for the tires read as "wheels spinning, vehicle not climbing"
+            // instead of "vehicle climbing anyway" - see applyTractionLimit.
+            forward += this.applyTractionLimit(this.forwardDriveAccel(), gradeAccel) * DT;
+            forward = this.applyGrade(forward, gradeAccel);
         } else if (s) {
             forward -= this.brakeAccel() * DT;
             if (forward < 0.0) {
                 forward = 0.0; // brake to a stop
             }
+            forward = this.applyGrade(forward, gradeAccel);
             // Stopped (or nearly) while still holding S -> engage reverse (drift/recover cleared).
             if (this.speed < REVERSE_ENTER_SPEED) {
                 this.reversing = true;
@@ -2232,8 +2939,59 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             if (forward < 0.0) {
                 forward = 0.0;
             }
+            forward = this.applyGrade(forward, gradeAccel);
+        }
+        // Nothing is driving the wheels this tick, so they cannot be spinning against a demand. Cleared
+        // here rather than inside applyTractionLimit (which is only reached on the two drive branches) so
+        // that lifting off the throttle always ends the effect immediately.
+        if (!w && !(this.reversing && s)) {
+            this.wheelSpin = false;
         }
         return forward;
+    }
+
+    // Slope resistance for the ground under the wheels, m/s^2. The sign is on the GRADE: positive
+    // means the ground rises in the forward direction, i.e. gravity has a component towards the
+    // vehicle's REAR. Zero until the first tilt measurement and on the flat - see GradePhysics.
+    private double gradeResistance() {
+        if (!this.terrainPitchValid) {
+            return 0.0;
+        }
+        return GradePhysics.resistance(this.terrainPitch, this.maxLateralG, this.mass);
+    }
+
+    // Apply gravity's slope component to the forward component.
+    //
+    // `gradeAccel` is positive when the ground RISES towards the front, so gravity pulls the vehicle
+    // backwards. That is a LOSS when moving forward and a GAIN when moving backwards (rolling down a
+    // hill in reverse), so it is added with the sign of the slope and independently of `forward`.
+    // Treating it as "always oppose the motion" would be wrong: on a downhill the slope is helping
+    // and must be able to accelerate the vehicle, which is also why GradePhysics returns a SIGNED
+    // value rather than a magnitude.
+    //
+    // The slope may cancel the forward component but never REVERSE it. `speed` is rebuilt as
+    // sqrt(forward^2 + lateral^2), i.e. it is UNSIGNED, with the direction carried separately by
+    // velocityYaw - so letting this go negative would give a vehicle pointed UP the hill a positive
+    // speed and send it driving BACKWARDS down it. That is both wrong and a trap: the slope would
+    // silently reverse the controls at the crest. Instead the result is held at a standstill.
+    //
+    // Consequence, deliberately accepted: a vehicle left unattended on a slope does not roll down it.
+    // Modelling that properly needs the roll direction to become a first-class part of the motion
+    // model - the heading would have to be allowed to flip, or a separate rolling state tracked -
+    // which is a change to the whole longitudinal model rather than to this feature.
+    private double applyGrade(double forward, double gradeAccel) {
+        if (gradeAccel == 0.0 || forward == 0.0) {
+            // Standing still: the slope alone may not start the vehicle moving. See the note above -
+            // this is what keeps the "no rolling backwards" rule true even where the caller has just
+            // clamped the forward component to zero (coasting to a stop, or braking to a stop).
+            return forward;
+        }
+        double applied = forward - gradeAccel * DT;
+        // Sign flip = gravity overwhelmed whatever was driving the vehicle. Hold it there.
+        if (forward > 0.0 ? applied < 0.0 : applied > 0.0) {
+            return 0.0;
+        }
+        return applied;
     }
 
     // Turning bleeds speed: cornering drag proportional to the actual turn rate.
@@ -2280,7 +3038,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // The clamp is per DIRECTION. In reverse the cap must be the reverse gear's redline speed, not
         // the forward top speed - otherwise the ratio-derived reverse limit (30 km/h by default) would
         // be overridden by the forward one and the vehicle could reverse all the way to its top speed
-        // (docs/powertrain.md §2.4).
+        // (docs/powertrain.md §2.6).
         double cap = this.reversing ? Math.min(this.getMaxSpeed(), this.reverseMaxSpeed()) : this.getMaxSpeed();
         if (this.speed > cap) {
             this.speed = cap;
@@ -2327,6 +3085,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.entityData.set(RPM, (float) this.displayRpm);
         this.entityData.set(GEAR, this.gearForDisplay());
         this.entityData.set(BOOST, (float) this.boost);
+        this.entityData.set(THROTTLE, (float) this.throttleLevel);
     }
 
     // The gear code the HUD/sync uses: -1 reverse, 0 neutral (stopped, not reversing), else 1..N.
@@ -2355,6 +3114,38 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.fallSpeed = Math.min(this.fallSpeed + GRAVITY * DT, MAX_FALL_SPEED);
     }
 
+    // Running drop height for the current airtime, from the highest point reached. Called right after move()
+    // so it sees the real displacement, and before this tick's verticalCollisionBelow handling.
+    //
+    // The PEAK is tracked rather than the sum of downward movement so that a descent which clips a ledge on
+    // the way down still reports the full drop instead of measuring only from the ledge.
+    //
+    // The drop is a MAXIMUM since the peak, NOT a sum of the per-tick falls, and that distinction is the
+    // whole correctness of this method: the peak stays put for the entire descent, so once the vehicle is
+    // 5 blocks below it, the drop measured from it is 5 - and summing that each tick counted the same 5
+    // blocks over and over, growing quadratically in the number of ticks. Measured: a 3-block drop reported
+    // 19.3 blocks, which would have made every landing "hurt". A running max cannot do that, and it is also
+    // immune to a mid-air climb (the max is simply not exceeded) without needing to re-anchor.
+    private void trackFallDistance() {
+        double y = this.getY();
+        if (this.verticalCollisionBelow) {
+            // Landed THIS tick: onLanded (below in runPhysicsAndMove) reads fallDistance and clears it. The
+            // height of the landing frame itself is included, because that is the drop actually travelled.
+            if (!Double.isNaN(this.fallPeakY)) {
+                this.fallDistance = Math.max(this.fallDistance, this.fallPeakY - y);
+            }
+            return;
+        }
+        if (Double.isNaN(this.fallPeakY) || y > this.fallPeakY) {
+            // First frame of an airtime, or still climbing: this is the new high point, so nothing has been
+            // dropped from it yet. Reset rather than max, because the previous peak is no longer the reference.
+            this.fallPeakY = y;
+            this.fallDistance = 0.0;
+            return;
+        }
+        this.fallDistance = Math.max(this.fallDistance, this.fallPeakY - y);
+    }
+
     // --- Wall collision (see docs/physics.md §6) ---
     // A wall is any obstacle taller than maxUpStep (= 2 blocks) that the vehicle cannot climb.
     // move() reports it via horizontalCollision. Response: zero the velocity component into the
@@ -2381,11 +3172,6 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return t * BREAK_HARDNESS_MAX;
     }
 
-    // Speed cost (m/s) of destroying one block: a flat BREAK_COST_KMH, charged per block smashed.
-    private double breakSpeedLoss(double hardness) {
-        return BREAK_COST_KMH / 3.6;
-    }
-
     // Smash the blocks the vehicle's ACTUAL HULL passes through (docs: obb layer, block damage). Every
     // resolved OBB is swept by `sweep` - this tick's intended displacement, plus a little extra upward
     // for a ceiling hit - and every solid block the hull overlaps on the way is destroyed. So the
@@ -2396,9 +3182,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     //
     // `climbBand` additionally clears the block layer just above the hull along the same path (the OBB
     // form of the old breakOverheadForClimb) - but only when that band really meets a solid block, so
-    // the vehicle does not shave every ceiling it merely drives under. Both sweeps feed ONE target list
-    // and pay ONE speed cost: their regions overlap, and since the client never actually removes the
-    // blocks it would otherwise collect and charge for them twice, desyncing its speed from the server.
+    // the vehicle does not shave every ceiling it merely drives under. Both sweeps feed ONE target list,
+    // and the regions overlap, so collecting into a single list is what stops the same block being
+    // destroyed twice. Destroying costs no speed (see BREAK_SPEED_MIN_KMH's note).
     //
     // The swept-hull test is exact: sweeping the box forward by `sweep` equals sweeping the block
     // BACKWARD by it, so the box is SAT-tested against the block's AABB expanded along the sweep (both
@@ -2436,17 +3222,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         if (targets.isEmpty()) {
             return false; // nothing breakable in the hull's path (or nothing solid was touched at all)
         }
-        double loss = 0.0;
         for (BlockPos pos : targets) {
-            loss += this.breakSpeedLoss(0.0);
             if (!this.level().isClientSide) {
                 this.level().destroyBlock(pos, false); // server-authoritative; plays the break particles
             }
-        }
-        this.speed = Math.max(0.0, this.speed - loss);
-        if (this.speed < 1.0e-3) {
-            this.speed = 0.0;
-            this.velocityYaw = this.getYRot();
         }
         return true;
     }
@@ -2558,16 +3337,16 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         if (this.wallSideX == 0 && this.wallSideZ == 0) {
             return false;
         }
-        double y = this.getY() + 1.0; // mid-height of the 2.2 block box
+        double y = this.getY() + 1.0; // mid-height of the box (see the collision-box block)
         if (this.wallSideX != 0) {
-            double px = this.getX() + this.wallSideX * (WIDTH / 2.0 + 0.1);
+            double px = this.getX() + this.wallSideX * (this.boxWidth / 2.0 + 0.1);
             BlockState state = this.level().getBlockState(BlockPos.containing(px, y, this.getZ()));
             if (!state.isAir() && !state.canBeReplaced()) {
                 return true;
             }
         }
         if (this.wallSideZ != 0) {
-            double pz = this.getZ() + this.wallSideZ * (WIDTH / 2.0 + 0.1);
+            double pz = this.getZ() + this.wallSideZ * (this.boxWidth / 2.0 + 0.1);
             BlockState state = this.level().getBlockState(BlockPos.containing(this.getX(), y, pz));
             if (!state.isAir() && !state.canBeReplaced()) {
                 return true;
@@ -2593,18 +3372,41 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.kickTargetPitch = (this.random.nextDouble() * 2.0 - 1.0) * 20.0 * mag;
             this.kickTargetRoll = (this.random.nextDouble() * 2.0 - 1.0) * 15.0 * mag;
             this.kickTicks = 0;
+            this.kickProgress = 0.0;
+            // A new kick restarts from zero on purpose (a fresh hit snaps the view out from neutral rather
+            // than layering a second kick on the first), so the interpolation baseline must restart with it -
+            // leaving the old progress here would sweep the offset BACKWARD through the peak on the next
+            // frame before the new kick began.
+            this.prevKickTicks = 0;
         }
         this.prevHealthClient = hp;
         if (this.kickTicks < KICK_TOTAL_TICKS) {
+            this.prevKickTicks = this.kickTicks;
             this.kickTicks++;
+            // The animation's own clock, tick-aligned with the interpolation pair above. It is a SEPARATE
+            // field because it has to keep counting past KICK_TOTAL_TICKS - see kickCurve.
+            this.kickProgress += 1.0;
         }
 
         // Wheel spin angle = distance travelled / wheel radius. Bounded to one revolution so the
         // accumulated float never loses precision.
+        //
+        // While the tires SLIP the wheels are not rolling the vehicle along, they are spinning against it -
+        // and at a standstill that is the only thing there is to see, so the rate is driven by a fixed
+        // visual multiple rather than by road speed (which is ~0 exactly when this matters). `prevWheelSpin`
+        // is carried so the renderer can tell "the wheels are driven at all" and show a stationary vehicle
+        // on a slope as straining rather than dead.
         this.prevWheelAngle = this.wheelAngle;
+        this.prevWheelSpin = this.getWheelSpin();
         double animSpeed = this.isControlledByLocalInstance() ? this.speed : this.entityData.get(SPEED);
         double spinSign = this.isReversing() ? -1.0 : 1.0; // wheels roll backward in reverse
-        if (animSpeed > 1.0e-3) {
+        if (this.getWheelSpin()) {
+            // The wheel is turning at the rate the DRIVETRAIN is asking for, which is exactly the road speed
+            // it would be rolling at if it had grip. That is physically what the tread is doing, and on a
+            // slope it is the whole point: the wheel turns, the vehicle does not.
+            this.wheelAngle = (float) (this.wheelAngle
+                    + this.getWheelSpinRate() * SLIP_WHEEL_VISUAL_SCALE * DT / WHEEL_RADIUS);
+        } else if (animSpeed > 1.0e-3) {
             // No modulo: keep the accumulated angle unbounded so reverse is smooth; getWheelAngle
             // unwraps the per-frame interpolation.
             this.wheelAngle = (float) (this.wheelAngle + spinSign * animSpeed * DT / WHEEL_RADIUS);
@@ -2645,6 +3447,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         if (count <= 0) {
             return;
         }
+        this.spawnTireSmoke(count);
+    }
+
+    // The same particles at a fixed count, for wheel slip (which has no slide angle to scale by).
+    private void spawnTireSmoke(int count) {
+        if (count <= 0) {
+            return;
+        }
         for (int i = 0; i < 4; i++) {
             Vec3 p = this.wheelLocatorPos(i);
             // ServerLevel.sendParticles broadcasts to all players in range (Level.sendParticles was
@@ -2658,8 +3468,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // edge against the wall side. Called from runPhysicsAndMove on the collision rising edge.
     private void spawnCollisionSparks(double impactSpeed) {
         int count = (int) Math.min(2 + impactSpeed * 0.5, 10);
-        double px = this.getX() + this.wallSideX * (WIDTH / 2.0);
-        double pz = this.getZ() + this.wallSideZ * (WIDTH / 2.0);
+        double px = this.getX() + this.wallSideX * (this.boxWidth / 2.0);
+        double pz = this.getZ() + this.wallSideZ * (this.boxWidth / 2.0);
         ((ServerLevel) this.level()).sendParticles(ParticleTypes.LAVA, px, this.getY() + 0.4, pz, count, 0.3, 0.3, 0.3, 0.12);
     }
 
@@ -2671,6 +3481,103 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
         double damage = (impactSpeed - COLLISION_DAMAGE_THRESHOLD) * COLLISION_DAMAGE_COEFF;
         this.setHealth(this.health - (float) damage);
+    }
+
+    // --- Landing (fall damage + the `fall` one-shot) ---
+
+    // Fall damage below this impact speed is ignored, exactly like the wall-collision threshold above. It is
+    // a fall of roughly a block and a half, so ordinary driving over hills never chips the hull.
+    private static final double FALL_DAMAGE_THRESHOLD = 6.0; // m/s
+    // Damage is quadratic in the impact speed because the ENERGY a landing has to absorb goes with v^2, not
+    // v - which is what makes a gentle drop harmless and a long one genuinely expensive. Wall collisions use
+    // a linear term instead (scraping a wall at speed is not a fall), so the two read differently.
+    private static final double FALL_DAMAGE_COEFF = 0.12;
+    // A drop has to be at least this tall before it can hurt at all. 3 blocks is vanilla's own fall-damage
+    // threshold (Entity.causeFallDamage ignores anything up to and including 3.0), so this is the height at
+    // which a landing starts to matter rather than a new tuning choice.
+    //
+    // WHY A HEIGHT AND NOT A SPEED: impact speed is only an INDIRECT measure of the drop, and a poor one -
+    // the fall is capped at MAX_FALL_SPEED (15 m/s, reached after about 11 blocks) so speed saturates while
+    // the drop keeps growing, and the 20 Hz integration makes the last tick's speed depend on where the
+    // landing happened to fall between ticks. The distance fallen is what the fiction - and vanilla - use, so
+    // that is what the gate is expressed in. `fallDistance` is accumulated from the same displacement the
+    // entity actually moved, so it needs no second simulation.
+    public static final double FALL_DAMAGE_MIN_BLOCKS = 3.0;
+
+    // The most recent landing, as the sound system needs it: whether it actually COST the hull health, and
+    // the impact speed (used only to pitch the one-shot).
+    public record Landing(boolean hurt, double impactSpeed) {
+    }
+
+    private double lastLandingSpeed;
+    private boolean lastLandingHurt;
+
+    // Height of the highest point of the current airtime, and the greatest drop measured from it so far.
+    private double fallPeakY = Double.NaN;
+    private double fallDistance;
+
+    // Whether the vehicle was already resting on ground below at the START of this tick. Used to fire the
+    // landing ONCE per landing rather than once per tick spent standing - see runPhysicsAndMove.
+    private boolean wasOnGroundBelow;
+
+    private void onLanded(double impactSpeed) {
+        this.lastLandingSpeed = impactSpeed;
+        // Whether this landing costs HP. This is the ONLY gate: a drop that is too short or too slow does not
+        // hurt, and therefore does not speak either (the `fall` one-shot reads this flag).
+        boolean hurts = impactSpeed >= FALL_DAMAGE_THRESHOLD
+                && this.fallDistance > FALL_DAMAGE_MIN_BLOCKS;
+        this.lastLandingHurt = hurts;
+        this.fallDistance = 0.0;
+        this.fallPeakY = Double.NaN;
+        if (!hurts) {
+            return;
+        }
+        // Damage is server-authoritative and applied once, on landing. The flag above is computed on BOTH
+        // sides (it depends only on the fall), which is what lets the client sound follow the damage without
+        // being able to read it.
+        if (!this.level().isClientSide) {
+            double damage = FALL_DAMAGE_COEFF * (impactSpeed - FALL_DAMAGE_THRESHOLD)
+                    * (impactSpeed - FALL_DAMAGE_THRESHOLD);
+            this.setHealth(this.health - (float) damage);
+        }
+    }
+
+    // Consumes the landing event. The sound system is the only consumer, so a plain take-and-clear keeps it
+    // one-shot. `hurt` is carried alongside the speed so the client knows whether this landing cost anything
+    // - it must NOT read HEALTH for that, because collision damage moves the same number.
+    public Landing consumeLanding() {
+        Landing landing = new Landing(this.lastLandingHurt, this.lastLandingSpeed);
+        this.lastLandingSpeed = 0.0;
+        this.lastLandingHurt = false;
+        return landing;
+    }
+
+    // The wall hit that started the current collision, as the sound system needs it: whether it actually
+    // COST the hull health, and the impact speed (used only to pitch the one-shot).
+    public record Impact(boolean hurt, double impactSpeed) {
+    }
+
+    private double lastImpactSpeed;
+    private boolean lastImpactHurt;
+
+    // Consumes the wall-impact event. Both flags are set together on the collision's rising edge, so the
+    // sound can never see one without the other.
+    public Impact consumeImpact() {
+        Impact impact = new Impact(this.lastImpactHurt, this.lastImpactSpeed);
+        this.lastImpactSpeed = 0.0;
+        this.lastImpactHurt = false;
+        return impact;
+    }
+
+    // Whether the tires have lost grip and are sliding. Read by the client's vehicle sound system for the
+    // skid squeal; the flag is derived per tick on both sides (see updateSlipAndDrift).
+    public boolean isDrifting() {
+        return this.drifting;
+    }
+
+    // Whether the vehicle is scraping along a wall (the other case that squeals).
+    public boolean isWallSliding() {
+        return this.wallSliding;
     }
 
     // Server-side only: damaged-vehicle effects from the engine, scaled by HP - grey campfire smoke
@@ -2748,6 +3655,13 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
 
         double terrainPitch = Math.toDegrees(Math.atan2(frontAvg - rearAvg, WHEELBASE));
         double terrainRoll = Math.toDegrees(Math.atan2(leftAvg - rightAvg, TRACK));
+
+        // Hand the RAW slope to the physics before it is smoothed or mixed with body lean. The
+        // physics consumes it on the NEXT tick (updateObbState runs after runPhysicsAndMove), which
+        // is one tick of lag on a quantity that changes slowly - and being read on both sides from
+        // the same call is what keeps prediction and authority identical.
+        this.terrainPitch = terrainPitch;
+        this.terrainPitchValid = true;
 
         // Add the 10°/g body lean from G-forces (cornering roll + accel/brake pitch). The local
         // driver uses its own predicted G values; remote/parked vehicles use the synced ones.
@@ -3046,14 +3960,23 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return this.isControlledByLocalInstance() ? this.displayRpm : this.entityData.get(RPM);
     }
 
+    // Throttle pedal 0..1 for the engine SOUND system's on-throttle / coasting blend. The local driver (or the
+    // server) uses the live value, remote viewers the synced one - the same pattern as getDisplayRpm, so an
+    // observer hears the pedal the driver is actually using.
+    public double getThrottleLevel() {
+        return this.isControlledByLocalInstance() ? this.throttleLevel : this.entityData.get(THROTTLE);
+    }
+
     // Gear code for the HUD: -1 reverse, 0 neutral, 1..N forward (see gearForDisplay).
     public int getDisplayGear() {
         return this.isControlledByLocalInstance() ? this.gearForDisplay() : this.entityData.get(GEAR);
     }
 
     // Whether this vehicle runs the geared drivetrain at all - the HUD only draws a tacho and numeric
-    // gears when it does, so legacy vehicles keep exactly the old R/D/N indicator.
+    // gears when it does, so legacy vehicles keep exactly the old R/D/N indicator. Resolves lazily, so it
+    // is also valid for a client instance that has not ticked yet (the engine sound system asks early).
     public boolean hasDrivetrain() {
+        this.resolveVehicle();
         return this.powertrain != null;
     }
 
@@ -3069,9 +3992,39 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return this.powertrain != null && this.powertrain.hasTurbo();
     }
 
-    // Redline (rpm) for the tacho's full-scale; 0 without a drivetrain.
+    // Redline (rpm) for the tacho's full-scale; 0 without a drivetrain. Also the TOP of the engine sound
+    // system's rev scale (see EngineSoundManager.revFraction).
     public double getRedlineRpm() {
         return this.powertrain != null ? this.powertrain.redline() : 0.0;
+    }
+
+    // Idle (rpm): the floor the gearing is clamped to, and the BOTTOM of the rev scale the pack's engine
+    // sound knots are authored on (idle = 0, redline = 1 - see EngineSoundManager.revFraction). 0 without a
+    // drivetrain.
+    public double getIdleRpm() {
+        return this.powertrain != null ? this.powertrain.idleRpm() : 0.0;
+    }
+
+    // Whether a player is in the driving seat. The engine sound system reads this to decide whether the
+    // engine is running at all: an unattended vehicle is silent (docs/engine-sound.md).
+    //
+    // getControllingPassenger is backed by synced entity data (the same field vanilla boats use), so every
+    // client agrees on who - if anyone - is driving, with no extra packet.
+    public boolean hasDriver() {
+        return this.getControllingPassenger() instanceof Player;
+    }
+
+    // Ticks left in the power interruption of a shift in progress, or 0 when the gearbox is engaged. The
+    // engine sound system watches this to fire the gear-change one-shot (docs/engine-sound.md): a value
+    // that RISES means a shift just started. Purely derived from road speed, so every client agrees.
+    public int getShiftTimer() {
+        return this.shiftTimer;
+    }
+
+    // Current gear (1-based) for the same watcher: comparing it to the previous tick tells an upshift from a
+    // downshift, which the one-shot pitches differently.
+    public int getGear() {
+        return this.gear;
     }
 
     // Velocity direction in degrees (MC yaw convention) - the driver's camera follows this.
@@ -3081,29 +4034,55 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
 
     // Client-side damage camera kick offsets (degrees) for the driver's camera: a sin curve
     // 0 -> peak -> 0 over KICK_TOTAL_TICKS, so the view smoothly kicks out then back.
-    public double getKickOffsetYaw() {
-        if (this.kickTicks >= KICK_TOTAL_TICKS) {
-            return 0.0;
-        }
-        double t = this.kickTicks / (double) KICK_TOTAL_TICKS;
-        return this.kickTargetYaw * Math.sin(Math.PI * t);
+    //
+    // These are read PER FRAME by the camera event while kickTicks only advances once per TICK (20 Hz), so
+    // they MUST be interpolated by the partial tick. Without that the camera is driven by a 20 Hz staircase
+    // while the rest of the frame is smooth - which is exactly what made the damage offset look choppy. Same
+    // contract as getPitch/getRoll/getWheelAngle.
+    public double getKickOffsetYaw(double partialTick) {
+        return kickCurve(this.kickTargetYaw, partialTick);
     }
 
-    public double getKickOffsetPitch() {
-        if (this.kickTicks >= KICK_TOTAL_TICKS) {
-            return 0.0;
-        }
-        double t = this.kickTicks / (double) KICK_TOTAL_TICKS;
-        return this.kickTargetPitch * Math.sin(Math.PI * t);
+    public double getKickOffsetPitch(double partialTick) {
+        return kickCurve(this.kickTargetPitch, partialTick);
     }
 
-    public double getKickOffsetRoll() {
-        if (this.kickTicks >= KICK_TOTAL_TICKS) {
-            return 0.0;
-        }
-        double t = this.kickTicks / (double) KICK_TOTAL_TICKS;
-        return this.kickTargetRoll * Math.sin(Math.PI * t);
+    public double getKickOffsetRoll(double partialTick) {
+        return kickCurve(this.kickTargetRoll, partialTick);
     }
+
+    // The sin envelope at the interpolated animation position. Progress runs 0 -> KICK_TOTAL_TICKS, and
+    // sin(pi*t) is 0 at both ends, so the kick leaves and returns to neutral without a step at either.
+    //
+    // The guard reads `kickProgress`, NOT the (kickTicks, prevKickTicks) pair, and that distinction is a bug
+    // fix. `prevKickTicks` stops advancing the moment kickTicks reaches the cap (that is what the cap IS), so
+    // a guard of the form "kickTicks >= TOTAL && prevKickTicks >= TOTAL" can NEVER become true: it left
+    // prevKickTicks frozen at TOTAL-1 and kickTicks at TOTAL, so every frame kept evaluating
+    // sin(pi * lerp(partialTick, TOTAL-1, TOTAL) / TOTAL) - a permanent, frame-varying offset of up to
+    // sin(pi*15/16) = 19.5% of the peak. That is a view that jitters forever after being hit.
+    //
+    // `kickProgress` therefore keeps counting one per tick past the cap, so it actually reaches TOTAL and
+    // stays there, while the interpolation pair is free to stop. Progress is clamped so a partial tick can
+    // never push it past the end and flip the sine over.
+    private double kickCurve(double target, double partialTick) {
+        if (this.kickProgress >= KICK_TOTAL_TICKS) {
+            return 0.0; // finished: sin(pi) is 0, and it stays 0 for the rest of the session
+        }
+        // Mth.lerp is a no-op at partialTick 0, so a non-interpolating caller still sees this tick's value.
+        double progress = Mth.lerp(partialTick, (double) this.prevKickTicks, (double) this.kickTicks);
+        if (progress < 0.0) {
+            progress = 0.0;
+        } else if (progress > KICK_TOTAL_TICKS) {
+            progress = KICK_TOTAL_TICKS;
+        }
+        return target * Math.sin(Math.PI * progress / KICK_TOTAL_TICKS);
+    }
+
+    // NOTE: there is deliberately NO no-argument overload. These offsets are read once per FRAME while
+    // kickTicks advances once per TICK, so a caller with no partial tick would silently get a 20 Hz staircase
+    // - a name like getKickOffsetYaw() gives no hint that it is the stepped value, and having it available
+    // is how the camera ended up using it and stuttering. Requiring the partial tick makes that mistake
+    // impossible to make by accident.
 
     // Client-side driver camera (called from HaloOmniMotiveClient.onClientTick while driving): the
     // view smoothly follows the velocity direction through a low-pass filtered followYaw (so sudden
@@ -3199,7 +4178,17 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // Reliability damage reduction, halved overall (reliability * typeMult * 0.5).
         double reduction = Math.min(1.0, this.reliability * typeMult * 0.5);
         this.setHealth(this.health - (float) (amount * (1.0 - reduction)));
+        // Announce the hit for the `hurt` one-shot. This is the ONLY place that bumps it, which is exactly
+        // what makes "hurt" mean "was attacked" rather than "lost HP" - collision and fall damage reach HP
+        // through setHealth without coming through here.
+        this.entityData.set(HURT_EVENTS, this.entityData.get(HURT_EVENTS) + 1L);
         return true;
+    }
+
+    // Monotonic count of attack/explosion hits this hull has taken. The client's sound system remembers the
+    // last value it saw and plays `hurt` when it changes; see HURT_EVENTS for why this exists at all.
+    public long getHurtEvents() {
+        return this.entityData.get(HURT_EVENTS);
     }
 
     // --- Render accessors (partial-tick interpolated) ---
@@ -3219,6 +4208,58 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
 
     public float getSteerAngle(float partialTick) {
         return Mth.lerp(partialTick, this.prevSteerAngle, this.steerAngle);
+    }
+
+    // --- Wheel slip (traction limit) ------------------------------------------------------------------
+    // True while the drive tires are spinning against the ground rather than rolling the vehicle along:
+    // the wheels turn, the engine free-revs and tire smoke comes off them, but the vehicle does not move.
+    // Reached when the throttle asks the contact patch for more than mu*g*cos(theta) can pass - which on a
+    // slope means the vehicle has run out of GRIP, not out of engine (see applyTractionLimit).
+    //
+    // LOCAL READOUT. The driver's client runs the physics and computes this itself, which is who the visual
+    // is for. A REMOTE observer cannot derive it without the terrain pitch under someone else's vehicle,
+    // and it CANNOT be synced: see the note at the end of the accessor block - this class's accessor ids
+    // begin at 8 because `Entity` owns 8 synched values, so any additional accessor makes `Builder.build()`
+    // throw and takes the vehicle (and every screen that touches it) down with it.
+    //
+    // The consequence for a bystander is only that the wheels do not turn on a slipping vehicle. The SMOKE
+    // still appears for everyone, because that is spawned by the server, which does run the physics.
+    public boolean isWheelSpin() {
+        return this.wheelSpin;
+    }
+
+    // The slip flag without the public wrapper, for call sites already on the owning side (the physics tick
+    // and the client-side animation update).
+    private boolean getWheelSpin() {
+        return this.wheelSpin;
+    }
+
+    // The road speed the drivetrain is spinning the wheel at while it slips, m/s. The engine speed is
+    // already being free-revved towards the throttle (updateEngineSpeed), so the wheel is turned at the
+    // road speed that crank speed would correspond to in the current gear - the wheel is doing what the
+    // engine tells it, it just is not finding grip.
+    private double getWheelSpinRate() {
+        if (this.powertrain == null) {
+            return 0.0;
+        }
+        double ratio = this.gearboxTotalRatio();
+        if (!(ratio > 0.0)) {
+            return 0.0;
+        }
+        return Math.max(0.0, this.displayRpm) / (ratio * 60.0) * (2.0 * Math.PI * WHEEL_RADIUS);
+    }
+
+    // Total reduction of the gear currently engaged (magnitude; reverse uses its own ratio).
+    private double gearboxTotalRatio() {
+        if (this.powertrain == null) {
+            return 0.0;
+        }
+        if (this.isReversing()) {
+            return this.powertrain.gearbox().reverseTotalRatio();
+        }
+        int count = this.powertrain.gearCount();
+        int g = Math.max(1, Math.min(count, this.gear));
+        return this.powertrain.gearbox().totalRatio(g);
     }
 
     public float getPitch(float partialTick) {

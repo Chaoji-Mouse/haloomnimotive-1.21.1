@@ -26,10 +26,15 @@ import net.minecraft.resources.ResourceLocation;
 // WeaponDef), which drives the firing system (see VehicleWheelEntity.updateWeapons), and a `view` rig
 // (see TurretView) that anchors a gunner's first/third-person camera to the turret. `crosshair` is the
 // top-level `crosshair` texture RL drawn at the gunner's predicted impact point on the HUD (drawn verbatim
-// when present - no vanilla fallback, so a bad path shows the missing-texture tile). Weapon parts may also
+// when present - no vanilla fallback, so a bad path shows the missing-texture tile), while
+// `crosshairCenterDot` is the texture of the FIXED dot at the centre of the screen (what the gunner is
+// actually aiming along, as opposed to where the round would land). Both are nullable and independent: a
+// part may declare either, neither or both. Weapon parts may also
 // declare how fast and how far their turret can traverse (`yawspeed` / `pitchspeed` / `yawlimits` /
 // `pitchlimits`, see TurretTraverse) - absent means the turret snaps straight to the gunner's aim.
 // model/texture are nullable - parts with visibility=false (e.g. an engine with no bone) need none.
+// `sound` is likewise nullable: an ENGINE's audio block (loop folder + volume + rev knots), parsed into
+// an EngineSoundSpec and resolved client-side by the engine sound system (docs/engine-sound.md).
 public record PartAppearance(
         String partType,
         String id,
@@ -42,6 +47,13 @@ public record PartAppearance(
         double mass,
         double health,
         double reliability,
+        // The `sound` block: this engine's audio (loop folder + master gain + per-layer rev knots). Null
+        // when the part authors no audio - then it simply makes no engine noise. See EngineSoundSpec and
+        // docs/engine-sound.md.
+        @Nullable EngineSoundSpec sound,
+        // A NON-engine part's `sound` block (one-shot folders + gain) - e.g. a WHEEL's tire audio, the
+        // natural home for skid / brake / blowout noise. Null when the part authors none. See PartSoundSpec.
+        @Nullable PartSoundSpec partSound,
         double maxLateralG,
         double overcomingHeights,
         double wheelRadius,
@@ -51,6 +63,10 @@ public record PartAppearance(
         @Nullable TurboSpec turbo,
         String fuel,
         double maxFuelConsumption,
+        // Cranking time in TICKS before this part's engine will run (`startup time`; 0 = instant). Only an
+        // engine authors one. Aggregated as the MAXIMUM across equipped parts, so a second engine cannot
+        // shorten a slow one's crank.
+        int startupTicks,
         double turnRadiusMultiplier,
         @Nullable Double lockTriggerRatio,
         @Nullable Double lockMaxRatio,
@@ -61,6 +77,10 @@ public record PartAppearance(
         @Nullable TurretView view,
         @Nullable TurretView muzzle,
         @Nullable ResourceLocation crosshair,
+        // The FIXED centre reticle's texture (`crosshair center dot`), drawn at screen centre for the gunner
+        // in both POVs. Null = fall back to the mod's own generic dot (see HaloOmniMotiveClient), so a part
+        // that does not care keeps the old look. Drawn verbatim at its own size.
+        @Nullable ResourceLocation crosshairCenterDot,
         @Nullable TurretTraverse traverse,
         // MUTUAL pairing rule (see PartRequirement): `requirement` is the counterpart this part needs
         // in another slot, `condition` is what this part offers to such a requirement. A part with

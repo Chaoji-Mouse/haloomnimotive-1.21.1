@@ -23,6 +23,7 @@ import com.cmhh.haloomnimotive.network.GenerateBlueprintPayload;
 import com.cmhh.haloomnimotive.network.GunnerAimPayload;
 import com.cmhh.haloomnimotive.network.SwitchSeatPayload;
 import com.cmhh.haloomnimotive.network.VehicleFirePayload;
+import com.cmhh.haloomnimotive.network.WeaponImpactSoundPayload;
 import com.cmhh.haloomnimotive.pack.PackManager;
 
 import net.minecraft.core.registries.Registries;
@@ -128,12 +129,17 @@ public class HaloOmniMotive {
     public static final DeferredRegister<EntityType<?>> ENTITY_TYPES = DeferredRegister.create(Registries.ENTITY_TYPE, MODID);
 
     // Generic wheel-physics vehicle entity; appearance + physics are content-pack driven (the synced
-    // `vehicle` id resolves through the pack registry, see docs/architecture.md §4). Vanilla-style
-    // square collision box (width x width x height), bottom at the entity position.
+    // `vehicle` id resolves through the pack registry, see docs/architecture.md §4). Vanilla-style square
+    // collision box (width x width x height), bottom at the entity position.
+    //
+    // The size here is only the FALLBACK: each chassis authors its real box in its own `hitbox` field
+    // (data/base/<id>.json, see HitboxDef) and VehicleWheelEntity.getDimensions() answers with that. These
+    // defaults are what an unresolved instance uses - a design-desk preview, or a vehicle whose id has not
+    // synced yet - and what a chassis that authors no `hitbox` resolves to.
     public static final DeferredHolder<EntityType<?>, EntityType<VehicleWheelEntity>> VEHICLE_WHEEL =
             ENTITY_TYPES.register("vehicle_wheel",
                     () -> EntityType.Builder.<VehicleWheelEntity>of(VehicleWheelEntity::new, MobCategory.MISC)
-                            .sized(VehicleWheelEntity.WIDTH, VehicleWheelEntity.HEIGHT)
+                            .sized(VehicleWheelEntity.DEFAULT_WIDTH, VehicleWheelEntity.DEFAULT_HEIGHT)
                             .clientTrackingRange(16)
                             .updateInterval(1)
                             .build("vehicle_wheel"));
@@ -239,6 +245,13 @@ public class HaloOmniMotive {
                 DesignDeskHintPayload.TYPE,
                 DesignDeskHintPayload.STREAM_CODEC,
                 DesignDeskHintPayload::handle);
+        // The one sound event the client cannot recompute: a weapon impact's damage and kill are
+        // server-authoritative, so the crew's hit / super_hit / kill one-shot is pushed from the server
+        // (see WeaponImpactSoundPayload).
+        event.registrar("1").playToClient(
+                WeaponImpactSoundPayload.TYPE,
+                WeaponImpactSoundPayload.STREAM_CODEC,
+                WeaponImpactSoundPayload::handle);
     }
 
     private void commonSetup(FMLCommonSetupEvent event) {

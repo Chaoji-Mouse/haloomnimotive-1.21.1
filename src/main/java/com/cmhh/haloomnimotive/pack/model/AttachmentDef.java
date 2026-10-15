@@ -9,8 +9,13 @@ import javax.annotation.Nullable;
 // that tag binds on the base model and how it behaves. See docs/m12datasample.md.
 // - bone: a single bone the part model binds to (null for wheel parts / unbound tags).
 // - wheelBones: the 6-slot wheel binding (left/right front/rear steering wheel + left/right wheel).
-// - appearanceCover: a base-model bone that always shows (the link/cover); combined with
-//   visibility=false it hides the part model while the base bone shows.
+// - appearanceCover: base-model bone(s) this slot SHOWS as part of the base model - the cover/stub the
+//   part bolts onto (a turret ring, a wheel well, a bumper mount). Combined with visibility=false it
+//   hides the part model while the base bones show. Empty = the slot covers nothing.
+// - appearanceHide: base-model bone(s) this slot HIDES while a part is mounted - the inverse of
+//   appearanceCover, and the stronger of the two: it also beats the chassis `default appearance`. The
+//   m274 uses it to drop its windshield `glass` once the mini turret occupies that spot. Hiding a bone
+//   hides its children too (the same cascade the default-appearance pass uses). Empty = hides nothing.
 // - visibility: whether the part model renders (defaults to false when there is no bone).
 // - incompatible: part TAGS that cannot coexist with a part of this tag.
 // - nonessential: whether this tag is optional (not required to complete a design). Required tags
@@ -24,7 +29,8 @@ public record AttachmentDef(
         String tag,
         @Nullable String bone,
         @Nullable Map<String, String> wheelBones,
-        @Nullable String appearanceCover,
+        List<String> appearanceCover,
+        List<String> appearanceHide,
         boolean visibility,
         List<String> incompatible,
         int number,

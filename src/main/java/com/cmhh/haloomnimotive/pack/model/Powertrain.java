@@ -24,12 +24,17 @@ import javax.annotation.Nullable;
 // which steps them through the helpers below. That keeps this class usable from both sides of the
 // client/server split and from a headless simulation.
 public final class Powertrain {
-    // Torque retained while a shift is in progress. Not 0: a full cut costs ~0.9 s over a 0-100 run
-    // with `shift time` 6, and 35% keeps the shift bump without gutting acceleration (docs §2.3).
-    public static final double SHIFT_TORQUE_SCALE = 0.35;
+    // Torque retained while a shift is in progress: 0 = the throttle is fully cut for the shift, so the
+    // engine drives nothing until the gear is in (a true "shift interruption", docs/powertrain.md §2.3).
+    // This is deliberately the harsh option: a cut costs real time on a 0-100 because the vehicle coasts
+    // for the whole `shift time`, so a long `shift time` now hurts acceleration far more than it did when
+    // a partial cut was retained. Packs that want the old, gentler behaviour want a SHORT `shift time`.
+    public static final double SHIFT_TORQUE_SCALE = 0.0;
 
     // Time constant of the free-revving engine while airborne (docs §1.4). Small enough that the
     // throttle feels direct, big enough that a jab of throttle is not an instant redline.
+    // NOTE: there is deliberately no shift equivalent. A gear change is a torque interruption, not a
+    // free-rev, so the engine speed stays tied to road speed on the ground even mid-shift.
     public static final double AIRBORNE_SPINUP_SECONDS = 0.25;
 
     // Ground-vehicle sanity ceiling: designs above this get a warning log at parse time (docs §5.4).
@@ -115,14 +120,57 @@ public final class Powertrain {
     }
 
     // Engine speed while airborne: the wheels are unloaded, so the crank is no longer tied to road speed
-    // and follows the throttle instead (docs §1.4). This value feeds nothing but the tachometer and the
-    // turbo's boost - it must never reach driveAccel*, because the gear/thrust model stays a pure
-    // function of road speed.
+    // and follows the throttle instead (docs §1.4). This is the ONLY free-rev in the model: a gear change
+    // does NOT free-rev (it is a torque interruption, see SHIFT_TORQUE_SCALE), so the engine speed stays a
+    // pure read of road speed on the ground - through a shift included.
+    //
+    // Feeds nothing but the tachometer and the turbo's boost - it must never reach driveAccel*, because the
+    // gear/thrust model stays a pure function of road speed.
     public double airborneRpm(double throttle, double rpm, double dt) {
         double target = this.engine.idleRpm()
                 + Math.min(1.0, Math.abs(throttle)) * (this.engine.redline() - this.engine.idleRpm());
         double k = 1.0 - Math.exp(-dt / AIRBORNE_SPINUP_SECONDS);
         return rpm + (target - rpm) * k;
+    }
+
+    // --- Displayed engine speed (the tacho + the engine mix) ---
+
+    // Response time (seconds) of the displayed engine speed when NOT shifting: how fast the needle and the
+    // engine mix follow ordinary rev changes (throttle, load, the idle clamp).
+    public static final float DISPLAY_RESPONSE_SECONDS = 0.20F;
+
+    // A shift shorter than this many ticks gets the base response instead of an even faster sweep: below ~2
+    // ticks the exponential is at the edge of what a 20 Hz tick can express, and a gearbox that quick should
+    // read as an instant snap rather than a stutter.
+    public static final int MIN_SHIFT_EASE_TICKS = 2;
+
+    // How much of the remaining gap to close this tick when easing the DISPLAYED engine speed towards the
+    // value the gearing implies.
+    //
+    // OUTSIDE a shift this is a fixed time constant: ordinary rev changes are small and continuous, so a
+    // steady response is what keeps the tacho needle and the engine mix feeling attached to the throttle.
+    //
+    // DURING a shift it is instead tied to the SHIFT WINDOW, which is the whole point. A shift drops the
+    // engine speed in one step when the new gear is selected, but the gearbox then holds torque cut for the
+    // rest of `shift time`. With a fixed rate the sweep finished in ~4 ticks while a 10-tick shift was still
+    // cutting torque, so the revs sat parked at the new gear for the remaining 0.3 s and the drop visibly
+    // (and audibly) disagreed with the shift. Deriving the rate from what is LEFT of the window makes the
+    // sweep land as the window closes, for ANY authored `shift time` - 4 ticks or 20 - so the two can no
+    // longer mismatch. Shortening `shift time` therefore speeds the drop up instead of leaving a gap.
+    //
+    // `shiftTimer` is the ticks left in the power interruption (0 = engaged), so "ticks left" is exactly how
+    // long the torque cut still has to run.
+    //
+    // Lives here rather than in the entity or the client because it is pure math that BOTH the entity (which
+    // applies it to the synced display value) and the client (the HUD and the engine mix, which must sweep
+    // identically) need - and a dedicated server must not load the client's sound classes.
+    public static float displayEase(int shiftTimer) {
+        if (shiftTimer >= MIN_SHIFT_EASE_TICKS) {
+            // Reach ~99% of the drop as the window closes (a time constant 1/5 of the time left).
+            float tauSeconds = Math.max(1.0e-4F, shiftTimer / 20.0F / 5.0F);
+            return 1.0F - (float) Math.exp(-0.05 / tauSeconds);
+        }
+        return 1.0F - (float) Math.exp(-0.05 / DISPLAY_RESPONSE_SECONDS); // == 0.7 at 20 Hz
     }
 
     // --- Thrust ---

@@ -151,6 +151,65 @@ driftG = slide / 50          （50° 侧滑 = 1.0 G）
 - **攀爬（原版踏步）**：覆写 `maxUpStep()` = **2 格**，`move()` 的原版踏步在水平受阻且接地时自动上 1–2 格障碍（顶部需可通行）；>2 格为墙，无法越过。
 - 生成时碰撞箱底部对齐实体位置（`getY()`），不会插地。
 
+### 7.1 上坡减速（坡度阻力）
+
+> 纯物理、**零调参常量**（除一个滚动阻力系数）。模型：`pack/model/GradePhysics.java`。数值探针：`tools/GradeProbe.java`（静态值）、`tools/GradeRunProbe.java`（逐 tick 整合，输出速度曲线）。
+
+上坡时重力把车往坡下拽，发动机必须先抵消这部分才能继续提速。阻力分两项：
+
+| 项 | 公式 | 是否随质量变 | 物理含义 |
+| --- | --- | --- | --- |
+| 重力沿坡分量 | `g·tanθ` | **不变** | 抬升自重。`sinθ` 沿坡 → 再投影到水平速度（`/cosθ`）即 `tanθ` |
+| 滚动阻力 | `g·Crr/cosθ`，`Crr = RR_COEFF × μ × (REF_MASS/mass)` | 变 | 轮胎/地面形变损耗，由整车质量承担 |
+
+- `GradePhysics.resistance(gradeDeg, mu, mass)` 返回**带符号**的 m/s²：**正** = 地面朝车头方向升高（重力往后拽，**掉速**），**负** = 下坡（重力往前推，**加速**），0 = 平地。带符号而不是取幅度，否则**每个下坡都会被当成上坡**。
+- **`/cosθ` 投影**：实体积分的是**水平速度**，而坡上每走 1 单位水平距离要爬 `tanθ` 高度，所以沿坡的减速度作用到水平速度上要再 `/cosθ`。漏掉这一步在 30° 会高估约 15%。
+- **可爬坡度 = μ**：轮胎能提供的最大上坡力是 `μ·m·g·cosθ`，需求是 `m·g·sinθ`，所以 `tanθ ≤ μ` 才爬得动。**这不需要额外常量**，是"滚动阻力借用轮胎 μ"的自然结果。实践中它只在**发动机自身能爬的坡度区间内**起作用（见下表）。
+
+**轮胎（`data/attachments/wheel/*.json` 的 `maximum lateral g` = μ）**：
+
+| 轮胎 | μ | 滚动阻力（3t,10°） | 抓地极限 `tanθ≤μ` |
+| --- | --- | --- | --- |
+| `wheel_drift` | 0.40 | 1.814 m/s² | **21.8°** |
+| `wheel_offroad` | 0.80 | 1.899 m/s² | **38.7°** |
+| `wheel_street` | 1.00 | 1.942 m/s² | **45.0°** |
+| `wheel_sport` | 1.50 | 2.049 m/s² | **56.3°** |
+| `wheel_race` | 2.00 | 2.156 m/s² | **63.4°** |
+
+> μ 越高 → 胎越软越黏，**滚动阻力越大**（几 %）。但抓地极限涨得多得多，所以在这套数据下**抓地极限那一项完全主导**，比赛胎在爬坡上是纯优势。
+> 可爬坡度直接显示在设计台（`爬坡极限`，语言键 `haloomnimotive.design.grade`）。
+
+**实测速度曲线（3t + 越野胎，全油门从静止，20 tps）**：
+
+| 坡度 | 2 s | 5 s | 20 s | 结论 |
+| --- | --- | --- | --- | --- |
+| 0° | 5.00 m/s | 12.50 m/s | 27.78 m/s | 到极速 |
+| 5° | 2.97 | 7.42 | 27.78 | 到极速 |
+| 10° | 1.22 | 3.05 | **12.22** | 明显变慢，但仍上得去 |
+| 13° | 0.15 | 0.37 | 1.48 | 几乎爬不动（约 1.5 m/s） |
+| **≥14°** | 0 | 0 | 0 | **爬不上去（停住）** |
+
+> 20° 时重力沿坡要 3.57 m/s²，而 3t 的推力只有 2.5 m/s²——**发动机不够力**，跟轮胎无关。换 `wheel_race` 也一样，因为可爬坡度由 **13° 的推力**卡住，而不是 38.7° 的抓地极限。要让轮胎真正决定爬坡，得等发动机扭矩随转速衰减（低转爬坡扭矩更小）那套接进来。
+
+**质量的影响（10° 坡，全油门 20 s）**：
+
+| 整车质量 | 推力（`(REF_MASS/m)^1.5`） | 20 s 后速度 | 结果 |
+| --- | --- | --- | --- |
+| 1500 kg | 7.071 m/s² | 27.78 m/s | 到极速 |
+| 3000 kg（参考） | 2.500 m/s² | 12.22 m/s | 明显变慢 |
+| 6000 kg | 0.884 m/s² | **0** | **5° 就上不去** |
+| 12000 kg | 0.313 m/s² | **0** | 平地只有 0.31 m/s² 推力 |
+
+> 注意上表的**阻力**本身随质量**变小**（`Crr ∝ 1/mass`，重车单位质量滚阻更低），所以"重车掉速更多"**不是**来自阻力项，而是来自发动机推力按 `(REF_MASS/mass)^1.5` 衰减。这两者方向相反、量级差很多，结论仍是重车爬坡显著更差。
+
+**实现要点**：
+
+- 坡度取自 `updateVisualTilt()` 里已有的 4 轮射线（`terrainPitch = atan2(前轮均高 − 后轮均高, WHEELBASE)`），**不再新增射线**。存的是**未平滑、未混入 G 力侧倾**的原始地形角（`visualPitch` 是平滑后的合成量，不能用于物理）。
+- `updateVisualTilt()` 来自 `updateObbState()`，**两端都跑且顺序一致**（在 `runPhysicsAndMove` 之后），所以客户端预测和服务端读到**同一个坡度**，不会产生偏差——与 OBB 层当初搬到那里的理由相同。物理读的是**上一 tick** 的值（坡度变化慢，1 tick 滞后可忽略）。
+- **坡度只能抵消前进分量，不能把它变成负数**：`speed` 由 `sqrt(forward²+lateral²)` 重建（**无符号**，方向由 `velocityYaw` 单独携带），所以让 `forward` 变负会让一辆**车头朝上坡**的车以正速度**倒着往下开**——既是错的，也会在坡顶悄悄把操控反向。因此 `applyGrade` 在符号翻转时**钳在 0**（停住），而且**渐近**接近 0 而不是硬钳（13° 时 20 s 才爬到 1.48 m/s，就是渐近过程）。
+- **已知取舍**：停在坡上的车**不会自己往下溜**。要做溜车得让"滚动方向"成为运动模型的一等公民（允许朝向翻转或单独记录滚动状态），那是整个纵向模型的改动，不属于本功能。
+- 服务端每 20 tick 的诊断日志已带上 `grade=` / `gradeAccel=` / `mass=` / `mu=`，因为"5° 上净推力 −0.05"和"这车怎么这么肉"从外面看是一样的。
+
 ## 8. 驾驶、进入与渲染
 
 - 进入：`/summon haloomnimotive:vehicle_wheel {vehicle:"m12", parts:{wheel:"offroad"}}` + 右键上车（`startRiding`），WASD 驾驶；单驾驶位。调试命令 **`/haloomi test`** 会在玩家面前生成一辆 m12 配置（带越野胎）的 vehicle_wheel。
@@ -203,6 +262,8 @@ driftG = slide / 50          （50° 侧滑 = 1.0 G）
 | 受损冒烟阈值 | 50% / 30% / 25% HP | 灰篝火烟 / 黑烟 / 岩浆迸发，生命值越低越浓 |
 | 质量（MASS） | 3000 kg（3 t） | 实例字段，为 S1-3 改装准备；力驱动加速度按 a=F/m 缩放 |
 | 参考质量（REF_MASS） | 3000 kg | 加速度常量调校基准质量；MASS=REF_MASS 时行为不变 |
+| 滚动阻力系数 | 0.02（`GradePhysics.RR_COEFF`） | 参考胎（μ=1.0）在参考质量下的滚阻/载荷比；见 §7.1 |
+| 坡度角钳制 | ±60°（`GradePhysics.MAX_GRADE_DEG`） | 射线在悬崖/悬空时会报近垂直角，`tan` 发散；60° 已超过任何轮胎的抓地极限（最大 μ=2.0 → 63.4°），不会改变可爬判定 |
 
 ## 10. 实现要点
 
@@ -210,4 +271,4 @@ driftG = slide / 50          （50° 侧滑 = 1.0 G）
 - 撞墙（§6）：`runPhysicsAndMove` 里 `move()` 后检测 `horizontalCollision` → `applyWallCollision`（速度投影）+ `clampVelocityToWall`（贴墙滑行）+ `stillAgainstWall` 探针清除贴墙状态。
 - 渲染 `entity/client/VehicleWheelModel.java`（`setCustomAnimations` 程序化转 4 个轮胎骨）+ `VehicleWheelRenderer.java`（`applyRotations` 按 yaw/pitch/roll 旋转模型）+ `VehiclePartLayer.java`（泛化分层部件渲染，按部件外观的 `bones`/`mirrorBones` 在 base 骨上渲染，见 [m12-animation.md](m12-animation.md)）。
 - 资源：`geo/m12.geo.json`（base 外观，经 `packs/default_vehicle/data/appearance/base/m12.json` 引用）、`textures/entity/m12.png`、`animations/m12.animation.json`；占位 `geo/vehicle_wheel.json` + `textures/entity/vehicle_wheel.png` + `animations/vehicle_wheel.animation.json`。
-- 实体尺寸：碰撞箱方形 **2×2×2.2**（`WIDTH=2.0`，底部贴 `getY()`），约 6 格长模型前后外露。
+- 实体尺寸：原版碰撞箱是**数据驱动**的——底盘 JSON 的 `hitbox`（`size` = 方形底面边长、`height` = 高度，底部贴 `getY()`），经 `HitboxDef` 解析后由 `VehicleWheelEntity.getDimensions()` 作答，见 [m12datasample.md](m12datasample.md)。m12 为 **2.5×2.5×2.5**、m274 为 **1.5×1.5×1.25**；**不写则回退 2.0×2.0×2.2**（本字段出现前硬编码的那个盒）。约 6 格长的模型仍然前后外露——碰撞箱**故意**小于模型（OBB 才承担真实外形）。

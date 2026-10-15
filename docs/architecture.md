@@ -35,6 +35,7 @@
 - **注册体系**：NeoForge `DeferredRegister`（物品 / 方块 / 方块实体 / 实体 / 菜单 / 创造标签 / 伤害类型 / 网络包）；
 - **客户端渲染**：底盘 GeoModel + 按配件绑定骨渲染独立 geo 模型（`VehiclePartLayer`）、炮塔动画、第一/第三人称驾驶摄像机（含座位锚点与炮手视角）；
 - **HUD**：驾驶 HUD（速度/转速表盘、生命值、侧向 G、挡位）与炮手准心（含开火热度着色）。实现见 [HaloOmniMotiveClient.java](../src/main/java/com/cmhh/haloomnimotive/HaloOmniMotiveClient.java) 的 `onRenderGui`。
+- **引擎音效（已实现）**：引擎配件 `sound` 对象（`file` 声音目录 + `volume` 总增益 + `idle` + `1`…`N` + `redline` 的循环层，层位**以怠速为 0、红线为 1 并自动平分**，另有可选的 `start`/`shift` 一次性音效；**引擎只在驾驶位有玩家时运转**）→ 包内 `assets/<ns>/sounds/<目录>/` 的循环层，按转速交叉淡入淡出 + 载荷/怠速抖动/距离淡出。**零注册**（重写 `SoundInstance.resolve()` 绕过 `sounds.json`），因此第三方包与内置包同一套机制。见 [engine-sound.md](engine-sound.md)。
 
 ## 4. 内容包加载机制（已实现）
 

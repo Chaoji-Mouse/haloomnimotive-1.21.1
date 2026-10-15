@@ -2,6 +2,8 @@ package com.cmhh.haloomnimotive;
 
 import com.cmhh.haloomnimotive.block.entity.client.DesignDeskRenderer;
 import com.cmhh.haloomnimotive.block.entity.client.LatheRenderer;
+import com.cmhh.haloomnimotive.client.sound.EngineSoundManager;
+import com.cmhh.haloomnimotive.client.sound.VehicleSoundManager;
 import com.cmhh.haloomnimotive.entity.OrientedBox;
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
 import com.cmhh.haloomnimotive.entity.client.GunnerCrosshair;
@@ -159,23 +161,26 @@ public class HaloOmniMotiveClient {
     private static final int HUD_SCALE = 2; // 32px gauge frame -> HUD_SCALE*32 px on screen
     private static boolean hudTexturesPreloaded;
 
-    // Animated tachometer needle, in dial FRAMES (0..56). A tacho reading is anything but smooth - a
-    // shift, a wheel landing or the idle clamp moves the rpm in one step - so the frame index is eased
-    // towards its target once per client TICK instead of being snapped. Stepping it in the tick (not in
-    // the render) keeps the sweep speed identical no matter the frame rate. Visual only: nothing here
-    // touches the physics or the synced RPM.
-    private static final float GAUGE_FRAME_EASE = 0.45f; // fraction of the remaining gap closed per tick
-    private static float tachFrame;                      // eased tacho needle position (dial frames 0..56)
+    // Tachometer needle position, in dial FRAMES (0..56). The rpm it reads is NOT smooth on its own, but the
+    // smoothing happens AT THE SOURCE: VehicleWheelEntity eases the displayed engine speed (rule in
+    // Powertrain.displayEase, tied to the gearbox's `shift time`), so this just places the needle on the
+    // frame for that value. Easing it again here would stack two exponentials and close a shift's rev drop in
+    // ~2.5 ticks instead of the shift's own window - which is exactly the mismatch this used to have.
+    // Visual only: nothing here touches the physics or the synced RPM.
+    private static float tachFrame;                      // tacho needle position (dial frames 0..56)
     private static int tachFrameVehicleId = -1;          // which vehicle tachFrame belongs to
-    // Same treatment for the boost gauge (tb0..tb30): boost is even jumpier than rpm - a shift or a
-    // lift drops it a long way in one tick - so it sweeps through the frames too, by the SAME rule.
-    private static float boostFrame;                     // eased boost needle position (tb frames 0..30)
+    // Same treatment for the boost gauge (tb0..tb30): it reads the already-eased boost, so it also just lands
+    // on the frame for that value.
+    private static float boostFrame;                     // boost needle position (tb frames 0..30)
     private static int boostFrameVehicleId = -1;         // which vehicle boostFrame belongs to
     private static final int BOOST_FRAMES = 30;          // tb0..tb30
 
     // Gunner's FIXED centre reticle: shown at screen centre in both POVs while the player mans a turret
     // (third-person vanilla draws no crosshair at all; the first-person vanilla one is cancelled by
-    // onVanillaCrosshairLayer so the two never overlap). 16x16 PNG in the mod's own assets.
+    // onVanillaCrosshairLayer so the two never overlap). The texture is the mounted weapon part's
+    // `crosshair center dot` field, so each turret brings its own sight picture; GUNNER_CROSSHAIR is the
+    // fallback for a part that does not declare one. 16x16 PNGs (the fixed reticle is a single dot, so its
+    // size is a constant across parts - unlike the projected `crosshair`, which is drawn verbatim).
     private static final ResourceLocation GUNNER_CROSSHAIR = ResourceLocation.fromNamespaceAndPath(
             HaloOmniMotive.MODID, "textures/hud/center_dot.png");
     private static final int GUNNER_CROSSHAIR_SIZE = 16;
@@ -340,18 +345,40 @@ public class HaloOmniMotiveClient {
         float pt = event.getPartialTick().getGameTimeDeltaPartialTick(false);
         if (playerIsGunner(mc)) {
             // Fixed reticle at screen centre (the vanilla one was cancelled for gunners, so this is the
-            // only centre crosshair in first person; in third person vanilla draws none either).
+            // only centre crosshair in first person; in third person vanilla draws none either). The
+            // texture comes from the manned weapon part (`crosshair center dot`), which is per-part rather
+            // than per-vehicle: swapping the turret swaps the reticle.
+            ResourceLocation dot = gunnerCenterDot(mc);
+            mc.getTextureManager().getTexture(dot); // no-op once loaded
             GuiGraphics gui = event.getGuiGraphics();
             int cx = mc.getWindow().getGuiScaledWidth() / 2;
             int cy = mc.getWindow().getGuiScaledHeight() / 2;
             RenderSystem.enableBlend();
             RenderSystem.defaultBlendFunc();
-            gui.blit(GUNNER_CROSSHAIR, cx - GUNNER_CROSSHAIR_HALF, cy - GUNNER_CROSSHAIR_HALF,
+            gui.blit(dot, cx - GUNNER_CROSSHAIR_HALF, cy - GUNNER_CROSSHAIR_HALF,
                     0, 0.0f, 0.0f, GUNNER_CROSSHAIR_SIZE, GUNNER_CROSSHAIR_SIZE,
                     GUNNER_CROSSHAIR_SIZE, GUNNER_CROSSHAIR_SIZE);
             RenderSystem.disableBlend();
         }
         GunnerCrosshair.render(event.getGuiGraphics(), pt);
+    }
+
+    // The centre-reticle texture for the weapon slot the local player is manning, or the mod's generic dot
+    // when that part declares no `crosshair center dot`. Resolved through the same helper the projected
+    // crosshair and the camera rigs use (SeatCameraAnchor.weaponPartFor), so "which part is this seat
+    // operating" has exactly one definition.
+    private static ResourceLocation gunnerCenterDot(Minecraft mc) {
+        if (mc.player == null
+                || !(mc.player.getVehicle() instanceof VehicleWheelEntity vehicle)) {
+            return GUNNER_CROSSHAIR;
+        }
+        SeatDef seat = vehicle.seatDefOf(mc.player);
+        if (seat == null) {
+            return GUNNER_CROSSHAIR;
+        }
+        PartAppearance part = SeatCameraAnchor.weaponPartFor(vehicle, seat.turretIndex());
+        ResourceLocation dot = part == null ? null : part.crosshairCenterDot();
+        return dot != null ? dot : GUNNER_CROSSHAIR;
     }
 
     // Drop the vanilla centre crosshair while the local player mans a turret: the gunner reticle HUD
@@ -554,11 +581,12 @@ public class HaloOmniMotiveClient {
         event.register(switchSeatKey);
     }
 
-    // Ease the tachometer needle towards this tick's reading. A tacho jumps: a gear shift drops the rpm
-    // by thousands in one tick, the idle clamp pins it, landing after a jump snaps it. Snapping the dial
-    // frame to match reads as a glitch, so the needle sweeps through the frames in between instead.
-    // Exponential easing: a big jump is crossed in a fast blur, a small one settles in a couple of ticks,
-    // and a steady reading stops moving entirely (the gap rounds to the same frame).
+    // Track the tachometer needle. The engine speed it reads is already EASED at the source (see
+    // Powertrain.displayEase, applied in VehicleWheelEntity.updateEngineSpeed), so the needle snaps to the
+    // dial frame that value maps to rather than being smoothed a second time here. Easing twice stacked two
+    // exponentials and closed a shift's rev drop in ~2.5 ticks instead of the gearbox's own `shift time`,
+    // which is what made the sweep and the shift disagree. The frame conversion already quantises to the
+    // dial's own resolution (57 frames), which is where the needle's smoothness comes from.
     private static void updateTachNeedle(VehicleWheelEntity vehicle) {
         if (!vehicle.hasDrivetrain() || vehicle.getRedlineRpm() <= 0.0) {
             tachFrameVehicleId = -1;
@@ -568,24 +596,19 @@ public class HaloOmniMotiveClient {
                 // Mounting, or switching vehicles: start AT the reading. Sweeping up from the last
                 // vehicle's needle would be nonsense.
                 tachFrameVehicleId = vehicle.getId();
-                tachFrame = target;
-            } else {
-                tachFrame += (target - tachFrame) * GAUGE_FRAME_EASE;
             }
+            tachFrame = target;
         }
-        // Boost gauge, same easing rule. It simply has no needle at all on a vehicle without forced
+        // Boost gauge, same treatment. It simply has no needle at all on a vehicle without forced
         // induction (the gauge is not drawn then either).
         if (!vehicle.hasForcedInduction()) {
             boostFrameVehicleId = -1;
             return;
         }
-        float target = boostDialFrame(vehicle);
         if (vehicle.getId() != boostFrameVehicleId) {
             boostFrameVehicleId = vehicle.getId();
-            boostFrame = target;
-        } else {
-            boostFrame += (target - boostFrame) * GAUGE_FRAME_EASE;
         }
+        boostFrame = boostDialFrame(vehicle);
     }
 
     // The boost-gauge frame a reading maps to (0..30 = tb0..tb30), from the 0..1 boost level. Shared by
@@ -616,6 +639,11 @@ public class HaloOmniMotiveClient {
         updateFireState(mc);
         updateGunnerZoom(mc);
         updateGunnerAim(mc);
+        // Engine audio runs for EVERY vehicle in view, not just the one being ridden, so it sits before
+        // the "are we riding?" early-out below. Same for the chassis one-shots (impacts, landings, tire
+        // squeal), which must be heard from the ground as well as from the driver's seat.
+        EngineSoundManager.tick(mc.player);
+        VehicleSoundManager.tick(mc.player);
         if (!(mc.player.getVehicle() instanceof VehicleWheelEntity vehicle)) {
             cameraWasFollowing = false; // dismounted: reset so the next mount re-baselines
             dismountHoldTicks = 0;
@@ -744,9 +772,13 @@ public class HaloOmniMotiveClient {
         if (vehicle.getControllingPassenger() != mc.player) {
             return;
         }
-        double ky = vehicle.getKickOffsetYaw();
-        double kp = vehicle.getKickOffsetPitch();
-        double kr = vehicle.getKickOffsetRoll();
+        // Partial tick is REQUIRED here, not optional: the kick advances once per tick (20 Hz) while this
+        // event runs once per FRAME, so the stepped value reads as a 20 Hz staircase against an otherwise
+        // smooth frame - the choppiness this fixes.
+        double pt = event.getPartialTick();
+        double ky = vehicle.getKickOffsetYaw(pt);
+        double kp = vehicle.getKickOffsetPitch(pt);
+        double kr = vehicle.getKickOffsetRoll(pt);
         if (ky == 0.0 && kp == 0.0 && kr == 0.0) {
             return;
         }

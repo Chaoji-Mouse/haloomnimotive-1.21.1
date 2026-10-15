@@ -1,0 +1,91 @@
+{
+  "id": "m274",
+  "model": "default_vehicle:geo/m274.geo.json",
+  "texture": "default_vehicle:textures/entity/m274.png",
+  "animation": "default_vehicle:animations/m274.animation.json",
+  "icon": "haloomnimotive:textures/attachment/m274.png",
+  "mass":50,
+  "health":50,
+  "reliability":0.5,
+  "physics": "vehicle_wheel",
+  "turning radius": 8,
+  "tank size": 500,
+  "engine efficiency":0.7,
+  "sound": {
+    "fall":  "default_vehicle:sounds/appearance/fall",
+    "crash": "default_vehicle:sounds/appearance/crash",
+    "hurt":  "default_vehicle:sounds/appearance/hit"
+  },
+  "obb":[
+    {"position":[0,1.25,0],"size":[2.0,1.25,3.0]}
+  ],
+  "hitbox":[
+    {"height":1,"size":1.5}
+  ],
+  "attachments": {
+    "medium wheel":{
+      "bone":{
+        "left front steering wheel":"wheelL0Turn",
+        "right front steering wheel":"wheelR0Turn",
+        "left rear steering wheel":"",
+        "right rear steering wheel":"",
+        "left wheel":"wheelL1",
+        "right wheel":"wheelR1"
+      },
+      "appearance cover":"wheel",
+      "visibility":false,
+      "number":4
+    },
+    "car engine":{
+      "visibility":false
+    },
+    "transmission":{
+      "visibility":false
+    },
+    "turbocharger":{
+      "visibility":false,
+      "nonessential":true
+    },
+    "mini turret":{
+      "visibility":false,
+      "bone":"turret",
+      "appearance cover":["turret","lancher_base"],
+      "appearance hide":"glass",
+      "nonessential":true,
+      "index":0
+    },
+    "suspension": {
+    }
+  },
+  "default appearance":[
+    "base",
+    "decal",
+    "glass"
+  ],
+  "recipe":[
+    "minecraft:iron_block 1",
+    "minecraft:leather 1",
+    "minecraft:redstone 18"
+  ],
+  "passenger":[
+    {
+      "position":[0, 1.0, 0.0],
+      "is driver":true,
+      "advanced first-person":true,
+      "advanced first-person offset":{
+        "position":[0, 2.0, 0]
+      },
+      "turret index":0,
+      "advanced third-person":true,
+      "advanced third-person offset":{
+        "anchor":[0, 3, 0],
+        "distance":3
+      }
+    },
+    {
+      "position":[0, 1.2, -1],
+      "is driver":false
+    }
+  ]
+  
+}

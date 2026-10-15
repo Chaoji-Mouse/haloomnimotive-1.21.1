@@ -8,6 +8,7 @@ import com.cmhh.haloomnimotive.pack.PackManager;
 import com.cmhh.haloomnimotive.pack.model.AccelPhase;
 import com.cmhh.haloomnimotive.pack.model.AttachmentDef;
 import com.cmhh.haloomnimotive.pack.model.BaseVehicleData;
+import com.cmhh.haloomnimotive.pack.model.GradePhysics;
 import com.cmhh.haloomnimotive.pack.model.PartAppearance;
 import com.cmhh.haloomnimotive.pack.model.Powertrain;
 import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
@@ -668,6 +669,21 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
             lines.add(Component.translatable("haloomnimotive.design.climb").copy().append(" ")
                     .append(Component.literal((int) Math.round(resolved.overcomingHeights()) + ""))
                     .append(Component.translatable("haloomnimotive.design.unit_block")));
+        }
+
+        // 爬坡极限: "爬坡极限 39°" - the steepest grade the tires can hold at all. This is tan(theta) = mu
+        // with mu the tire's `maximum lateral g`, so it is a property of the fitted tire and NOT a
+        // separately authored number (see GradePhysics). Classified when no tire defines grip, which is
+        // the same condition as the climb height above.
+        boolean hasGrip = resolved != null && resolved.equippedParts().values().stream()
+                .anyMatch(app -> app.maxLateralG() > 0);
+        if (resolved == null || !hasGrip) {
+            lines.add(Component.translatable("haloomnimotive.design.grade").copy().append(" ")
+                    .append(Component.translatable("haloomnimotive.design.speed_secret")));
+        } else {
+            lines.add(Component.translatable("haloomnimotive.design.grade").copy().append(" ")
+                    .append(Component.literal(
+                            (int) Math.round(GradePhysics.climbableGradeDeg(resolved.maxLateralG())) + "°")));
         }
         return lines;
     }

@@ -6,15 +6,19 @@ import com.cmhh.haloomnimotive.pack.model.AccelPhase;
 import com.cmhh.haloomnimotive.pack.model.AttachmentBinding;
 import com.cmhh.haloomnimotive.pack.model.AttachmentDef;
 import com.cmhh.haloomnimotive.pack.model.BaseVehicleData;
+import com.cmhh.haloomnimotive.pack.model.ChassisSoundSpec;
 import com.cmhh.haloomnimotive.pack.model.EngineCurve;
 import com.cmhh.haloomnimotive.pack.model.ExplosionDef;
 import com.cmhh.haloomnimotive.pack.model.Gearbox;
+import com.cmhh.haloomnimotive.pack.model.HitboxDef;
 import com.cmhh.haloomnimotive.pack.model.ObbDef;
+import com.cmhh.haloomnimotive.pack.model.EngineSoundSpec;
 import com.cmhh.haloomnimotive.pack.model.Powertrain;
 import com.cmhh.haloomnimotive.pack.model.TorqueNode;
 import com.cmhh.haloomnimotive.pack.model.TurboSpec;
 import com.cmhh.haloomnimotive.pack.model.PartAppearance;
 import com.cmhh.haloomnimotive.pack.model.PartRequirement;
+import com.cmhh.haloomnimotive.pack.model.PartSoundSpec;
 import com.cmhh.haloomnimotive.pack.model.ResolvedObb;
 import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
 import com.cmhh.haloomnimotive.pack.model.SeatDef;
@@ -22,6 +26,7 @@ import com.cmhh.haloomnimotive.pack.model.StabilityNode;
 import com.cmhh.haloomnimotive.pack.model.TurretTraverse;
 import com.cmhh.haloomnimotive.pack.model.TurretView;
 import com.cmhh.haloomnimotive.pack.model.WeaponDef;
+import com.cmhh.haloomnimotive.pack.model.WeaponSoundSpec;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -53,6 +58,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 
@@ -507,7 +513,16 @@ public final class PackManager {
                             wheelBones.put(be.getKey(), be.getValue().getAsString());
                         }
                     }
-                    String cover = def.has("appearance cover") ? def.get("appearance cover").getAsString() : null;
+                    // `appearance cover` accepts one bone name or an array of them (see boneNames): the
+                    // bones this slot shows as part of the BASE model - the cover/stub the part bolts onto
+                    // (a turret ring, a wheel well, a bumper mount). Authored as an array by the m274's
+                    // mini-turret slot, which covers both the launcher base and the turret shell.
+                    List<String> cover = boneNames(def, "appearance cover");
+                    // `appearance hide`: base-model bones this slot HIDES while a part is mounted. The
+                    // inverse of `appearance cover`, and the stronger of the two - it also overrides the
+                    // chassis `default appearance` (the m274 keeps its windshield glass by default and
+                    // drops it once the mini turret occupies that spot). See AttachmentDef.
+                    List<String> hide = boneNames(def, "appearance hide");
                     boolean visibility = def.has("visibility")
                             ? def.get("visibility").getAsBoolean()
                             : (bone != null || wheelBones != null);
@@ -520,7 +535,7 @@ public final class PackManager {
                     // Slot-level OBBs: the box used while a part of this tag is mounted (a part's own
                     // `obb` array overrides it - see resolve).
                     List<ObbDef> slotObbs = parseObbs(def, "obb");
-                    attachments.put(tag, new AttachmentDef(tag, bone, wheelBones, cover, visibility, incompatible, number, nonessential, index, slotObbs));
+                    attachments.put(tag, new AttachmentDef(tag, bone, wheelBones, cover, hide, visibility, incompatible, number, nonessential, index, slotObbs));
                 }
             }
             List<String> recipe = stringList(o, "recipe");
@@ -601,10 +616,15 @@ public final class PackManager {
                             physics, turningRadius, tankSize, engineEfficiency, lockTrigger, lockMax, attachments, defaultAppearance, recipe, seats,
                             // Chassis-body OBBs (the vehicle hull itself, not a slot's box).
                             parseObbs(o, "obb"),
+                            // The chassis's vanilla collision box ("hitbox"): width/height of the plain
+                            // axis-aligned box the game blocks and steps the vehicle with (see HitboxDef).
+                            parseHitbox(o),
                             // Blocks per model unit of the base geo (PART obbs anchor to bones through
                             // this; default matches the VehicleWheelEntity.MODEL_SCALE tuning).
                             o.has("model scale") ? Math.max(1.0e-6, o.get("model scale").getAsDouble())
-                                    : BaseVehicleData.DEFAULT_MODEL_SCALE));
+                                    : BaseVehicleData.DEFAULT_MODEL_SCALE,
+                            // Chassis one-shot audio (fall / crash / hurt / skid / brake).
+                            parseChassisSound(o, id)));
             if (prev != null) {
                 HaloOmniMotive.LOGGER.info("Base '{}' overridden by {}", id, source);
             }
@@ -622,6 +642,15 @@ public final class PackManager {
             ResourceLocation model = o.has("model") ? ResourceLocation.parse(o.get("model").getAsString()) : null;
             ResourceLocation texture = o.has("texture") ? ResourceLocation.parse(o.get("texture").getAsString()) : null;
             ResourceLocation animation = o.has("animation") ? ResourceLocation.parse(o.get("animation").getAsString()) : null;
+            // Optional engine audio block (`sound`), e.g.
+            //   "sound": { "file": "ns:sounds/appearance/v8", "volume": 0.7,
+            //              "idle": 0.1, "low": 0.4, "medium": 0.7, "high": 0.9, "redline": 1.1 }
+            // `file` is the loop folder, `volume` a master gain, and the five keys are where each loop sits
+            // in the rev range as a fraction of the redline. Resolved client-side (docs/engine-sound.md).
+            EngineSoundSpec sound = parseEngineSound(o, id);
+            // The same `sound` key on a NON-engine part is a one-shot spec instead (a wheel's tire audio,
+            // for instance), so the two are told apart by whether the block describes loop layers.
+            PartSoundSpec partSound = parsePartSound(o, id);
             List<String> bones = stringList(o, "bones");
             List<String> mirrorBones = stringList(o, "mirrorBones");
             String tag = o.has("tag") ? o.get("tag").getAsString() : null;
@@ -643,6 +672,9 @@ public final class PackManager {
             }
             String fuel = o.has("fuel") ? o.get("fuel").getAsString() : "";
             double maxFuelConsumption = o.has("max fuel consumption") ? o.get("max fuel consumption").getAsDouble() : 0.0;
+            // Cranking time in ticks before this engine runs (`startup time`). 0 / absent = starts instantly,
+            // which is what a part written before the field existed gets - so nothing changes for them.
+            int startupTicks = o.has("startup time") ? Math.max(0, o.get("startup time").getAsInt()) : 0;
             double turnRadiusMultiplier = o.has("turning radius multiplier") ? o.get("turning radius multiplier").getAsDouble() : 1.0;
             Double lockTrigger = null, lockMax = null;
             if (o.has("high-speed steering lock")) {
@@ -666,6 +698,18 @@ public final class PackManager {
             TurretView muzzle = parseTurretViewKey(o, "muzzle");
             // Optional gunner-HUD crosshair texture RL (drawn verbatim - a bad path shows the purple tile).
             ResourceLocation crosshair = o.has("crosshair") ? ResourceLocation.parse(o.get("crosshair").getAsString()) : null;
+            // Optional FIXED-centre reticle texture (`crosshair center dot`): the dot the gunner aims along,
+            // as opposed to `crosshair` which marks the predicted impact point. Per part, so a turret can
+            // bring its own sight picture; absent = the mod's generic dot (see HaloOmniMotiveClient).
+            // Parsed defensively (a malformed id loses only this field) like every other optional RL here.
+            ResourceLocation crosshairCenterDot = null;
+            if (o.has("crosshair center dot") && o.get("crosshair center dot").isJsonPrimitive()) {
+                try {
+                    crosshairCenterDot = ResourceLocation.parse(o.get("crosshair center dot").getAsString());
+                } catch (Exception e) {
+                    HaloOmniMotive.LOGGER.error("Part '{}': ignoring `crosshair center dot` - {}", id, e.getMessage());
+                }
+            }
             // Turret traverse (weapon parts): degrees/second + arc/elevation limits, see TurretTraverse.
             TurretTraverse traverse = parseTurretTraverse(o);
             // Modern drivetrain (docs/powertrain.md): at most one of these is present per part - an
@@ -680,14 +724,155 @@ public final class PackManager {
             Gearbox gearbox = parseGearbox(o, id);
             TurboSpec turbo = parseTurbo(o, id);
             PartAppearance app = new PartAppearance(partType, id, model, texture, animation,
-                    bones, mirrorBones, tag, mass, health, reliability, maxLateralG, overcomingHeights,
+                    bones, mirrorBones, tag, mass, health, reliability, sound, partSound, maxLateralG, overcomingHeights,
                     wheelRadius, phases, engine, gearbox, turbo,
-                    fuel, maxFuelConsumption, turnRadiusMultiplier, lockTrigger, lockMax, tankSize,
-                    stability, recipe, weapons, view, muzzle, crosshair, traverse, requirement, condition,
-                    incompatibleTags, parseObbs(o, "obb"));
+                    fuel, maxFuelConsumption, startupTicks, turnRadiusMultiplier, lockTrigger, lockMax, tankSize,
+                    stability, recipe, weapons, view, muzzle, crosshair, crosshairCenterDot, traverse,
+                    requirement, condition, incompatibleTags, parseObbs(o, "obb"));
             attachments.computeIfAbsent(partType, k -> new LinkedHashMap<>()).put(id, app);
         } catch (Exception e) {
             HaloOmniMotive.LOGGER.error("Failed to parse attachment file {}: {}", source, e.getMessage());
+        }
+    }
+
+    // An engine part's optional `sound` block -> EngineSoundSpec (docs/engine-sound.md). Null when absent.
+    // The block is:
+    //   "file"   - the loop folder inside the pack, e.g. "default_vehicle:sounds/appearance/v8"
+    //   "volume" - master gain for this engine (default 1.0 = the mixer's own tuning)
+    //   "idle" / "1" / "2" / ... / "redline" - OPTIONAL overrides for where each loop sits on the rev scale
+    //              (0 = the idle stop, 1 = the redline). Omit them and the loops are split EVENLY across the
+    //              range, which is the normal case - see EngineSoundSpec.
+    // A malformed block is logged and treated as "no audio" rather than failing the whole attachment, so
+    // bad audio data can never cost you the engine part itself.
+    private static EngineSoundSpec parseEngineSound(JsonObject o, String id) {
+        if (!o.has("sound") || !o.get("sound").isJsonObject()) {
+            return null;
+        }
+        JsonObject s = o.getAsJsonObject("sound");
+        if (!s.has("file")) {
+            HaloOmniMotive.LOGGER.error("Part '{}': `sound` block has no \"file\" - engine will be silent", id);
+            return null;
+        }
+        try {
+            ResourceLocation directory = ResourceLocation.parse(s.get("file").getAsString());
+            float volume = s.has("volume") ? s.get("volume").getAsFloat() : EngineSoundSpec.DEFAULT_VOLUME;
+            List<Float> knots = new ArrayList<>(EngineSoundSpec.layerCount());
+            for (int i = 0; i < EngineSoundSpec.layerCount(); i++) {
+                // Each slot reads its own key; null means "use the even split". `low`/`medium`/`high`/`max`
+                // are still accepted as aliases for slots 1..4 so engines authored against the older naming
+                // keep their positions.
+                Float knot = null;
+                for (String key : EngineSoundSpec.layerFileNames(i)) {
+                    if (s.has(key)) {
+                        knot = s.get(key).getAsFloat();
+                        break;
+                    }
+                    if (key.equals(EngineSoundSpec.primaryLayerName(i))) {
+                        break; // only the slot's own name and its legacy alias are consulted
+                    }
+                }
+                knots.add(knot);
+            }
+            return EngineSoundSpec.authored(directory, volume, knots);
+        } catch (Exception e) {
+            HaloOmniMotive.LOGGER.error("Part '{}': ignoring `sound` block - {}", id, e.getMessage());
+            return null;
+        }
+    }
+
+    // A chassis's optional `sound` block -> ChassisSoundSpec (docs/engine-sound.md). Never null: a chassis
+    // without audio gets ChassisSoundSpec.EMPTY so the callers never null-check.
+    //
+    //   "fall" / "crash" / "hurt" - a FOLDER each (one .ogg is picked at random from it)
+    //
+    // `hurt` ALSO accepts the older weighted form, a list of { "persent": <weight>, "file": <folder> }, so
+    // packs authored against it keep working. It is no longer the recommended shape: all three events are
+    // now one-shot-per-occurrence with a flat random pick, which a plain folder already gives. A weighted
+    // entry can still express "mostly this folder, occasionally that one" for `hurt` alone.
+    //
+    // Tire noise is NOT here (it lives on the wheel part, see parsePartSound).
+    //
+    // Every entry is optional, and a malformed one is skipped rather than failing the whole chassis: audio
+    // must never be able to break a vehicle definition.
+    private static ChassisSoundSpec parseChassisSound(JsonObject o, String id) {
+        if (!o.has("sound") || !o.get("sound").isJsonObject()) {
+            return ChassisSoundSpec.EMPTY;
+        }
+        JsonObject s = o.getAsJsonObject("sound");
+        try {
+            ResourceLocation fall = folder(s, "fall", id);
+            ResourceLocation crash = folder(s, "crash", id);
+            List<ChassisSoundSpec.WeightedSound> hurt = new ArrayList<>();
+            if (s.has("hurt") && s.get("hurt").isJsonArray()) {
+                for (JsonElement el : s.getAsJsonArray("hurt")) {
+                    if (!el.isJsonObject()) {
+                        continue;
+                    }
+                    JsonObject h = el.getAsJsonObject();
+                    if (!h.has("file")) {
+                        continue;
+                    }
+                    // "persent" is the pack's spelling; treat it as a relative weight (default 1 = always).
+                    double weight = h.has("persent") ? h.get("persent").getAsDouble() : 1.0;
+                    hurt.add(new ChassisSoundSpec.WeightedSound(weight,
+                            ResourceLocation.parse(h.get("file").getAsString())));
+                }
+            } else {
+                // Plain string (or absent): one folder, every file in it equally likely.
+                ResourceLocation plain = folder(s, "hurt", id);
+                if (plain != null) {
+                    hurt.add(new ChassisSoundSpec.WeightedSound(1.0, plain));
+                }
+            }
+            return new ChassisSoundSpec(fall, crash, List.copyOf(hurt));
+        } catch (Exception e) {
+            HaloOmniMotive.LOGGER.error("Base '{}': ignoring `sound` block - {}", id, e.getMessage());
+            return ChassisSoundSpec.EMPTY;
+        }
+    }
+
+    // One optional folder-valued key of the chassis `sound` block.
+    @Nullable
+    private static ResourceLocation folder(JsonObject sound, String key, String id) {
+        if (!sound.has(key)) {
+            return null;
+        }
+        try {
+            return ResourceLocation.parse(sound.get(key).getAsString());
+        } catch (Exception e) {
+            HaloOmniMotive.LOGGER.error("Base '{}': bad `sound.{}` - {}", id, key, e.getMessage());
+            return null;
+        }
+    }
+
+    // A non-engine part's `sound` block -> PartSoundSpec (docs/engine-sound.md). Returns null when the block
+    // is absent OR when it is really an ENGINE block (i.e. it declares rev-range loop knots), so the two uses
+    // of the same `sound` key never collide.
+    //
+    //   "file"   - the folder this part's one-shots draw from (a wheel's tire noise, say)
+    //   "volume" - gain for those one-shots (default 1.0)
+    private static PartSoundSpec parsePartSound(JsonObject o, String id) {
+        if (!o.has("sound") || !o.get("sound").isJsonObject()) {
+            return null;
+        }
+        JsonObject s = o.getAsJsonObject("sound");
+        // An engine block carries the loop-layer knots; it belongs to EngineSoundSpec, not here.
+        for (int i = 0; i < EngineSoundSpec.layerCount(); i++) {
+            if (s.has(EngineSoundSpec.knotKey(i))) {
+                return null;
+            }
+        }
+        try {
+            ResourceLocation file = s.has("file") ? ResourceLocation.parse(s.get("file").getAsString()) : null;
+            if (file == null) {
+                return null;
+            }
+            float volume = s.has("volume") ? s.get("volume").getAsFloat() : PartSoundSpec.DEFAULT_VOLUME;
+            return new PartSoundSpec(file,
+                    volume > 0.0F && Float.isFinite(volume) ? volume : PartSoundSpec.DEFAULT_VOLUME);
+        } catch (Exception e) {
+            HaloOmniMotive.LOGGER.error("Part '{}': ignoring `sound` block - {}", id, e.getMessage());
+            return null;
         }
     }
 
@@ -722,12 +907,122 @@ public final class PackManager {
             int reloadTimeTicks = w.has("reload time") ? Math.max(0, w.get("reload time").getAsInt()) : 0;
             int reloadAmount = w.has("reload amount") ? Math.max(1, w.get("reload amount").getAsInt()) : 1;
             String fireMode = w.has("fire mode") ? w.get("fire mode").getAsString() : "";
+            // Burst length for `fire mode: "rapid"` - how many rounds one trigger press fires. Clamped to
+            // at least 1 so a missing, zero or negative value degrades to a single round (the historical
+            // non-automatic behaviour) rather than a burst that never terminates. Ignored by other modes.
+            int rapidNumber = w.has("rapid number") ? Math.max(1, w.get("rapid number").getAsInt()) : 1;
             ExplosionDef explosion = parseExplosion(w);
+            WeaponSoundSpec weaponSound = parseWeaponSound(w);
             out.add(new WeaponDef(ammo, rpm, heatPerShot, heat, cooldownTicks, damage, initialSpeed,
                     spread, range, decayStart, lifeTicks, magazineType, magazineSize, reloadTimeTicks,
-                    reloadAmount, fireMode, explosion));
+                    reloadAmount, fireMode, rapidNumber, explosion, weaponSound));
         }
         return out;
+    }
+
+    // A chassis's `hitbox` array -> HitboxDef (the vanilla collision box, see HitboxDef):
+    //
+    //   "hitbox": [ { "height": 2.5, "size": 2.5 } ]
+    //
+    // `size` is the square footprint's side (x AND z, as vanilla mob boxes are square) and `height` the
+    // box's height, the bottom sitting at the entity's own Y. The FIRST valid entry wins: an entity has
+    // exactly one collision box, so extra entries cannot all apply - they are reported rather than
+    // silently half-applied. Absent / empty / wholly malformed input falls back to HitboxDef.DEFAULT,
+    // which is the box the entity was hardcoded to before this field existed, so existing packs (and the
+    // m274, should it author nothing) keep their old collision behaviour.
+    private static HitboxDef parseHitbox(JsonObject o) {
+        if (!o.has("hitbox") || !o.get("hitbox").isJsonArray()) {
+            return HitboxDef.DEFAULT;
+        }
+        JsonArray arr = o.getAsJsonArray("hitbox");
+        String id = o.has("id") ? o.get("id").getAsString() : "?";
+        HitboxDef found = null;
+        int ignored = 0;
+        for (JsonElement el : arr) {
+            if (!el.isJsonObject()) {
+                continue;
+            }
+            JsonObject b = el.getAsJsonObject();
+            if (!b.has("size") || !b.has("height")) {
+                HaloOmniMotive.LOGGER.warn("Chassis '{}': ignoring malformed hitbox entry (needs size + height)", id);
+                continue;
+            }
+            float size = b.get("size").getAsFloat();
+            float height = b.get("height").getAsFloat();
+            if (!Float.isFinite(size) || !Float.isFinite(height)
+                    || size < HitboxDef.MIN_SIZE || height < HitboxDef.MIN_SIZE) {
+                HaloOmniMotive.LOGGER.warn("Chassis '{}': ignoring hitbox entry with non-positive size/height", id);
+                continue;
+            }
+            // Clamped, not rejected: a pack asking for an absurd box still gets a usable vehicle, and
+            // 4.0 is where vanilla stops resolving an entity that grew into terrain (see HitboxDef).
+            if (size > HitboxDef.MAX_SIZE || height > HitboxDef.MAX_SIZE) {
+                HaloOmniMotive.LOGGER.warn("Chassis '{}': clamping hitbox {}x{} to the {} block limit",
+                        id, size, height, HitboxDef.MAX_SIZE);
+                size = Math.min(size, HitboxDef.MAX_SIZE);
+                height = Math.min(height, HitboxDef.MAX_SIZE);
+            }
+            if (found == null) {
+                found = new HitboxDef(size, height);
+            } else {
+                ignored++;
+            }
+        }
+        if (ignored > 0) {
+            HaloOmniMotive.LOGGER.warn(
+                    "Chassis '{}': {} extra hitbox entries ignored - a vehicle has ONE vanilla collision box",
+                    id, ignored);
+        }
+        return found == null ? HitboxDef.DEFAULT : found;
+    }
+
+    // One `weapon` entry's optional `sound` block -> WeaponSoundSpec. Never null: a weapon without audio gets
+    // WeaponSoundSpec.EMPTY so the callers never null-check.
+    //
+    //   "sound": { "fire": "<folder or file>", "hit": "<folder>", "super_hit": "<folder>",
+    //              "kill": "<folder>", "volume": 1 }
+    //
+    // Every key is a FOLDER (one .ogg is picked at random per event); `fire` may also name a single FILE. Each
+    // key is optional and independent - a weapon can author only a shot, only an impact, or any mix - so a
+    // missing key is simply null, not an error. A malformed block is skipped rather than failing the weapon:
+    // audio must never be able to break a gun definition.
+    private static WeaponSoundSpec parseWeaponSound(JsonObject w) {
+        if (!w.has("sound") || !w.get("sound").isJsonObject()) {
+            return WeaponSoundSpec.EMPTY;
+        }
+        JsonObject s = w.getAsJsonObject("sound");
+        try {
+            float volume = s.has("volume") ? s.get("volume").getAsFloat() : WeaponSoundSpec.DEFAULT_VOLUME;
+            if (volume <= 0.0F || !Float.isFinite(volume)) {
+                volume = WeaponSoundSpec.DEFAULT_VOLUME;
+            }
+            return new WeaponSoundSpec(
+                    soundFolder(s, "fire"),
+                    soundFolder(s, "hit"),
+                    soundFolder(s, "super_hit"),
+                    soundFolder(s, "kill"),
+                    volume);
+        } catch (Exception e) {
+            HaloOmniMotive.LOGGER.error("Weapon '{}': ignoring `sound` block - {}",
+                    w.has("ammo") ? w.get("ammo").getAsString() : "?", e.getMessage());
+            return WeaponSoundSpec.EMPTY;
+        }
+    }
+
+    // One sound key of a `sound` block -> the pack identifier it names, or null when the key is absent.
+    // Parsed per key rather than as a whole block so that ONE bad identifier loses only its own event instead
+    // of silently silencing the gun's shot as well.
+    @Nullable
+    private static ResourceLocation soundFolder(JsonObject s, String key) {
+        if (!s.has(key) || !s.get(key).isJsonPrimitive()) {
+            return null;
+        }
+        try {
+            return ResourceLocation.parse(s.get(key).getAsString());
+        } catch (Exception e) {
+            HaloOmniMotive.LOGGER.error("Weapon sound '{}': ignoring - {}", key, e.getMessage());
+            return null;
+        }
     }
 
     // A part's optional `requirement` object -> PartRequirement: {"attachment tag": <tag>,
@@ -1187,6 +1482,37 @@ public final class PackManager {
         return null;
     }
 
+    // A key that names ONE bone as a bare string, or several as an array. Accepting both is what keeps the
+    // catalog readable: the common case (a slot covers exactly one base bone) is a plain string, and a slot
+    // that needs several switches to an array without the single form ever being a trap. Any other shape
+    // (number, object, absent) yields an empty list, so a typo degrades to "nothing named" rather than
+    // throwing inside a chassis parse. Empty/blank names are dropped: `"appearance cover": ""` is the
+    // documented way to say "this slot covers nothing", and a bone is never named "".
+    private static List<String> boneNames(JsonObject o, String key) {
+        List<String> out = new ArrayList<>();
+        if (!o.has(key)) {
+            return out;
+        }
+        JsonElement el = o.get(key);
+        if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isString()) {
+            addBoneName(out, el.getAsString());
+        } else if (el.isJsonArray()) {
+            for (JsonElement item : el.getAsJsonArray()) {
+                if (item.isJsonPrimitive() && item.getAsJsonPrimitive().isString()) {
+                    addBoneName(out, item.getAsString());
+                }
+            }
+        }
+        return out;
+    }
+
+    private static void addBoneName(List<String> out, String name) {
+        String trimmed = name.trim();
+        if (!trimmed.isEmpty()) {
+            out.add(trimmed);
+        }
+    }
+
     private static List<String> stringList(JsonObject o, String key) {
         List<String> out = new ArrayList<>();
         if (o.has(key)) {
@@ -1412,11 +1738,15 @@ public final class PackManager {
         }
         Map<String, PartAppearance> equipped = new LinkedHashMap<>();
         Map<String, AttachmentBinding> bindings = new LinkedHashMap<>();
+        // Base-model bones hidden by the equipped slots (see the "appearance hide" gather below).
+        // Insertion-ordered + de-duplicated, so the resolved list is stable for logging and comparison.
+        Set<String> hiddenBones = new LinkedHashSet<>();
         double mass = base.mass();
         double health = base.health();
         double reliability = base.reliability();
         double tankSize = base.tankSize();
         double maxLateralG = 0.0, overcomingHeights = 0.0, maxFuelConsumption = 0.0;
+        int startupTicks = 0;
         double wheelRadius = 0.0; // from the wheel part; 0 = none declared (Powertrain falls back)
         double turnRadiusMultiplier = 1.0;
         List<AccelPhase> phases = List.of();
@@ -1473,6 +1803,12 @@ public final class PackManager {
             {
                 equipped.put(e.getKey(), app);
                 bindings.put(e.getKey(), buildBinding(app, def));
+                // Base-model bones hidden by an occupied slot ("appearance hide"): gathered as the slots
+                // are walked, since the render pass needs the union - a chassis with two mini-turret-like
+                // slots should hide both windshields, not whichever slot happened to be parsed last.
+                if (def != null && !def.appearanceHide().isEmpty()) {
+                    hiddenBones.addAll(def.appearanceHide());
+                }
                 // Mass of a counted part (e.g. wheels) is per-unit x the chassis attachment's number.
                 mass += app.mass() * (def == null ? 1 : def.number());
                 health += app.health();
@@ -1487,6 +1823,9 @@ public final class PackManager {
                 if (app.wheelRadius() > 0) {
                     wheelRadius = app.wheelRadius();
                 }
+                // MAXIMUM, not sum: two engines must not start faster than the slower one alone, and a
+                // non-engine part contributes 0 so it can never shorten the crank.
+                startupTicks = Math.max(startupTicks, app.startupTicks());
                 if (!app.accelerationPhases().isEmpty()) {
                     phases = app.accelerationPhases();
                 }
@@ -1612,8 +1951,8 @@ public final class PackManager {
         }
         return new ResolvedVehicle(base, equipped, bindings, mass, health, reliability, tankSize,
                 maxLateralG, overcomingHeights, wheelRadius, phases, fuel, maxFuelConsumption,
-                turnRadiusMultiplier, lockTriggerRatio, lockMaxRatio, stability, maxSpeed, hasPhysics,
-                powertrain, List.copyOf(obbs));
+                startupTicks, turnRadiusMultiplier, lockTriggerRatio, lockMaxRatio, stability, maxSpeed, hasPhysics,
+                powertrain, List.copyOf(obbs), base.hitbox(), List.copyOf(hiddenBones), base.sound());
     }
 
     // A new part (tag T, def D) conflicts if any already-equipped part's tag is in D.incompatible,
@@ -1681,6 +2020,8 @@ public final class PackManager {
     }
 
     private static AttachmentBinding buildBinding(PartAppearance app, AttachmentDef def) {
+        List<String> cover = def == null ? List.of() : def.appearanceCover();
+        List<String> hide = def == null ? List.of() : def.appearanceHide();
         if (def != null) {
             if (def.wheelBones() != null) {
                 List<String> bones = def.wheelBones().values().stream()
@@ -1688,15 +2029,20 @@ public final class PackManager {
                 List<String> mirror = def.wheelBones().entrySet().stream()
                         .filter(e -> e.getKey().startsWith("left") && !e.getValue().isEmpty())
                         .map(Map.Entry::getValue).distinct().toList();
-                return new AttachmentBinding(bones, mirror, def.wheelBones(), def.visibility(), def.appearanceCover());
+                return new AttachmentBinding(bones, mirror, def.wheelBones(), def.visibility(), cover, hide);
             }
+            // A slot with a named mount bone renders the part model there.
             if (def.bone() != null && !def.bone().isEmpty()) {
-                return new AttachmentBinding(List.of(def.bone()), List.of(), null, def.visibility(), def.appearanceCover());
+                return new AttachmentBinding(List.of(def.bone()), List.of(), null, def.visibility(), cover, hide);
             }
         }
-        // No bone for this tag in the catalog (or no catalog entry): fall back to the part's own bones.
+        // No mount bone for this tag in the catalog. The part may still bring its own bones (a part with a
+        // model but no catalog entry), and the cover/hide lists STILL apply - they name BASE-model bones, so
+        // they are the chassis's business, not the part's. That case is not exotic: a slot whose whole
+        // appearance IS the base model (the m274's mini turret, whose part has no model at all and whose
+        // `appearance cover` names the turret shell to show) has no mount bone by definition, and losing the
+        // cover here would leave the slot with nothing to render and nothing hidden.
         boolean visible = def == null || def.visibility();
-        String cover = def == null ? null : def.appearanceCover();
-        return new AttachmentBinding(app.bones(), app.mirrorBones(), null, visible, cover);
+        return new AttachmentBinding(app.bones(), app.mirrorBones(), null, visible, cover, hide);
     }
 }

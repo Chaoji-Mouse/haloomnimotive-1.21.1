@@ -4,6 +4,11 @@
   "mass": 200,
   "health": 0,
   "reliability": -0.2,
+  "startup time": 20,
+  "sound": {
+    "file": "default_vehicle:sounds/appearance/l6",
+    "volume": 0.7
+  },
   "acceleration phase": [
     {"speed":0,"acceleration":6.0},
     {"speed":160,"acceleration":0}

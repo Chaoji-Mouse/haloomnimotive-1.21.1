@@ -92,11 +92,18 @@ public class VehicleWheelModel extends GeoModel<VehicleWheelEntity> {
     // (docs/m12datasample.md): those bones are hidden until an equipped part binds to them (wheels
     // appear once a wheel part is picked, the bumpers once a bumper part is picked, ...). Chassis
     // without a "default appearance" field keep the old behaviour (all bones show).
+    //
+    // The exceptions are the two per-slot base-bone lists ("appearance cover" and "appearance hide"):
+    // a slot that is OCCUPIED shows its cover bones and hides its hide bones. `hide` wins over `cover`
+    // and over `default appearance` alike, which is what makes it useful for a bone the chassis shows by
+    // default - the m274's windshield `glass` is part of its normal look and is dropped once the mini
+    // turret takes that spot.
     private void applyDefaultAppearance(VehicleWheelEntity animatable) {
         try {
             ResolvedVehicle v = animatable.getResolvedVehicle();
             List<String> defaultAppearance = v == null ? null : v.base().defaultAppearance();
-            if (defaultAppearance == null) {
+            List<String> hiddenBones = v == null ? List.of() : v.hiddenBones();
+            if (defaultAppearance == null && hiddenBones.isEmpty()) {
                 return;
             }
             Set<String> boundBones = new HashSet<>();
@@ -104,9 +111,7 @@ public class VehicleWheelModel extends GeoModel<VehicleWheelEntity> {
                 if (b.bones() != null) {
                     boundBones.addAll(b.bones());
                 }
-                if (b.appearanceCover() != null && !b.appearanceCover().isEmpty()) {
-                    boundBones.add(b.appearanceCover());
-                }
+                boundBones.addAll(b.appearanceCover());
             }
             ResourceLocation modelLoc = animatable.getModelLocation();
             // Read the baked model from the cache directly - GeoModel.getBakedModel would call
@@ -116,11 +121,11 @@ public class VehicleWheelModel extends GeoModel<VehicleWheelEntity> {
             if (baked == null) {
                 return;
             }
-            // Recurse the whole bone tree (the bones are nested via `parent`, with `root` as the only
-            // top-level bone). Each bone decides its own cubes independently; a container bone must not
-            // hide its children, or setHidden's childrenHidden side-effect would blank the whole model.
+            // Walk the whole bone tree (the bones are nested via `parent`, with a single `root` on top), and
+            // let each bone decide - see applyAppearanceToBone for the four-case rule and why a verdict has
+            // to carry down the subtree.
             for (GeoBone bone : baked.topLevelBones()) {
-                applyAppearanceToBone(bone, defaultAppearance, boundBones, false);
+                applyAppearanceToBone(bone, defaultAppearance, boundBones, hiddenBones, false, false);
             }
         } catch (Exception e) {
             // Never let the appearance pass break rendering - fall back to showing all bones.
@@ -128,16 +133,45 @@ public class VehicleWheelModel extends GeoModel<VehicleWheelEntity> {
         }
     }
 
-    // A bone is shown if it is in the default appearance / bound by an equipped part, OR its parent is
-    // shown (e.g. the extra_gas mount's children bone/bone11/bone12 are the tank geometry and must show
-    // with it). Descendants of a shown bone therefore show too.
+    // Walk the bone tree and decide, per bone, whether it is drawn. The verdict, in this order:
+    //
+    //   1. `appearance hide` hides the bone (and its subtree), even inside a shown subtree - the data says
+    //      so explicitly, so it outranks everything else;
+    //   2. a bone inside a HIDDEN subtree is hidden (a hidden bone takes its whole subtree with it, which is
+    //      what makes hiding a container meaningful);
+    //   3. a bone inside a SHOWN subtree is shown (a shown bone carries its whole subtree - a mount and its
+    //      child geometry are one appearance piece);
+    //   4. otherwise the bone is shown if the chassis `default appearance` or an equipped part's binding /
+    //      `appearance cover` names it, and hidden if nothing names it.
+    //
+    // Cases 2 and 3 are what make a cover recursive, and they are the point: an appearance PIECE is its
+    // geometry wherever the modeller parked it, which is routinely several levels below the named bone - the
+    // m274's own tires are wheelL*Turn -> bone2..bone17 and its barrel is `turret` -> `barrel`. Letting each
+    // bone decide only for ITSELF (the previous behaviour) renders the carrier bone and none of the piece,
+    // because every bone below it is named by nothing and so came out hidden.
+    //
+    // `setChildrenHidden(false)` is mandatory at every visited bone: GeckoLib's setHidden(x) also calls
+    // setChildrenHidden(x), so without it a container bone's own verdict would blank everything under it and
+    // the walk below would have nothing to say.
     private void applyAppearanceToBone(GeoBone bone, List<String> defaultAppearance, Set<String> boundBones,
-                                       boolean parentShown) {
-        boolean selfShown = parentShown || defaultAppearance.contains(bone.getName()) || boundBones.contains(bone.getName());
-        bone.setHidden(!selfShown);
-        bone.setChildrenHidden(false); // children decide on their own (via parentShown recursion)
+                                       List<String> hiddenBones, boolean parentShown, boolean parentHidden) {
+        boolean shown;
+        if (hiddenBones.contains(bone.getName())) {
+            shown = false;
+        } else if (parentHidden) {
+            shown = false;
+        } else if (parentShown) {
+            shown = true;
+        } else {
+            // A `null` default appearance means "show everything" - the pre-existing behaviour for a chassis
+            // that authors no such list.
+            shown = defaultAppearance == null
+                    || defaultAppearance.contains(bone.getName()) || boundBones.contains(bone.getName());
+        }
+        bone.setHidden(!shown);
+        bone.setChildrenHidden(false); // each child decides for itself, via this same walk
         for (GeoBone child : bone.getChildBones()) {
-            applyAppearanceToBone(child, defaultAppearance, boundBones, selfShown);
+            applyAppearanceToBone(child, defaultAppearance, boundBones, hiddenBones, shown, !shown);
         }
     }
 

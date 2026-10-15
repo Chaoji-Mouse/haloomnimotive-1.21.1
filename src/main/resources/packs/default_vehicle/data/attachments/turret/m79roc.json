@@ -4,6 +4,7 @@
   "model": "default_vehicle:geo/appearance/turret_roc.json",
   "texture": "default_vehicle:textures/appearance/turret_roc.png",
   "crosshair": "default_vehicle:textures/hud/crosshair_roc.png",
+  "crosshair center dot": "default_vehicle:textures/hud/center_dot1.png",
   "animation": "default_vehicle:animations/turret_roc.animation.json",
   "mass": 100,
   "health": 20,
@@ -38,6 +39,13 @@
         "damage": 40,
         "knockback": 1,
         "destroy blocks": true
+      },
+      "sound": {
+        "fire": "default_vehicle:sounds/appearance/weapon/roc_fire",
+        "hit": "default_vehicle:sounds/appearance/weapon/hit",
+        "super_hit": "default_vehicle:sounds/appearance/weapon/super_hit",
+        "kill": "default_vehicle:sounds/appearance/weapon/kill",
+        "volume": 1
       }
     },
     {

@@ -21,7 +21,17 @@
   # 所以**半径越大 = 齿比越"高"** → 极速更高、加速更肉，反之亦然。换轮胎因此真的会改变极速。
   # 它属于轮胎而不是变速箱，因为这就是轮胎的物理属性。不填则回退到 0.35。
   # 同一组齿比下，半径 0.34 → 0.36 大约带来 ±6% 的极速差。
-  "wheel radius":0.35
+  "wheel radius":0.35,
+  # 【可选】轮胎音效（"sound"）：**打滑**声，只有一个 "file" 和一个 "volume"。
+  # 打滑声在**进入打滑的那一 tick 响一次**（开始甩尾或开始贴墙滑行，车速 ≥ 5 m/s），
+  # **持续期间不再重复**，要等打滑结束、再次进入时才再响。
+  # 系统枚举该目录里的 .ogg **随机挑一个**，所以加变化只需多丢文件。目录不存在/为空 = 没有胎响。
+  # 每个轮胎可以有自己的 file，因此**换轮胎就换胎响**自然成立。
+  # 撞击与摔落声不在这里，它们在**底盘**的 sound 块（见 docs/m12datasample.md）。
+  "sound": {
+    "file": "default_vehicle:sounds/appearance/break",
+    "volume": 1
+  }
 
 }
 
@@ -33,6 +43,28 @@
   "health": 10,
   # 如同底盘文档中提到的，数值可以为负，最终进行计算
   "reliability": -0.1,
+  # 【可选】引擎声音块（**仅引擎配件**）。`file` 指向包内标准声音路径 `assets/<ns>/sounds/<目录>/`。
+  # 该目录下放：
+  #   idle.ogg          怠速（发动机静止时的声音），占转速轴最底端
+  #   1.ogg 2.ogg ...   运转层，从怠速到红线**自动等分**（几个文件就分几段）
+  #   redline.ogg       红线，占转速轴最顶端
+  #   *_i.ogg           【可选】**不踩油门**的版本，与同名文件成对（idle_i / 1_i / ... / redline_i）
+  #                     同一层的两版共享同一层位，按油门做等功率交叉淡化（松油门平滑过渡）
+  #   start.ogg         【可选】玩家坐上**驾驶位**时的点火一次性音效（带淡出）
+  #   shift.ogg         【可选】换挡时一次性播放的机械音
+  # 引擎**只在驾驶位有玩家时运转**：无人时循环层全部停止；上车会播一次 start.ogg 并开始运转。
+  # 换挡期间（shiftTimer > 0）视为**不踩油门**，因为换挡是完全断油。
+  # 缺哪层就少哪层（其余层自动重新归一化，不会静音），所以采样没做完也能先接上。
+  # 不需要 sounds.json，也不需要把音频复制到模组命名空间——详见 docs/engine-sound.md。不写 = 该引擎无声。
+  "sound": {
+    "file": "default_vehicle:sounds/appearance/v8",
+    # "volume": 本引擎的总增益（默认 1.0）。用来平衡不同引擎的响度，不改混音器自身调音。
+    "volume": 0.7
+    # 还可以手写**层位**覆盖自动平分（键名与文件名一致：idle / 1 / 2 / ... / redline，
+    # 旧名 low / medium / high / max 也认）。层位是「怠速到红线的比例」：怠速 = 0，红线 = 1。
+    # 一般不用写——不写就是均分。层位允许 >1 或 <0。
+    # "1": 0.09, "2": 0.18, ...
+  },
   # 【旧】为了区分不同引擎将引擎的加速度按速度段进行区分，速度节点间线性变化，注意若要限制引擎极速需要将极速加速度写为0,若速度段最后速度不为0则在设计台处显示极速机密
   # 这套"速度→加速度"曲线是**回退路径**：只有引擎+变速箱同时装备时才会走下面的 "engine" 扭矩模型，
   # 否则（没装变速箱、或引擎没写 "engine" 块）整个载具仍然按这条曲线跑，与旧版本逐 tick 一致。
@@ -67,8 +99,12 @@
   # 这里是指载具燃料类型，预计支持"gasoline""diesel""Electricity",一个引擎只能支持一种燃料
   "fuel":"gasoline",
   # 这里是指最大燃料消耗，从速度0到上文速度段最大速度点线性增长到最大，对于液体燃料来说单位是mb/tick
-  "max fuel consumption":0.017
-
+  "max fuel consumption":0.017,
+  # 启动时间，单位 tick（20 tick = 1 秒）。缺省 / 0 = 上车即运转（旧行为）。
+  # 这段时间内引擎**不工作**（推力 0、转速 0、涡轮 0）且**循环音不出声**，
+  # 只有引擎音频目录里的 start.ogg（点火声）在响——它就是启动马达的声音。
+  # 多个引擎配件时取**最大值**，所以加装第二个引擎不会让车启动得更快。
+  "startup time":40
 
 }
 
@@ -97,7 +133,9 @@
     # 绝对值越大倒挡越慢：按 -4.8 左右大致落在 30 km/h 上下。
     # 倒挡没有自动换挡，它是固定挡，不进挡位表。
     "reverse ratio": -5.39,
-    # "shift time": 换挡耗时（**tick**）。这期间推力降到 35%（不是 0，全断油会让 0-100 慢掉近 1 秒）。
+    # "shift time": 换挡耗时（**tick**）。这期间推力**降到 0**——完全断油，车在这几 tick 里只靠惯性滑行
+    # （真实的"换挡动力中断"；见 docs/powertrain.md §2.3）。所以这个值是**纯损失**：写 4 就白丢 4 tick 的加速。
+    # 想减少损失就把换挡做**快**（现代双离合方向），而不是靠保留部分推力。
     # 「只写一个齿比」= **单速箱**（电动车用）：自动挡逻辑照旧但永远换不出去，挡位只剩 R/N/D 三种，
     # 此时 "shift time" 无意义。单速箱要同时兼顾起步与极速，所以配它的引擎红线必须够高（见 trans_ele）。
     # 挡数越多越值得把换挡做快（现代双离合方向），否则换挡损失会吃掉多挡带来的收益。
@@ -265,11 +303,21 @@
 {
   "id": "m41hmg",
   # tag对应底盘"attachments"里的炮塔挂点标签，炮塔挂点的"index"决定它占用哪个炮手座（座位里的"turret index"）
+  # 该标签的槽位还可以用 "appearance cover"（显示底盘哪些骨骼；**一个名字或一个数组**）与
+  # "appearance hide"（装上本配件时**隐藏**底盘哪些骨骼，优先于 cover 与 "default appearance"）来改外观，
+  # 详见 docs/m12datasample.md。两者的骨骼都指**底盘模型**自己的骨骼：像 xm250grn 这样整块外观都由底盘
+  # 骨骼提供的配件（model 为空、槽位无 "bone"、"visibility":false），就是靠 "appearance cover" 显形的。
   "tag": "vertical turret",
   "model": "default_vehicle:geo/appearance/turret_hmg.json",
   "texture": "default_vehicle:textures/appearance/turret_hmg.png",
   # "crosshair"是炮手HUD上投影准心用的贴图（画在预测弹着点上）；不填则不画，路径错误会显示紫黑格
   "crosshair": "default_vehicle:textures/hud/crosshair_hmg.png",
+  # "crosshair center dot"是**屏幕正中那个固定准心点**的贴图——它标的是炮手**正在瞄的方向**（第三人称也有），
+  # 与上面的 "crosshair"（标**弹着点**）是两件事，两者可以各自单独填、也可以都填或都不填。
+  # 不填 → 用模组自带的通用点（`haloomnimotive:textures/hud/center_dot.png`），所以老配件外观不变。
+  # 尺寸按 16x16 画（固定准心点就一个小点，故各配件统一；投影准心才是按原图大小画的）。
+  # ⚠️ 贴图走**包资产**：文件要放在 `<pack>/assets/<命名空间>/textures/hud/` 下，路径要带 `textures/` 与 `.png`。
+  "crosshair center dot": "default_vehicle:textures/hud/center_dot1.png",
   "mass": 100,
   "health": 20,
   "reliability": -0.1,
@@ -287,7 +335,11 @@
   "pitchlimits": [-30, 60],
 
   # "view"是炮手相机机位（相对炮塔原点，即底盘炮塔挂点骨骼的pivot）；"first-person offset"用于第一人称，
-  # "third-person offset"用于第三人称环绕机位
+  # "third-person offset"用于第三人称环绕机位。
+  # ⚠️ "view" 是**可选的覆盖**：**不写 view（或写了但缺对应的 offset）＝不覆盖视角，用该座自己的视角**
+  #    （座位 JSON 里的 "advanced first-person offset" / "advanced third-person offset"，见
+  #    docs/m12datasample.md）。两个 offset 各自独立判断，所以"只写第一人称、第三人称沿用座位"也是合法的。
+  #    例：xm250grn 没有 "view" → 炮手就用座位原本的机位（司机兼炮手时就是驾驶座视角）。
   "view": {
     "first-person offset": {
       "position": [0, 2, 1.2],
@@ -342,9 +394,18 @@
       # 想拉开"打一轮、歇一下"的节奏就调大 "reload time" 或调小 "magazine size"。
       # 载具造出来时弹匣是满的；创造模式同样扣弹匣、同样装填，只是弹药凭空来，方便测试；
       # 无人操作时无从扣弹，装填暂停等待
-      # "fire mode": "automatic" 按住扳机持续射击；其它值（"single" / "semi"）为单发，
-      # 一次扳机只出一发，必须松手再按才能打下一发；缺省等同于 automatic
+      # "fire mode" 决定"扳机怎么变成子弹"，三选一：
+      #   "automatic"（缺省）按住扳机持续射击，射速由 "rpm" 决定；
+      #   "single" / "semi" 一次扳机只出一发，必须松手再按才能打下一发；
+      #   "rapid" **点射**：一次扳机按 "rapid number" 发一轮齐射（按 "rpm" 的间隔连打），打完就停，
+      #           扳机按住不放也不会继续；**必须松手再按**才开始下一轮。
+      #   ⚠️ "rapid" 的"一轮"是**按一下扳机就承诺打完的**：中途松手不会打断这一轮（按下去的那一下就
+      #      已经决定打完），但弹药打空或过热会**当场**结束这一轮（不会卡在"半轮"里等装填）。
+      #   ⚠️ "rapid number" 只对 "rapid" 有意义；不写或 ≤0 都按 **1** 发处理（等同 "single"），
+      #      所以旧数据里没有这个键也不会有行为变化。
       "fire mode": "automatic",
+      # "rapid number": "fire mode":"rapid" 时一轮齐射的发数（例：2 = 一次扳机两连发）。只用 "rapid" 读它
+      "rapid number": 2,
       # "life": 弹丸存活秒数
       "life": 1,
       # "explosion"（可选）: 弹丸命中时额外产生一次爆炸，不写则只有动能直击

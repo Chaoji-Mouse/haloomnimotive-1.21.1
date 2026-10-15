@@ -11,8 +11,16 @@
   "turning radius": 8,
   "tank size": 1000,
   "engine efficiency":1,
+  "sound": {
+    "fall":  "default_vehicle:sounds/appearance/fall",
+    "crash": "default_vehicle:sounds/appearance/crash",
+    "hurt":  "default_vehicle:sounds/appearance/hit"
+  },
   "obb":[
     {"position":[0,1.25,0],"size":[3.0,2.5,5.0]}
+  ],
+  "hitbox":[
+    {"height":2,"size":2.5}
   ],
   "attachments": {
     "medium wheel":{
