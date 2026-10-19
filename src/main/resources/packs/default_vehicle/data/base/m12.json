@@ -190,6 +190,51 @@
         "extra seats"
       ]
     }
+  ],
+  "light_bloom":[
+    {
+      "bone":["light1","light2","light3","light4","light5","light6"],
+      "size":1.5,
+      "texture":"default_vehicle:textures/bloom/white_bloom.png",
+      "pitch angle range":90,
+      "yaw angle range":90,
+      "line direction":0,
+      "line pitch":0,
+      "distance":64,
+      "condition":{
+        "driving":true,
+        "breaking":true,
+        "reversing":true,
+        "turning left":true,
+        "turning right":true
+      }
+    },
+    {
+      "bone":["light7","light8","light9"],
+      "size":1.5,
+      "texture":"default_vehicle:textures/bloom/red_bloom.png",
+      "pitch angle range":90,
+      "yaw angle range":90,
+      "line direction":180,
+      "line pitch":0,
+      "distance":64,
+      "condition":{
+        "breaking":true
+      }
+    },
+    {
+      "bone":["light10","light11"],
+      "size":1.5,
+      "texture":"default_vehicle:textures/bloom/white_bloom.png",
+      "pitch angle range":90,
+      "yaw angle range":90,
+      "line direction":180,
+      "line pitch":0,
+      "distance":64,
+      "condition":{
+        "reversing":true
+      }
+    }
   ]
   
 }

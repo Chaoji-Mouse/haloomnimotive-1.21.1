@@ -5295,3 +5295,62 @@ Vec3 request = clampToTurretArc(vehicle, seat.turretIndex(), GunnerCrosshair.aim
 现在回到**炮塔自身方向**这条唯一自洽的线：炮塔按 `yawspeed/pitchspeed` 在 `yawlimits/pitchlimits` 内跟随，弹道沿炮塔方向，准心标记该方向的落点。
 
 **教训**：当"唯一驱动某个执行器的输入"取自一个**可以任意远离该执行器能力范围**的信号（自由视角 vs ±15° 炮塔行程）时，执行器必然表现为"失控"。这类信号必须在**发送前**按执行器能力钳制，而不是靠接收端钳制输出。
+
+---
+
+### 2026-10-19 — 功能：手刹（按住空格）
+
+**需求（用户）**：按住空格时切断载具动力、引擎空转，并强制车辆进入打滑状态。
+
+**实现**：
+- **输入**：复用驾驶者的原版 `jumping`（默认空格）。`LocalPlayer` 每 tick 把 `input.jumping` 写进该字段，服务端经 `ServerboundPlayerInputPacket` → `ServerPlayer.setPlayerInput` 收到同一位，因此客户端预测与服务端权威读的是同一个已同步输入，**不新增网络包**。新增 `LivingEntityJumpingAccessor`（Mixin `@Accessor("jumping")`）读取 protected 字段。
+- **动力切断**：`updateLongitudinal` 顶部新增手刹分支，先于 W/S/倒挡返回；W 不推进、S 不挂倒挡，`wheelSpin=false`，按 `handbrakeAccel()`（0.55 × `brakeAccel()`）抱死后轮减速。
+- **引擎怠速**：`updateEngineSpeed(grounded, throttle, handbrake)` 新增第三态，手刹时目标 `idleRpm()`，与车速/油门无关，松手按 `displayEase` 回到当前挡位转速；`throttleLevel=0`，音效进入松油门。
+- **强制打滑**：`updateSlipAndDrift` 用 `handbrakeHolding`（车速 > 0.5 m/s 且非倒挡）无条件进入 `drifting` 并禁止按住期间退出；`updateLateral` 手刹时侧向衰减 ×0.35 保留滑动；`spawnTireSmoke` 在直线抱死时把每轮烟量下限抬到 2。
+- **重新接管**：`syncPhysicsFromServer` 重置手刹状态，避免重新上车时带着旧预测。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。**未做游戏内试驾**；手感参数 `HANDBRAKE_BRAKE_RATIO` / `HANDBRAKE_LATERAL_GRIP` 在 `VehicleWheelEntity` 类顶，可直接调。
+
+**文档**：`new-physics.md` 新增 §9；`powertrain.md` §1.3 的"接地两态"改为三态；`overview.md` / `GUIDE.md` 同步操作说明。
+
+---
+
+### 2026-10-19 — 功能：m12 车灯屏幕辉光（light_bloom）
+
+**需求（用户）**：应用 m12 的 `light_bloom`；参考火箭/榴弹的屏幕辉光贴图，把贴图画在**屏幕**上而不是世界里；贴图大小按玩家距离与角度从 0 到最大值变化。
+
+**数据字段**（用户已改）：`pitch angle range` / `yaw angle range` / `line direction` / `line pitch` / `distance` / `condition`。复查时发现数组的 key 被误删成空字符串 `""`，已恢复为 `"light_bloom"`。
+
+**实现**：
+- 新增 `LightBloomDef`（bones / size / texture / 两轴半角 / line direction+pitch / distance / condition），`BaseVehicleData` 增加 `lightBlooms`，`PackManager.parseLightBlooms` 解析并跳过坏条目。`condition` 是**或**语义（m12 的第一组同时写 driving/breaking/reversing/turning，不可能是与）；`breaking` 旧拼写兼容，`braking` 也接受。
+- 新增 `VehicleLightBloomRenderer`：与 `BulletGlowLayer` 同一套屏幕空间投影 + additive blit，从 HUD 渲染阶段绘制；纹理尺寸用 `NativeImage` 读取一次并缓存，宽高比保留。
+- **大小** = 纹理原始高度 × `size` × `SCREEN_SCALE(2.0)` × `(1 − 距离/最大距离)` × `偏航系数 × 俯仰系数`。角度是「灯→相机」方向与 `line direction`/`line pitch` 的夹角，数据里是**半角**（偏离 30 度降到 0）：正前方为 1，到边缘为 0，两轴相乘所以角落更暗。
+- **灯的位置**：取 base geo 骨骼的**自身 pivot**（GeckoLib 的 pivot 是模型空间绝对坐标，不做父链累加——否则会踩到本日志 2026-09-xx 记录的 `accumulatePivot` 多算问题），按 GeckoLib 渲染单位 1/16 格换算，再应用车体 yaw + 视觉 pitch/roll（与 `VehicleWheelRenderer` 的 `YP(180-yaw)·XP(pitch)·ZP(roll)` 对齐）。
+- **条件**：`driving` = 有司机且引擎已启动；`braking` = **踏板状态**（前进时 S、倒车时 W、或手刹；停下也成立），不再用 `LONG_G` 代理；`reversing` 用同步的 `REVERSING`；`turning left/right` 用同步的 `LAT_G` 符号。
+- **遮挡**：从相机到灯做方块 COLLIDER 射线；车体是实体，不会挡住自己的灯。车头灯（line 0）只在车前方可见、尾灯（line 180）只在车后方可见，侧面看自然淡出。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。**未做游戏内目视验证**；`SCREEN_SCALE`、`TURN_LAT_G` 和每组数据的 `size`/角度范围都可调。
+
+**文档**：`m12datasample.md` 新增 `light_bloom` 字段说明与示例；`architecture.md` 的 base 文件结构补一行。
+
+**修复（同日，用户反馈"辉光像多个辉光拼贴、看不出随角度线性变小"）**：根因是 `GuiGraphics.blit` 的重载用错。10 参数重载把 `uWidth/vHeight` 同时当作**目标像素尺寸**和**源 UV 尺寸**，所以 32×16 的纹理画到 64×32 时 UV 跑到 2.0 → **2×2 平铺**，看起来就是多个小辉光拼在一起；平铺后的亮斑也掩盖了尺寸随角度的线性变化。改用 11 参数重载：`x/y/width/height` 是目标尺寸，`uWidth/vHeight` 固定为纹理原始尺寸，源区域 0..texW/0..texH 完整拉伸到目标框，不再平铺。`BulletGlowLayer` 的同类调用暂未改动（属于火箭/榴弹既有表现），本次只修车灯。
+
+**修复（同日，用户反馈"辉光位置错位、贴图中心没对齐骨骼"）**：屏幕投影改为使用 **`AFTER_WEATHER` 阶段捕获的真实世界投影矩阵**（`HaloOmniMotiveClient.worldProjection`），不再用 `fov` 选项 + 自身修正重算。后者会漏掉原版动态 FOV（疾跑等）和其它 mod 的 `ComputeFov` 修改；一旦 FOV 不一致，越靠屏幕边缘的灯位偏移越大，看起来就是辉光从灯上"飘"出去。位置插值同时改用 `xOld/yOld/zOld`（与 `LevelRenderer.renderEntity` 完全一致），而不是 `xo/yo/zo`——后者在 `absMoveTo`/传送时可能与渲染插值字段不一致，造成一 tick 的位置错位。灯光位置本身仍取 base geo 骨骼自身 pivot（1/16 格）+ 车体 yaw/视觉 pitch/roll，与 `SeatCameraAnchor` 的模型坐标约定一致。
+
+**修复（同日，用户反馈"手刹也算刹车"）**：`braking` 从 `LONG_G` 代理改为**踏板/手刹状态**：`handbrake || (S 且非倒挡) || (W 且倒挡)`，在 `updatePhysics` / 空中分支每 tick 计算。原地踩住刹车或拉手刹时车速为 0、`LONG_G` 也为 0，旧的代理会熄灭刹车灯，新状态不会。新增 `VehicleBrakeStatePayload`（server -> client，边沿触发 + 刹车期间每 10 tick 重发）同步到旁观者；不新增 `SynchedEntityData`。灯组条件改为读 `vehicle.isBraking()`；`getDisplayLongG()` 不再需要，已删除。验证：`./gradlew build` BUILD SUCCESSFUL。
+
+---
+
+### 2026-10-19 — 开镜：相机中心绑定投影准心
+
+**需求（用户）**：开镜时把摄像头中心绑定到投影准心；原本的中心准心成为游走标记；开镜视角跟着投影准心走。
+
+**实现**：
+- `GunnerCrosshair.impactPoint`：把原先写在 `render` 里的"实际炮口方向 + zeroed 目标 + 射线落点"抽成公共方法，按帧缓存（`mc.getFrameTimeNs()`）。相机和 HUD 共用同一个落点，避免两次射线/实体扫描。
+- `onComputeCameraAngles`：在应用车体倾斜/伤害抖动之后、覆盖视角之前，从相机角度捕获**原始请求方向** `scopeRawAimDirection`（世界方向，含车体倾斜）；开镜且第一人称且炮手时，用 `player.getEyePosition(partialTick)` 到 `impactPoint` 的方向覆盖 `event` 的 yaw/pitch（roll 保留车体倾斜）。这样相机中心落在实际弹着点上。
+- `GunnerCrosshair.aimDirection` 在开镜时返回 `scopeRawAimDirection`，而不是被绑定的相机视线——炮塔请求仍由鼠标驱动，否则相机会自指落点、炮塔不再转。
+- 原固定中心准心（`crosshair center dot`）在开镜时画在 `scopeMarkerScreen`：从实际相机位置沿原始请求方向 32 格的投影点，并夹到屏幕边缘；关镜恢复屏幕中心。
+- `GunnerCrosshair.project` 改用 `HaloOmniMotiveClient.worldProjection`，与车灯辉光一样使用真实世界投影；开镜时投影准心的中心/游走标记不受动态 FOV 影响。
+- 仍保留：炮塔实际指向滞后于请求（`yawspeed`/`pitchspeed`/限位）；开镜只改变**观察视角**，不改变炮塔转向速度或请求逻辑。
+
+**未做游戏内验证**；`./gradlew build` BUILD SUCCESSFUL。已知取舍：开镜时鼠标不再直接转视角，而是改变"请求标记"（即原中心准心）；视角会等炮塔把落点带过来。

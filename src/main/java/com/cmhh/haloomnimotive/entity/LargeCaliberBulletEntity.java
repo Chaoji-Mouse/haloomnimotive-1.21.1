@@ -21,6 +21,13 @@ import net.minecraft.world.level.Explosion;
 import net.minecraft.world.level.ExplosionDamageCalculator;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.network.syncher.EntityDataAccessor;
+import net.minecraft.network.syncher.EntityDataSerializers;
+import javax.annotation.Nullable;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.resources.ResourceLocation;
+import com.cmhh.haloomnimotive.pack.model.WeaponTextureSpec;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
@@ -59,6 +66,22 @@ public class LargeCaliberBulletEntity extends Projectile {
     // /haloomi fire debug command), which is exactly the "this shot has no authored impact audio" case.
     private WeaponSoundSpec weaponSound = WeaponSoundSpec.EMPTY;
 
+    // The round's look, SYNCED to every client (the renderer needs it, and it comes from the firing weapon's
+    // pack data, which the client cannot know for a round spawned by someone else). Covers the in-flight
+    // texture + size (`texture` block) and the `smoke trail` flag.
+    private static final EntityDataAccessor<String> DATA_TEXTURE =
+            SynchedEntityData.defineId(LargeCaliberBulletEntity.class, EntityDataSerializers.STRING);
+    private static final EntityDataAccessor<Float> DATA_TEXTURE_SIZE =
+            SynchedEntityData.defineId(LargeCaliberBulletEntity.class, EntityDataSerializers.FLOAT);
+    private static final EntityDataAccessor<Boolean> DATA_SMOKE_TRAIL =
+            SynchedEntityData.defineId(LargeCaliberBulletEntity.class, EntityDataSerializers.BOOLEAN);
+    // The round's own glow (`flash_texture` / `flash_size`): a rocket motor or tracer bloom drawn around the
+    // projectile as it flies - the shot's light, not a muzzle effect.
+    private static final EntityDataAccessor<String> DATA_FLASH_TEXTURE =
+            SynchedEntityData.defineId(LargeCaliberBulletEntity.class, EntityDataSerializers.STRING);
+    private static final EntityDataAccessor<Float> DATA_FLASH_SCALE =
+            SynchedEntityData.defineId(LargeCaliberBulletEntity.class, EntityDataSerializers.FLOAT);
+
     public LargeCaliberBulletEntity(EntityType<? extends LargeCaliberBulletEntity> type, Level level) {
         super(type, level);
     }
@@ -70,6 +93,62 @@ public class LargeCaliberBulletEntity extends Projectile {
 
     public void setDamage(float damage) {
         this.damage = Math.max(0.0f, damage);
+    }
+
+    // The round's look, set by the turret from the firing weapon's `texture` block and synced to clients.
+    // `texture` null = the built-in round texture; `smokeTrail` draws the trailing smoke while it flies.
+    public void setLook(@Nullable ResourceLocation texture, float textureSize, boolean smokeTrail) {
+        this.entityData.set(DATA_TEXTURE, texture == null ? "" : texture.toString());
+        this.entityData.set(DATA_TEXTURE_SIZE, textureSize > 0.0f ? textureSize
+                : WeaponTextureSpec.DEFAULT_TEXTURE_SIZE);
+        this.entityData.set(DATA_SMOKE_TRAIL, smokeTrail);
+    }
+
+    // The round's glow (`flash_texture`, drawn `flash_size` times the round's own half-size), or null for none.
+    public void setGlow(@Nullable ResourceLocation flashTexture, float flashSize) {
+        this.entityData.set(DATA_FLASH_TEXTURE, flashTexture == null ? "" : flashTexture.toString());
+        this.entityData.set(DATA_FLASH_SCALE, flashSize > 0.0f ? flashSize : WeaponTextureSpec.DEFAULT_FLASH_SIZE);
+    }
+
+    @Nullable
+    public ResourceLocation getLookFlashTexture() {
+        String raw = this.entityData.get(DATA_FLASH_TEXTURE);
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        try {
+            return ResourceLocation.parse(raw);
+        } catch (Exception e) {
+            return null; // malformed id: no glow rather than the missing-texture tile
+        }
+    }
+
+    public float getLookFlashScale() {
+        float v = this.entityData.get(DATA_FLASH_SCALE);
+        return v > 0.0f ? v : WeaponTextureSpec.DEFAULT_FLASH_SIZE;
+    }
+
+    // The round's texture RL, or null for the built-in one.
+    @Nullable
+    public ResourceLocation getLookTexture() {
+        String raw = this.entityData.get(DATA_TEXTURE);
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        try {
+            return ResourceLocation.parse(raw);
+        } catch (Exception e) {
+            return null; // malformed id: draw the built-in round rather than the missing-texture tile
+        }
+    }
+
+    public float getLookSize() {
+        float v = this.entityData.get(DATA_TEXTURE_SIZE);
+        return v > 0.0f ? v : WeaponTextureSpec.DEFAULT_TEXTURE_SIZE;
+    }
+
+    public boolean hasSmokeTrail() {
+        return this.entityData.get(DATA_SMOKE_TRAIL);
     }
 
     // Damage falloff + max range (metres): full damage up to `decayStart`, linear down to 0 at `range`.
@@ -99,35 +178,139 @@ public class LargeCaliberBulletEntity extends Projectile {
     public static LargeCaliberBulletEntity shoot(Level level, Entity owner, Vec3 muzzle, Vec3 dir,
             double speed, float damage) {
         return shoot(level, owner, muzzle, dir, speed, damage, 0.0, 0.0, DEFAULT_LIFE_TICKS, ExplosionDef.NONE,
-                WeaponSoundSpec.EMPTY);
+                WeaponSoundSpec.EMPTY, WeaponTextureSpec.EMPTY, false);
     }
 
     // Full ballistic spawn used by the turret firing system (see VehicleWheelEntity.updateWeapons).
-    // `weaponSound` is the firing weapon's audio, carried only for the impact one-shots.
+    // `weaponSound` is the firing weapon's audio, carried only for the impact one-shots; `weaponTexture` and
+    // `smokeTrail` are the round's look (see WeaponTextureSpec).
+    //
+    // `dir` is a DIRECTION here and `speed` its magnitude (the weapon's `initial speed`). A round that inherits
+    // the launcher's velocity instead calls the `velocity` overload: normalising here would silently discard
+    // that inherited speed, which is exactly what let a fast vehicle catch its own shot.
     public static LargeCaliberBulletEntity shoot(Level level, Entity owner, Vec3 muzzle, Vec3 dir,
             double speed, float damage, double decayStart, double rangeM, int lifeTicks,
-            ExplosionDef explosion, WeaponSoundSpec weaponSound) {
-        LargeCaliberBulletEntity bullet = new LargeCaliberBulletEntity(HaloOmniMotive.LARGE_CALIBER_BULLET_ENTITY.get(), level);
-        bullet.setOwner(owner);
-        bullet.setPos(muzzle.x, muzzle.y, muzzle.z);
+            ExplosionDef explosion, WeaponSoundSpec weaponSound, WeaponTextureSpec weaponTexture,
+            boolean smokeTrail) {
         Vec3 v = dir.normalize();
         if (!Double.isFinite(v.x) || !Double.isFinite(v.y) || !Double.isFinite(v.z)) {
             v = new Vec3(1.0, 0.0, 0.0); // degenerate direction: never let NaN into the motion
         }
-        bullet.setDeltaMovement(v.scale(Math.max(0.0, speed)));
+        return spawn(level, owner, muzzle, v.scale(Math.max(0.0, speed)), damage, decayStart, rangeM,
+                lifeTicks, explosion, weaponSound, weaponTexture, smokeTrail);
+    }
+
+    // Spawn with an ALREADY COMPLETE velocity vector (metres per second), for rounds that carry the platform's
+    // velocity as well as the muzzle's - see VehicleWheelEntity.fireWeapon.
+    public static LargeCaliberBulletEntity shootVelocity(Level level, Entity owner, Vec3 muzzle, Vec3 velocity,
+            float damage, double decayStart, double rangeM, int lifeTicks, ExplosionDef explosion,
+            WeaponSoundSpec weaponSound, WeaponTextureSpec weaponTexture, boolean smokeTrail) {
+        Vec3 v = velocity;
+        if (!Double.isFinite(v.x) || !Double.isFinite(v.y) || !Double.isFinite(v.z)) {
+            v = new Vec3(1.0, 0.0, 0.0); // degenerate: never let NaN into the motion
+        }
+        return spawn(level, owner, muzzle, v, damage, decayStart, rangeM, lifeTicks, explosion, weaponSound,
+                weaponTexture, smokeTrail);
+    }
+
+    // The shared spawn tail: position, the round's look, and the finished velocity.
+    private static LargeCaliberBulletEntity spawn(Level level, Entity owner, Vec3 muzzle, Vec3 velocity,
+            float damage, double decayStart, double rangeM, int lifeTicks, ExplosionDef explosion,
+            WeaponSoundSpec weaponSound, WeaponTextureSpec weaponTexture, boolean smokeTrail) {
+        LargeCaliberBulletEntity bullet = new LargeCaliberBulletEntity(HaloOmniMotive.LARGE_CALIBER_BULLET_ENTITY.get(), level);
+        bullet.setOwner(owner);
+        bullet.setPos(muzzle.x, muzzle.y, muzzle.z);
+        // Already a complete velocity: the direction/scaling is done by the callers (see shoot / shootVelocity).
+        bullet.setDeltaMovement(velocity);
         bullet.setDamage(damage);
         bullet.setBallistics(decayStart, rangeM);
         bullet.setMaxLifeTicks(lifeTicks);
         bullet.setExplosion(explosion);
         bullet.setWeaponSound(weaponSound);
+        // The round's look comes from the same weapon entry (see WeaponTextureSpec). Only a texture that is
+        // actually present in the resource pack is synced: a named-but-missing file would otherwise render as
+        // the missing-texture tile, so it falls back to the built-in round instead.
+        if (weaponTexture != null && weaponTexture.entityTexture() != null
+                && !textureExists(weaponTexture.entityTexture())) {
+            HaloOmniMotive.LOGGER.warn("Weapon `texture`: {} is not in the resource pack - using the built-in round",
+                    weaponTexture.entityTexture());
+            weaponTexture = weaponTexture.withoutEntityTexture();
+        }
+        if (weaponTexture != null) {
+            bullet.setLook(weaponTexture.entityTexture(), weaponTexture.textureSize(), smokeTrail);
+            // The glow only applies when the flash texture is actually present, for the same reason as above.
+            if (weaponTexture.flashTexture() != null) {
+                if (textureExists(weaponTexture.flashTexture())) {
+                    bullet.setGlow(weaponTexture.flashTexture(), weaponTexture.flashSize());
+                } else {
+                    HaloOmniMotive.LOGGER.warn("Weapon `texture`: {} is not in the resource pack - no round glow",
+                            weaponTexture.flashTexture());
+                }
+            }
+        }
         level.addFreshEntity(bullet);
         return bullet;
     }
 
-    // No entity-data payload: position/velocity/owner are all carried by the spawn packet (Projectile
-    // encodes the initial velocity and the owner id, so every client can mirror the flight locally).
+    // Whether a round texture is actually present, so a typo in a pack shows the built-in round instead of the
+    // purple/black missing-texture tile. Checked once per shot (spawning already walks the level).
+    private static boolean textureExists(ResourceLocation rl) {
+        try {
+            return Minecraft.getInstance() == null
+                    || Minecraft.getInstance().getResourceManager().getResource(rl).isPresent();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // The `smoke trail` puffs. Puffs are laid out ALONG the distance the round covered this tick rather than
+    // one per tick: a round covers many metres per tick, so a single puff per tick reads as scattered dots with
+    // gaps between them, and the faster the round the sparser the trail. One puff per SMOKE_SPACING metres
+    // keeps the trail equally dense at every muzzle velocity.
+    //
+    // Client-side only (see tick()), and the puffs are given a small drift backwards along the flight plus a
+    // little jitter, so the trail lags the round slightly instead of looking like a stack of dots.
+    private void spawnTrailSmoke() {
+        Vec3 v = this.getDeltaMovement();
+        double speed = v.length();
+        Vec3 back = speed > 1.0e-4 ? v.scale(-0.15 / speed) : Vec3.ZERO;
+
+        // Walk the segment the round travelled this tick, dropping a puff every SMOKE_SPACING metres.
+        Vec3 from = new Vec3(this.xo, this.yo, this.zo);
+        Vec3 to = this.position();
+        double span = from.distanceTo(to);
+        int puffs = (int) Math.min(MAX_PUFFS_PER_TICK, Math.max(1, Math.round(span / SMOKE_SPACING)));
+        for (int i = 0; i < puffs; i++) {
+            // Evenly spaced along the segment, so consecutive ticks line up into a continuous trail.
+            double t = (i + 0.5) / puffs;
+            double px = from.x + (to.x - from.x) * t;
+            double py = from.y + (to.y - from.y) * t;
+            double pz = from.z + (to.z - from.z) * t;
+            double jitter = 0.06;
+            this.level().addParticle(ParticleTypes.CAMPFIRE_COSY_SMOKE,
+                    px + back.x + (this.random.nextDouble() - 0.5) * jitter,
+                    py + back.y + (this.random.nextDouble() - 0.5) * jitter,
+                    pz + back.z + (this.random.nextDouble() - 0.5) * jitter,
+                    back.x * 0.25, 0.008, back.z * 0.25);
+        }
+    }
+
+    // Metres between puffs along the trail: smaller = denser. Overridable per weapon later if the pack ever
+    // wants it; today every `smoke trail` round uses this.
+    private static final double SMOKE_SPACING = 0.6;
+    // Safety cap so a very fast round cannot flood the particle list in one tick.
+    private static final int MAX_PUFFS_PER_TICK = 48;
+
+    // Flight state (position/velocity/owner) is carried by the spawn packet, so every client mirrors the flight
+    // locally. What the spawn packet does NOT carry is the round's LOOK: that comes from the firing weapon's
+    // pack data, which only the server has resolved, so it is synced as entity data instead.
     @Override
     protected void defineSynchedData(SynchedEntityData.Builder builder) {
+        builder.define(DATA_TEXTURE, "");
+        builder.define(DATA_TEXTURE_SIZE, WeaponTextureSpec.DEFAULT_TEXTURE_SIZE);
+        builder.define(DATA_SMOKE_TRAIL, false);
+        builder.define(DATA_FLASH_TEXTURE, "");
+        builder.define(DATA_FLASH_SCALE, WeaponTextureSpec.DEFAULT_FLASH_SIZE);
     }
 
     @Override
@@ -178,6 +361,11 @@ public class LargeCaliberBulletEntity extends Projectile {
     @Override
     public void tick() {
         super.tick(); // Projectile.tick -> fires shoot game event once, updates leftOwner; Entity.tick -> baseTick()
+        // `smoke trail`: the round leaves a short-lived trail behind it. Drawn on the CLIENT only - it is pure
+        // presentation, so it is deliberately not synced (the server would send particles to nobody).
+        if (this.level().isClientSide && this.hasSmokeTrail()) {
+            this.spawnTrailSmoke();
+        }
         Vec3 vel = this.getDeltaMovement(); // m/s
         // The round moves by setPos (no physical move/collision), so water is checked directly at its
         // position rather than via the movement collision flag.
@@ -398,3 +586,6 @@ public class LargeCaliberBulletEntity extends Projectile {
         this.discard();
     }
 }
+
+
+

@@ -6,9 +6,11 @@ import com.cmhh.haloomnimotive.client.sound.EngineSoundManager;
 import com.cmhh.haloomnimotive.client.sound.VehicleSoundManager;
 import com.cmhh.haloomnimotive.entity.OrientedBox;
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
+import com.cmhh.haloomnimotive.entity.client.BulletGlowLayer;
 import com.cmhh.haloomnimotive.entity.client.GunnerCrosshair;
 import com.cmhh.haloomnimotive.entity.client.LargeCaliberBulletRenderer;
 import com.cmhh.haloomnimotive.entity.client.SeatCameraAnchor;
+import com.cmhh.haloomnimotive.entity.client.VehicleLightBloomRenderer;
 import com.cmhh.haloomnimotive.entity.client.VehicleWheelRenderer;
 import com.cmhh.haloomnimotive.menu.client.DesignDeskScreen;
 import com.cmhh.haloomnimotive.menu.client.LatheScreen;
@@ -80,6 +82,8 @@ import org.lwjgl.glfw.GLFW;
 import net.neoforged.neoforge.client.gui.ConfigurationScreen;
 import net.neoforged.neoforge.client.gui.IConfigScreenFactory;
 import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
+
+import org.joml.Matrix4f;
 
 // This class will not load on dedicated servers. Accessing client side code from here is safe.
 @Mod(value = HaloOmniMotive.MODID, dist = Dist.CLIENT)
@@ -342,25 +346,49 @@ public class HaloOmniMotiveClient {
         if (mc.player == null || mc.level == null) {
             return;
         }
+        // Refresh the frame's field of view BEFORE anything projects with it: the projected reticle and the
+        // world it marks must use the same scale, and the game's `fov` option is what decides that.
+        refreshFrameFov(mc);
         float pt = event.getPartialTick().getGameTimeDeltaPartialTick(false);
         if (playerIsGunner(mc)) {
-            // Fixed reticle at screen centre (the vanilla one was cancelled for gunners, so this is the
-            // only centre crosshair in first person; in third person vanilla draws none either). The
-            // texture comes from the manned weapon part (`crosshair center dot`), which is per-part rather
-            // than per-vehicle: swapping the turret swaps the reticle.
+            // The centre reticle. Normally it is fixed at screen centre; while scoped the camera is
+            // slaved to the projected crosshair instead, so this dot becomes the WANDERING marker for
+            // the player's raw traverse request (the pre-scope camera look). Clamp it to the screen
+            // edge while the turret is still slewing, so the request direction stays readable.
             ResourceLocation dot = gunnerCenterDot(mc);
             mc.getTextureManager().getTexture(dot); // no-op once loaded
             GuiGraphics gui = event.getGuiGraphics();
-            int cx = mc.getWindow().getGuiScaledWidth() / 2;
-            int cy = mc.getWindow().getGuiScaledHeight() / 2;
-            RenderSystem.enableBlend();
-            RenderSystem.defaultBlendFunc();
-            gui.blit(dot, cx - GUNNER_CROSSHAIR_HALF, cy - GUNNER_CROSSHAIR_HALF,
-                    0, 0.0f, 0.0f, GUNNER_CROSSHAIR_SIZE, GUNNER_CROSSHAIR_SIZE,
-                    GUNNER_CROSSHAIR_SIZE, GUNNER_CROSSHAIR_SIZE);
-            RenderSystem.disableBlend();
+            int width = mc.getWindow().getGuiScaledWidth();
+            int height = mc.getWindow().getGuiScaledHeight();
+            int cx = width / 2;
+            int cy = height / 2;
+            boolean draw = true;
+            if (gunnerZoomWasActive) {
+                int[] marker = GunnerCrosshair.scopeMarkerScreen(mc);
+                if (marker == null) {
+                    draw = false; // raw request is behind the scoped camera
+                } else {
+                    cx = Mth.clamp(marker[0], GUNNER_CROSSHAIR_HALF, width - GUNNER_CROSSHAIR_HALF);
+                    cy = Mth.clamp(marker[1], GUNNER_CROSSHAIR_HALF, height - GUNNER_CROSSHAIR_HALF);
+                }
+            }
+            if (draw) {
+                RenderSystem.enableBlend();
+                RenderSystem.defaultBlendFunc();
+                gui.blit(dot, cx - GUNNER_CROSSHAIR_HALF, cy - GUNNER_CROSSHAIR_HALF,
+                        0, 0.0f, 0.0f, GUNNER_CROSSHAIR_SIZE, GUNNER_CROSSHAIR_SIZE,
+                        GUNNER_CROSSHAIR_SIZE, GUNNER_CROSSHAIR_SIZE);
+                RenderSystem.disableBlend();
+            }
         }
         GunnerCrosshair.render(event.getGuiGraphics(), pt);
+        // Shell glow: every round in flight gets its `flash_texture` drawn as a SCREEN-SPACE bloom on top of
+        // the world (see BulletGlowLayer). Drawn after the reticles so a shell passing the crosshair does not
+        // hide it.
+        BulletGlowLayer.render(event.getGuiGraphics(), pt);
+        // Chassis light blooms (headlights / brake / reverse lights) from the `light_bloom` data. Same
+        // screen-space treatment and same frame FOV as the shell glow above.
+        VehicleLightBloomRenderer.render(event.getGuiGraphics(), pt);
     }
 
     // The centre-reticle texture for the weapon slot the local player is manning, or the mod's generic dot
@@ -448,6 +476,9 @@ public class HaloOmniMotiveClient {
                 mc.options.setCameraType(gunnerZoomSavedType);
             }
             gunnerZoomSavedType = null;
+        }
+        if (!active) {
+            scopeRawAimDirection = null; // leaving the scope: the camera and the centre dot are the same again
         }
         gunnerZoomWasActive = active;
     }
@@ -551,8 +582,12 @@ public class HaloOmniMotiveClient {
     // with the vehicle's visual roll and pitches with its visual pitch. Positive visualPitch = nose up
     // (so the view tilts up = -pitch on the down-positive camera xRot); visualRoll = lean (view banks).
     // Flip the sign constant if the corresponding direction feels inverted in-game.
+    //
+    // The ROLL gets half the chassis lean: a full 1.0 made the world swing too hard when cornering, so the
+    // horizon banks at half the vehicle's angle. Third person has its own, independent pair in CameraMixin
+    // (TP_TILT_* = 0.25) and is deliberately left alone.
     private static final float FP_TILT_PITCH = -1.0f;
-    private static final float FP_TILT_ROLL = 1.0f;
+    private static final float FP_TILT_ROLL = 0.5f;
 
     // Gunner RMB "aim down sight": right-click (keyUse) is otherwise unused for gunners (interactions
     // are blocked by the input mixins), so holding it while in a zoomable turret (part view canZoom)
@@ -560,11 +595,55 @@ public class HaloOmniMotiveClient {
     // release the camera returns to the type that was active before the press.
     private static boolean gunnerZoomWasActive;           // RMB zoom held last tick
     private static CameraType gunnerZoomSavedType;        // camera type to restore on release (null = none)
+    // World-space aim direction captured from the camera BEFORE the scoped camera is slaved to the impact
+    // point. This is the player's actual traverse request; the on-screen centre dot follows it while the
+    // camera itself follows the projected crosshair.
+    private static Vec3 scopeRawAimDirection;
 
-    // The final vertical FOV (degrees) the CURRENT frame was rendered with, captured in onComputeFov.
-    // The gunner projected crosshair projects with this so it stays aligned with the world under the RMB
-    // zoom (its base fov option would drift from the real zoomed projection).
+    public static boolean isGunnerZoomActive() {
+        return gunnerZoomWasActive;
+    }
+
+    public static Vec3 scopeRawAimDirection() {
+        return scopeRawAimDirection;
+    }
+
+    // The vertical FOV (degrees) the gunner's projected crosshair must project with, refreshed EVERY FRAME
+    // from the game's own `fov` option (see refreshFrameFov). It used to be written only by onComputeFov, and
+    // that handler turned out never to run in game: 72 sampled frames reported this value pinned at 70.0 while
+    // the option went 30..110, so the reticle projected at a fixed 70 degrees for ever. That is precisely the
+    // reported symptom - the marker lines up at FOV 70, sits OUTSIDE the impact at 120 and INSIDE it at 30.
     public static double currentFrameFov = 70.0;
+
+    // The world pass's ACTUAL projection matrix, captured at AFTER_WEATHER. The option FOV + our own
+    // modifiers is not enough for screen-space overlays pinned to world points: vanilla dynamic FOV
+    // (sprinting), other mods' ComputeFov changes, etc. make the real projection differ, and the overlay
+    // then drifts away from the model toward the screen edges. The light blooms use this matrix.
+    public static final Matrix4f worldProjection = new Matrix4f();
+
+    // Recompute `currentFrameFov` from what the game is actually configured to render with, applying the mod's
+    // own modifiers (gunner RMB zoom, driver speed FOV) exactly as onComputeFov does. Called once per frame
+    // while the HUD is drawn, so the projected reticle and the rendered world always share one field of view.
+    public static void refreshFrameFov(Minecraft mc) {
+        if (mc == null) {
+            return;
+        }
+        double fov = mc.options.fov().get();
+        if (mc.player != null && mc.player.getVehicle() instanceof VehicleWheelEntity vehicle) {
+            if (playerIsGunner(mc)) {
+                if (gunnerZoomWasActive) {
+                    TurretView view = gunnerZoomView(mc);
+                    if (view != null) {
+                        fov = fov / view.zoomDistance();
+                    }
+                }
+            } else if (vehicle.getControllingPassenger() == mc.player) {
+                double ratio = Mth.clamp(vehicle.getDisplaySpeed() / (vehicle.getMaxSpeedKmh() / 3.6), 0.0, 1.0);
+                fov += ratio * 30.0;
+            }
+        }
+        currentFrameFov = fov;
+    }
 
     @SubscribeEvent
     static void onRegisterKeyMappings(RegisterKeyMappingsEvent event) {
@@ -769,28 +848,79 @@ public class HaloOmniMotiveClient {
                 event.setRoll(event.getRoll() + FP_TILT_ROLL * roll);
             }
         }
-        if (vehicle.getControllingPassenger() != mc.player) {
-            return;
-        }
-        // Partial tick is REQUIRED here, not optional: the kick advances once per tick (20 Hz) while this
-        // event runs once per FRAME, so the stepped value reads as a 20 Hz staircase against an otherwise
-        // smooth frame - the choppiness this fixes.
+        // Damage kick applies to the DRIVER only. It is applied before the scoped-camera binding below so
+        // the captured raw aim sees the same view the player does (and the kick can be re-added to the
+        // scope angles; otherwise looking at the impact would silently swallow the hit shake).
         double pt = event.getPartialTick();
-        double ky = vehicle.getKickOffsetYaw(pt);
-        double kp = vehicle.getKickOffsetPitch(pt);
-        double kr = vehicle.getKickOffsetRoll(pt);
-        if (ky == 0.0 && kp == 0.0 && kr == 0.0) {
+        double kickYaw = 0.0;
+        double kickPitch = 0.0;
+        if (vehicle.getControllingPassenger() == mc.player) {
+            // Partial tick is REQUIRED here, not optional: the kick advances once per tick (20 Hz) while this
+            // event runs once per FRAME, so the stepped value reads as a 20 Hz staircase against an otherwise
+            // smooth frame - the choppiness this fixes.
+            double ky = vehicle.getKickOffsetYaw(pt);
+            double kp = vehicle.getKickOffsetPitch(pt);
+            double kr = vehicle.getKickOffsetRoll(pt);
+            if (ky != 0.0 || kp != 0.0 || kr != 0.0) {
+                event.setYaw((float) (event.getYaw() + ky));
+                event.setPitch((float) (event.getPitch() + kp));
+                event.setRoll((float) (event.getRoll() + kr)); // tilt the view too
+                kickYaw = ky;
+                kickPitch = kp;
+            }
+        }
+
+        // Capture the player's raw traverse request from the camera angles BEFORE slaving the camera to the
+        // impact point. `GunnerCrosshair.aimDirection` and the wandering centre dot use this; the camera
+        // itself is about to be pointed at the projected crosshair instead.
+        if (gunnerZoomWasActive && mc.options.getCameraType().isFirstPerson()) {
+            scopeRawAimDirection = Vec3.directionFromRotation(event.getPitch(), event.getYaw());
+        } else {
+            scopeRawAimDirection = null;
+        }
+
+        // SCOPED: bind the camera centre to the projected crosshair. The projected hit is a world point; a
+        // camera looking from the eye at that point puts the marker exactly at screen centre. The player's
+        // mouse still drives `scopeRawAimDirection` (the turret request); only the VIEW is moved.
+        if (!gunnerZoomWasActive || !mc.options.getCameraType().isFirstPerson() || !playerIsGunner(mc)) {
             return;
         }
-        event.setYaw((float) (event.getYaw() + ky));
-        event.setPitch((float) (event.getPitch() + kp));
-        event.setRoll((float) (event.getRoll() + kr)); // tilt the view too
+        SeatDef seat = vehicle.seatDefOf(mc.player);
+        PartAppearance part = seat == null ? null : SeatCameraAnchor.weaponPartFor(vehicle, seat.turretIndex());
+        if (part == null || part.weapons().isEmpty()) {
+            return;
+        }
+        Vec3 hit = GunnerCrosshair.impactPoint(mc, vehicle, seat, part, (float) pt);
+        // Use the position Camera.setup is about to use (the local player's interpolated eye), not the
+        // turret anchor's tick position: the HUD projects the marker from the actual camera, so aiming
+        // the camera from the same point is what puts that marker exactly in the centre.
+        Vec3 eye = mc.player.getEyePosition((float) pt);
+        if (hit == null || eye == null) {
+            return;
+        }
+        Vec3 look = hit.subtract(eye);
+        double horizontal = Math.hypot(look.x, look.z);
+        if (look.lengthSqr() < 1.0e-8 || horizontal < 1.0e-6) {
+            return;
+        }
+        float yaw = (float) Math.toDegrees(Math.atan2(-look.x, look.z));
+        float pitch = (float) Math.toDegrees(-Math.atan2(look.y, horizontal));
+        event.setYaw((float) (yaw + kickYaw));
+        event.setPitch((float) (pitch + kickPitch));
+        // Keep the existing roll (vehicle lean); roll does not change where the camera forward points.
     }
 
     // FOV modifiers: gunners ease their FOV to base / zoomDistance while RMB-zoom is active (the camera
     // is forced first-person by updateGunnerZoom, so this works from third person too); drivers scale
     // FOV with speed (+0 at rest .. +30 at max speed). Off the vehicle (or any other state) the event is
     // untouched, so the original FOV is restored naturally.
+    //
+    // ⚠️ This handler only MODIFIES the frame's field of view. It must NOT be the source of
+    // `currentFrameFov` for the projected reticle: measured in game, this method never ran at all (72 sampled
+    // frames reported `tracked=70.0` while the game's FOV option went 30..110), so the reticle projected with
+    // the initialiser - 70 - for ever. That is exactly the reported behaviour: the marker lines up at FOV 70,
+    // sits OUTSIDE the impact at 120 and INSIDE it at 30. The reticle now derives its field of view per frame
+    // from the game's own `fov` option instead (see currentFrameFov).
     @SubscribeEvent
     static void onComputeFov(ViewportEvent.ComputeFov event) {
         Minecraft mc = Minecraft.getInstance();
@@ -812,7 +942,6 @@ public class HaloOmniMotiveClient {
             }
         }
         event.setFOV(fov);
-        currentFrameFov = fov; // captured for the gunner projected crosshair's world->screen projection
     }
 
     // The F3+B wireframe's render type: vanilla's lines() but with the depth test off, so the hulls
@@ -850,6 +979,9 @@ public class HaloOmniMotiveClient {
         if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_WEATHER) {
             return;
         }
+        // Capture this frame's real world projection BEFORE the debug-box early-outs: the HUD light
+        // blooms project through it later in the same frame.
+        worldProjection.set(event.getProjectionMatrix());
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null || !mc.getEntityRenderDispatcher().shouldRenderHitBoxes()) {
             return;

@@ -11,6 +11,7 @@ import com.cmhh.haloomnimotive.pack.model.EngineCurve;
 import com.cmhh.haloomnimotive.pack.model.ExplosionDef;
 import com.cmhh.haloomnimotive.pack.model.Gearbox;
 import com.cmhh.haloomnimotive.pack.model.HitboxDef;
+import com.cmhh.haloomnimotive.pack.model.LightBloomDef;
 import com.cmhh.haloomnimotive.pack.model.ObbDef;
 import com.cmhh.haloomnimotive.pack.model.EngineSoundSpec;
 import com.cmhh.haloomnimotive.pack.model.Powertrain;
@@ -27,6 +28,7 @@ import com.cmhh.haloomnimotive.pack.model.TurretTraverse;
 import com.cmhh.haloomnimotive.pack.model.TurretView;
 import com.cmhh.haloomnimotive.pack.model.WeaponDef;
 import com.cmhh.haloomnimotive.pack.model.WeaponSoundSpec;
+import com.cmhh.haloomnimotive.pack.model.WeaponTextureSpec;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -624,7 +626,9 @@ public final class PackManager {
                             o.has("model scale") ? Math.max(1.0e-6, o.get("model scale").getAsDouble())
                                     : BaseVehicleData.DEFAULT_MODEL_SCALE,
                             // Chassis one-shot audio (fall / crash / hurt / skid / brake).
-                            parseChassisSound(o, id)));
+                            parseChassisSound(o, id),
+                            // Screen-space lamp glows (headlights / brake / reverse lights).
+                            parseLightBlooms(o, id)));
             if (prev != null) {
                 HaloOmniMotive.LOGGER.info("Base '{}' overridden by {}", id, source);
             }
@@ -831,6 +835,76 @@ public final class PackManager {
         }
     }
 
+    // A chassis's optional `light_bloom` array -> LightBloomDef list. Each entry is one lamp group:
+    //   {"bone": ["light1", ...] or "light1", "size": 1,
+    //    "texture": "ns:textures/bloom/white_bloom.png",
+    //    "yaw angle range": 30, "pitch angle range": 30,
+    //    "line direction": 0, "line pitch": 0, "distance": 64,
+    //    "condition": {"driving": true, "breaking": true, "reversing": true, ...}}
+    //
+    // `angle`-era data is not accepted: the fields above are the current contract (yaw/pitch half-ranges
+    // plus the lamp's own line direction). A malformed entry is skipped without failing the chassis,
+    // because a visual extra must never be able to make a vehicle unloadable.
+    private static List<LightBloomDef> parseLightBlooms(JsonObject o, String id) {
+        // Accept a root-level empty key as a fallback: it was briefly used while these fields were being
+        // reworked. A stale config/ pack copy then still lights up instead of silently doing nothing.
+        JsonArray blooms = null;
+        if (o.has("light_bloom") && o.get("light_bloom").isJsonArray()) {
+            blooms = o.getAsJsonArray("light_bloom");
+        } else if (o.has("") && o.get("").isJsonArray()) {
+            blooms = o.getAsJsonArray("");
+        }
+        if (blooms == null) {
+            return List.of();
+        }
+        List<LightBloomDef> out = new ArrayList<>();
+        for (JsonElement el : blooms) {
+            try {
+                if (!el.isJsonObject()) {
+                    continue;
+                }
+                JsonObject b = el.getAsJsonObject();
+                List<String> bones = boneNames(b, "bone");
+                if (bones.isEmpty() || !b.has("texture")) {
+                    HaloOmniMotive.LOGGER.warn("Base '{}': light_bloom entry without bone/texture skipped", id);
+                    continue;
+                }
+                ResourceLocation texture = ResourceLocation.parse(b.get("texture").getAsString());
+                double size = b.has("size") ? b.get("size").getAsDouble() : 1.0;
+                double yawRange = b.has("yaw angle range") ? b.get("yaw angle range").getAsDouble() : 30.0;
+                double pitchRange = b.has("pitch angle range") ? b.get("pitch angle range").getAsDouble() : 30.0;
+                double lineDirection = b.has("line direction") ? b.get("line direction").getAsDouble() : 0.0;
+                double linePitch = b.has("line pitch") ? b.get("line pitch").getAsDouble() : 0.0;
+                double distance = b.has("distance") ? b.get("distance").getAsDouble() : 64.0;
+                if (!(size > 0.0) || !(distance > 0.0)) {
+                    HaloOmniMotive.LOGGER.warn("Base '{}': light_bloom entry with non-positive size/distance skipped", id);
+                    continue;
+                }
+                LightBloomDef.Condition condition = null;
+                if (b.has("condition") && b.get("condition").isJsonObject()) {
+                    JsonObject c = b.getAsJsonObject("condition");
+                    condition = new LightBloomDef.Condition(
+                            bool(c, "driving"),
+                            // `breaking` is the spelling in the shipped m12 data; `braking` is the correct one.
+                            bool(c, "braking") || bool(c, "breaking"),
+                            bool(c, "reversing"),
+                            bool(c, "turning left"),
+                            bool(c, "turning right"));
+                }
+                out.add(new LightBloomDef(List.copyOf(bones), size, texture,
+                        Math.max(0.001, yawRange), Math.max(0.001, pitchRange),
+                        lineDirection, linePitch, distance, condition));
+            } catch (Exception e) {
+                HaloOmniMotive.LOGGER.warn("Base '{}': skipping malformed light_bloom entry - {}", id, e.getMessage());
+            }
+        }
+        return List.copyOf(out);
+    }
+
+    private static boolean bool(JsonObject o, String key) {
+        return o.has(key) && o.get(key).isJsonPrimitive() && o.get(key).getAsBoolean();
+    }
+
     // One optional folder-valued key of the chassis `sound` block.
     @Nullable
     private static ResourceLocation folder(JsonObject sound, String key, String id) {
@@ -913,11 +987,61 @@ public final class PackManager {
             int rapidNumber = w.has("rapid number") ? Math.max(1, w.get("rapid number").getAsInt()) : 1;
             ExplosionDef explosion = parseExplosion(w);
             WeaponSoundSpec weaponSound = parseWeaponSound(w);
+            WeaponTextureSpec weaponTexture = parseWeaponTexture(w);
+            // `smoke trail`: the round leaves smoke behind it while in flight (drawn client-side).
+            boolean smokeTrail = w.has("smoke trail") && w.get("smoke trail").getAsBoolean();
             out.add(new WeaponDef(ammo, rpm, heatPerShot, heat, cooldownTicks, damage, initialSpeed,
                     spread, range, decayStart, lifeTicks, magazineType, magazineSize, reloadTimeTicks,
-                    reloadAmount, fireMode, rapidNumber, explosion, weaponSound));
+                    reloadAmount, fireMode, rapidNumber, explosion, weaponSound, weaponTexture, smokeTrail));
         }
         return out;
+    }
+
+    // A weapon's `texture` block -> WeaponTextureSpec (see WeaponTextureSpec for the shape). Every part is
+    // optional: a missing block (or a malformed one) yields EMPTY, which is the built-in round texture and no
+    // muzzle glow - the behaviour before the block existed, so old packs are unaffected.
+    //
+    //   "texture": { "entity_texture": "...", "texture_size": 1,
+    //                "flash_texture": "...", "flash_size": 0.5 }
+    //
+    // Parsed defensively per field, like the other optional resource locations in this file: a bad id loses
+    // only that field instead of failing the whole weapon.
+    private static WeaponTextureSpec parseWeaponTexture(JsonObject w) {
+        if (!w.has("texture") || !w.get("texture").isJsonObject()) {
+            return WeaponTextureSpec.EMPTY;
+        }
+        JsonObject t = w.getAsJsonObject("texture");
+        ResourceLocation entity = parseOptionalRl(t, "entity_texture");
+        ResourceLocation flash = parseOptionalRl(t, "flash_texture");
+        float size = t.has("texture_size") ? (float) t.get("texture_size").getAsDouble()
+                : WeaponTextureSpec.DEFAULT_TEXTURE_SIZE;
+        float flashSize = t.has("flash_size") ? (float) t.get("flash_size").getAsDouble()
+                : WeaponTextureSpec.DEFAULT_FLASH_SIZE;
+        // A non-positive size would make the quad invisible; fall back rather than silently showing nothing.
+        if (!(size > 0.0f)) {
+            size = WeaponTextureSpec.DEFAULT_TEXTURE_SIZE;
+        }
+        if (!(flashSize > 0.0f)) {
+            flashSize = WeaponTextureSpec.DEFAULT_FLASH_SIZE;
+        }
+        return new WeaponTextureSpec(entity, size, flash, flashSize);
+    }
+
+    // An optional resource-location field: null when absent, non-primitive or unparsable (logged, not fatal).
+    private static ResourceLocation parseOptionalRl(JsonObject o, String key) {
+        if (!o.has(key) || !o.get(key).isJsonPrimitive()) {
+            return null;
+        }
+        String raw = o.get(key).getAsString();
+        if (raw.isEmpty()) {
+            return null;
+        }
+        try {
+            return ResourceLocation.parse(raw);
+        } catch (Exception e) {
+            HaloOmniMotive.LOGGER.error("Weapon `texture`: ignoring `{}` = '{}' - {}", key, raw, e.getMessage());
+            return null;
+        }
     }
 
     // A chassis's `hitbox` array -> HitboxDef (the vanilla collision box, see HitboxDef):

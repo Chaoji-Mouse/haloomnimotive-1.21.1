@@ -58,6 +58,7 @@
 │   ├── base/<id>.json          # 底盘规格：外观 + 属性(mass/health/reliability/turning radius/
 │   │                           #   tank size/engine efficiency/high-speed steering lock/physics)
 │   │                           #   + 配件目录(attachments) + 配方(recipe) + 座位(passenger，可选)
+│   │                           #   + 车灯屏幕辉光(light_bloom，可选；见 m12datasample.md)
 │   └── attachments/<part>/<id>.json  # 配件：{id, tag, model?, texture?, bones[], mirrorBones[], mass, health,
 │                                     #   reliability, tank size, 及按类型的物理字段}
 │                                     #   类型目录现有：wheel / engine / transmission / turbocharger /

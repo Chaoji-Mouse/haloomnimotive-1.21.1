@@ -22,6 +22,7 @@ import com.cmhh.haloomnimotive.network.DismountVehiclePayload;
 import com.cmhh.haloomnimotive.network.GenerateBlueprintPayload;
 import com.cmhh.haloomnimotive.network.GunnerAimPayload;
 import com.cmhh.haloomnimotive.network.SwitchSeatPayload;
+import com.cmhh.haloomnimotive.network.VehicleBrakeStatePayload;
 import com.cmhh.haloomnimotive.network.VehicleFirePayload;
 import com.cmhh.haloomnimotive.network.WeaponImpactSoundPayload;
 import com.cmhh.haloomnimotive.pack.PackManager;
@@ -252,6 +253,11 @@ public class HaloOmniMotive {
                 WeaponImpactSoundPayload.TYPE,
                 WeaponImpactSoundPayload.STREAM_CODEC,
                 WeaponImpactSoundPayload::handle);
+        // Brake-light state for the `light_bloom` condition (S pedal, reverse brake, or handbrake).
+        event.registrar("1").playToClient(
+                VehicleBrakeStatePayload.TYPE,
+                VehicleBrakeStatePayload.STREAM_CODEC,
+                VehicleBrakeStatePayload::handle);
     }
 
     private void commonSetup(FMLCommonSetupEvent event) {

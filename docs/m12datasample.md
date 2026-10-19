@@ -44,6 +44,42 @@
       { "persent": 1,    "file": "default_vehicle:sounds/appearance/crash" }
     ]
   },
+  # 车灯屏幕辉光（"light_bloom"）：以**屏幕空间**贴图的形式绘制在 HUD 上，不在世界里放 billboard。
+  # 每组是一批共享同一张纹理与条件的灯骨；bone 可以写单个骨骼名，也可以写数组。
+  #   "size"               —— 纹理原始像素的倍率（最终还会乘全局屏幕系数与下面的距离/角度衰减）
+  #   "texture"            —— 包内 PNG；纹理可以是任意分辨率，宽高比会保留
+  #   "pitch angle range"  —— 俯仰方向的**半角**（度）：相机偏离灯线达到该角度时降到 0
+  #   "yaw angle range"    —— 偏航方向的**半角**（度）；两轴相乘，所以越靠边缘/角落越小
+  #   "line direction"     —— 灯的朝向（车体局部 yaw，度）：0 = 车头方向，180 = 车尾方向
+  #   "line pitch"         —— 灯的朝向（车体局部 pitch，度）：正 = 向上
+  #   "distance"           —— 最大可见距离（格）；尺寸随距离线性降到 0
+  #   "condition"          —— driving / braking（兼容旧拼写 breaking）/ reversing /
+  #                           turning left / turning right，**任一为真**即显示；
+  #                           braking = 前进时的 S 刹车、倒车时的 W 刹车，或手刹（停下也成立）；
+  #                           不写 condition = 始终显示，写了但全部 false = 从不显示
+  # 角度是「灯到相机」的方向与 line direction/line pitch 的夹角；因此车头灯只在车前方可见、尾灯只在
+  # 车后方可见，侧面看会淡出，而不是隔着车体亮。被方块遮挡时不画（车体本身不算遮挡）。
+  # 车灯位置来自 base geo 骨骼的**自身 pivot**（GeckoLib 的 pivot 是模型空间绝对坐标，不累加父链；
+  # 渲染单位 1/16 格），并跟随车体 yaw 与视觉 pitch/roll。
+  "light_bloom":[
+    {
+      "bone":["light1","light2","light3","light4","light5","light6"],
+      "size":1,
+      "texture":"default_vehicle:textures/bloom/white_bloom.png",
+      "pitch angle range":30,
+      "yaw angle range":30,
+      "line direction":0,
+      "line pitch":0,
+      "distance":64,
+      "condition":{
+        "driving":true,
+        "breaking":true,
+        "reversing":true,
+        "turning left":true,
+        "turning right":true
+      }
+    }
+  ],
   # 原版碰撞箱（"hitbox"）：**游戏真正用来挡住载具的那个盒**——撞墙、上台阶、F3+B 显示的白色盒都是它。
   # 与下面的 "obb" 各司其职，且**故意允许两者不一致**（见本文件后面的 OBB 段）：
   #   · "hitbox"（本节）= 原版方形盒，**不随车头旋转**，决定载具**被什么挡住**、能钻过多宽多高的缝；

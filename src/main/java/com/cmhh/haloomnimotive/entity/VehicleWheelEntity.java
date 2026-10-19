@@ -2,6 +2,8 @@ package com.cmhh.haloomnimotive.entity;
 
 import com.cmhh.haloomnimotive.HaloOmniMotive;
 import com.cmhh.haloomnimotive.item.CarKeyItem;
+import com.cmhh.haloomnimotive.mixin.LivingEntityJumpingAccessor;
+import com.cmhh.haloomnimotive.network.VehicleBrakeStatePayload;
 import com.cmhh.haloomnimotive.pack.PackManager;
 import com.cmhh.haloomnimotive.pack.model.AccelPhase;
 import com.cmhh.haloomnimotive.pack.model.AttachmentBinding;
@@ -59,6 +61,7 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 import net.neoforged.fml.util.ObfuscationReflectionHelper;
+import net.neoforged.neoforge.network.PacketDistributor;
 
 import javax.annotation.Nullable;
 
@@ -85,8 +88,9 @@ import software.bernie.geckolib.util.GeckoLibUtil;
 // (wheel/engine/turret/... rendered on the base's bones). A bare/unknown vehicle is a static
 // placeholder (placeholder model, no physics, not drivable). The wheel physics itself is the early
 // S1-2 driving physics (see docs/new-physics.md): W/S accelerate & brake, A/D steer with a fixed turn
-// radius, lateral-G drift, gravity + vanilla maxUpStep 2-block climbing. Physics run server-side
-// only; the driver's client predicts, others follow synced position/yaw.
+// radius, lateral-G drift, holding SPACE is the handbrake (clutch out, engine idles, rear tires forced
+// into the slip state), gravity + vanilla maxUpStep 2-block climbing. Physics run server-side only;
+// the driver's client predicts, others follow synced position/yaw.
 public class VehicleWheelEntity extends Entity implements GeoEntity {
     // --- Physics constants (docs/new-physics.md) ---
     private static final double DT = 1.0 / 20.0;           // seconds per tick
@@ -121,6 +125,17 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private static final double DRIFT_MIN_TIME = 0.4;      // s, a fresh drift cannot exit until the slide has had time to develop
     private static final double DRIFT_SLIDE_FULL_G_DEG = 50.0; // slide angle that counts as 1.0 slide-G
     private static final double GRIP_RECOVERY = 3.0;       // 1/s, exponential ease rate for realigning the velocity direction to the heading after a drift
+
+    // --- Handbrake (driver holds the jump key / SPACE) ---
+    // The clutch is out, so the engine no longer drives the wheels and drops to idle (the third
+    // engine-speed state in updateEngineSpeed), while the locked rear axle forces the tires into the
+    // drift state even without the slip build-up a normal drift needs. The handbrake's own
+    // deceleration is deliberately a fraction of the foot brake: it locks the rear axle only, not
+    // all four wheels. Lateral grip is cut while it is held, so a steered handbrake keeps sliding
+    // instead of scrubbing the slide off at the normal braking rate.
+    private static final double HANDBRAKE_BRAKE_RATIO = 0.55;   // x brakeAccel()
+    private static final double HANDBRAKE_LATERAL_GRIP = 0.35;  // x brakeAccel() lateral bleed while held
+    private static final int HANDBRAKE_SMOKE_COUNT = 2;         // minimum smoke per wheel in a straight-line lock-up
 
     // --- Model animation (client-side visuals, see docs/m12-animation.md) ---
     private static final double MODEL_SCALE = 5.0 / 68.0;  // model units -> blocks (z-extent ~68 units renders ~5 blocks, user-measured)
@@ -449,6 +464,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private float velocityYaw;   // horizontal direction of travel (degrees)
     private double yawRate;      // rad/s, heading angular velocity (steering inertia)
     private boolean drifting;    // grip lost, sliding
+    private boolean handbrake;   // driver holds SPACE this tick: clutch out + rear axle locked
+    private boolean braking;     // driver is braking this tick: S forward, W in reverse, or handbrake
+    private boolean remoteBraking;    // client-only: brake state received for a non-locally-controlled vehicle
+    private boolean lastSentBraking;  // server-only: edge detection for VehicleBrakeStatePayload
     private boolean recovering;  // realigning velocity toward heading after a drift
     private double slip;         // G, accumulated steering load for drift entry (builds while steering, decays on release)
     private double driftTimer;   // s, time since the drift started (minimum-duration gate before slide-based exit)
@@ -903,6 +922,22 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return massScaled(BRAKE_REF * (this.maxLateralG / REF_GRIP));
     }
 
+    // Handbrake deceleration (m/s^2): the rear axle is locked, so it can only scrub a fraction of what
+    // the four-wheel foot brake can. Same grip/mass scaling as brakeAccel - a locked rear tire on a
+    // low-grip surface slows less, and more mass slows less.
+    private double handbrakeAccel() {
+        return this.brakeAccel() * HANDBRAKE_BRAKE_RATIO;
+    }
+
+    // Whether the driver is holding the handbrake. The key is the vanilla jump flag (SPACE by
+    // default): the local player copies input.jumping into it every tick and the server receives the
+    // same bit through ServerboundPlayerInputPacket, so both sides read the handbrake from one input
+    // that is already synchronized - no extra payload, and the client's prediction cannot lag it.
+    // `jumping` is protected on LivingEntity; the mixin accessor is the read.
+    private boolean isHandbrakeHeld(@Nullable Player driver) {
+        return driver != null && ((LivingEntityJumpingAccessor) driver).hmIsJumping();
+    }
+
     // The most tractive acceleration the tires can pass, m/s^2, on the slope the wheels are standing on.
     //
     // Newton along the normal: N = m*g*cos(theta), so the friction ceiling is mu*m*g*cos(theta) and the
@@ -1101,15 +1136,18 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     }
 
     // Advance the engine speed the tacho and the turbo see, and step the boost towards its target.
-    // Two cases, sharing one boost lag afterwards:
+    // Three cases, sharing one boost lag afterwards:
+    //   handbrake - the clutch is out, so the crank is disconnected from the wheels and falls back to
+    //               idle regardless of road speed or throttle. This is the only case besides the air
+    //               where the engine is not a read of the gearing; docs/powertrain.md §1.3.
     //   grounded - the crank is locked to the wheels through the gearing, so this is a pure read of the
     //              speed the vehicle just reached. That holds THROUGH A SHIFT as well: a shift is a torque
     //              interruption (see forwardDriveAccel), not a free-rev, so the new gear's rpm appears
     //              immediately and only the easing below smooths the step. There is deliberately no
     //              "blip" between gears.
     //   airborne - the wheels are unloaded, so the crank is no longer tied to road speed and free-revs
-    //              towards the throttle (docs §1.4). This is the ONLY case that free-revs.
-    private void updateEngineSpeed(boolean grounded, double throttle) {
+    //              towards the throttle (docs §1.4).
+    private void updateEngineSpeed(boolean grounded, double throttle, boolean handbrake) {
         if (this.powertrain == null) {
             return;
         }
@@ -1122,15 +1160,20 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.boost = 0.0;
             return;
         }
-        double target = grounded
-                ? (this.wheelSpin
-                        // Tires slipping: the crank is no longer tied to road speed either, so it free-revs
-                        // towards the throttle exactly as it does in the air. Without this the vehicle
-                        // standing still on a slope pinned the tacho at idle (rpmAt(0, gear) == idle) while
-                        // the driver held full throttle - the "the engine is not even turning" report.
-                        ? this.powertrain.airborneRpm(throttle, this.displayRpm, DT)
-                        : this.powertrain.rpmAt(this.speed, this.gear))
-                : this.powertrain.airborneRpm(throttle, this.displayRpm, DT);
+        double target;
+        if (handbrake) {
+            target = this.powertrain.idleRpm();
+        } else if (grounded) {
+            target = this.wheelSpin
+                    // Tires slipping: the crank is no longer tied to road speed either, so it free-revs
+                    // towards the throttle exactly as it does in the air. Without this the vehicle
+                    // standing still on a slope pinned the tacho at idle (rpmAt(0, gear) == idle) while
+                    // the driver held full throttle - the "the engine is not even turning" report.
+                    ? this.powertrain.airborneRpm(throttle, this.displayRpm, DT)
+                    : this.powertrain.rpmAt(this.speed, this.gear);
+        } else {
+            target = this.powertrain.airborneRpm(throttle, this.displayRpm, DT);
+        }
         // Ease towards the target HERE, at the single place both consumers read, rather than in the HUD and
         // the sound mixer separately. Two reasons:
         //   - the raw value steps by thousands of rpm in one tick on a shift, so neither the needle nor the
@@ -1139,8 +1182,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         //     that window, making the sweep land exactly as the gearbox re-engages. A fixed rate used to
         //     finish in ~4 ticks and leave the revs parked for the rest of a 10-tick shift.
         // Airborne is a continuous free-rev and is eased by its own time constant, so it passes through.
-        if (grounded) {
-            this.displayRpm += (target - this.displayRpm) * Powertrain.displayEase(this.shiftTimer);
+        // The handbrake is a step target like a shift's, so it uses the base display response instead.
+        if (grounded || handbrake) {
+            this.displayRpm += (target - this.displayRpm)
+                    * Powertrain.displayEase(handbrake ? 0 : this.shiftTimer);
         } else {
             this.displayRpm = target;
         }
@@ -1781,19 +1826,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // cooling outpaces its firing never reaches its `heat` cap at all. The overheat latch clears only
         // at heat 0, so the trigger cannot be tapped through it.
         boolean trigger = gunner instanceof Player && this.isFiring(gunner);
-        // `fire mode` gate. `pressed` is the RISING edge of the trigger and is consumed here, ahead of the
-        // returns below, so the edge is never missed while cooling or reloading - a press during the
-        // interval is simply dropped (at rpm 600 that window is 2 ticks).
+        // The RISING edge of the trigger (`pressed`) is recorded here but only CONSUMED once every readiness
+        // gate below has passed. A press made while the gun cannot actually shoot - mid shot interval, cooling
+        // out of an overheat, rack empty and reloading - is therefore spent and thrown away, and the trigger
+        // must be released and pressed again for the next round. It is deliberately NOT latched, so a press
+        // held through a reload never "catches up" with a shot the moment the rack fills.
         boolean pressed = trigger && !state.triggerHeld;
         state.triggerHeld = trigger;
-        // "rapid": a press commits the gun to a burst of `rapid number` rounds (see WeaponDef.rapid), so
-        // from here on it fires while the BURST is alive rather than while the trigger is held. A press
-        // during an already-running burst is deliberately ignored - re-tapping must not extend or restart
-        // it, which is what keeps the burst length equal to what the pack asked for.
-        if (weapon.rapid() && pressed && state.burstLeft <= 0) {
-            state.burstLeft = weapon.rapidCount();
-        }
-        boolean burstActive = state.burstLeft > 0;
+
         state.heat = Math.max(0, state.heat - weapon.coolingPerTick());
         if (state.heat <= 0) {
             state.overheated = false; // fully cooled: the gun is ready again
@@ -1805,13 +1845,26 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // The magazine top-up runs ahead of every firing gate below, so it is never skipped by the heat
         // latch or the shot interval. Firing does not interact with it at all - see updateReload.
         this.updateReload(state, weapon, gunnerPlayer);
-        // Heat, the shot interval and the ammo are shared by every fire mode; only the weapon's RIGHT to
-        // fire this tick differs (a live burst or a held trigger). Note that a burst outlives the trigger:
-        // releasing the button mid-burst does not stop it, because the press already committed to the whole
-        // burst - and for the same reason the dry-rack and overheat returns below end the burst on the spot
-        // (see the deferred `burstLeft` decrement).
-        if (state.overheated || state.shotCooldown > 0) {
-            return; // locked out by heat, or between rounds
+
+        // READINESS: "the weapon is ready to fire THIS tick". Heat and the shot interval are shared by every
+        // fire mode; the ammo below is the last gate because spending it has side effects. A press made while
+        // this is false is dropped rather than queued (see `pressed` above).
+        boolean ready = !state.overheated && state.shotCooldown <= 0;
+        boolean canPress = ready && (weapon.magazineFed() ? state.magazine > 0
+                : gunnerPlayer.getAbilities().instabuild || weapon.ammoItem() != Items.AIR);
+
+        // "rapid": a press commits the gun to a burst of `rapid number` rounds (see WeaponDef.rapid), so from
+        // here on it fires while the BURST is alive rather than while the trigger is held. The burst starts
+        // only on a press made while the gun is actually ready, so pressing during a reload cannot arm one. A
+        // press during an already-running burst is ignored - re-tapping must not extend or restart it, which is
+        // what keeps the burst length equal to what the pack asked for.
+        if (weapon.rapid() && canPress && pressed && state.burstLeft <= 0) {
+            state.burstLeft = weapon.rapidCount();
+        }
+        boolean burstActive = state.burstLeft > 0;
+
+        if (!ready) {
+            return; // locked out by heat, or between rounds: nothing to fire, and no press to keep
         }
         if (weapon.rapid()) {
             if (!burstActive) {
@@ -1831,7 +1884,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // backpack, one round per shot. Nothing to spend = the trigger is dry this tick.
         if (weapon.magazineFed()) {
             if (state.magazine <= 0) {
-                return; // rack empty: hold fires nothing until the reload puts a round in
+                state.burstLeft = 0; // dry rack: this trigger is spent, do not resume it after the reload
+                return;
             }
             state.magazine--;
         } else if (!gunnerPlayer.getAbilities().instabuild) {
@@ -1840,7 +1894,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 return; // no valid round configured and not in creative
             }
             if (takeRounds(gunnerPlayer, ammo, 1) < 1) {
-                return; // belt empty: hold fires nothing
+                state.burstLeft = 0; // belt empty: this trigger is spent, do not resume it after the reload
+                return;
             }
         }
 
@@ -1944,6 +1999,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         double spread = weapon.spread();
         Vec3 muzzle;
         Vec3 fire;
+        // The finished round velocity (muzzle + the launcher's own motion). Filled by both aim branches below;
+        // see the INERTIA note in the muzzle branch.
+        Vec3 roundVel;
         TurretView muzzleRig = part.muzzle();
         if (muzzleRig != null && muzzleRig.cameraOffset() != null) {
             // Muzzle data is authored in the TURRET's own frame (turret origin = the chassis mount bone
@@ -1962,20 +2020,35 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 muzzle = local.yRot(-this.getYRot() * (float) (Math.PI / 180.0))
                         .add(this.getX(), this.getY(), this.getZ());
             }
-            // Follow the turret's ACTUAL (slewed, limit-clamped) aim. With an aim packet the client already
-            // sent the zeroed world point under that barrel (it alone knows the sight anchor, which comes
-            // from the client-side model rig); before the first packet the seat-eye zeroing is derived here
-            // from the same turret direction.
+            // Fly along the TURRET'S OWN AIM - the same `turretAimDir(ta)` that drives the rendered barrel and
+            // the gunner's reticle. There must be exactly one direction in play.
+            //
+            // ⚠️ Do NOT re-aim at the client's `aim.target()`. That point is cast from the gunner's EYE, while
+            // the round leaves the MUZZLE, and the two are not the same point: taking `target - muzzle` bends
+            // the round away from the barrel by the eye/muzzle parallax, so it visibly flies in a direction the
+            // barrel does not point at - worse the closer the target is (about 5.7 deg at 8 blocks, 1.1 deg at
+            // 64). The client's aim still zeroes the turret's traversal, which is what it is for.
             Vec3 centre = ta != null ? this.turretAimDir(ta) : gunner.getLookAngle();
-            if (aim != null) {
-                Vec3 d = aim.target().subtract(muzzle);
-                if (d.lengthSqr() >= 1.0e-8) {
-                    centre = d.normalize();
-                }
-            } else if (ta != null) {
+            if (ta == null) {
                 centre = this.zeroedFire(gunner, muzzle, centre, weapon);
             }
             fire = spread > 0.0 ? scatter(centre, spread, this.random) : centre;
+            // INERTIA: the round inherits the launcher's own velocity, so a moving gun throws it ahead of the
+            // barrel (and a retreating one throws it back) instead of the round always leaving at exactly the
+            // muzzle velocity relative to the ground.
+            //
+            // `lastTickDisplacement` is this vehicle's metres-per-tick step, so *20 turns it into m/s - the same
+            // unit `initial speed` is authored in. The velocities are summed and the total is used as-is, so the
+            // round's speed over the ground really is muzzle + platform. Renormalising back to the muzzle speed
+            // (which this used to do) made every round travel at exactly the speed the launcher could reach, so
+            // driving forward could run into a shell still in the air and blow the shooter up.
+            //
+            // `fire` itself is kept as a UNIT direction: the projected reticle and the [gunfire] diagnostic both
+            // read it as a direction, and the reticle deliberately ignores the ground-frame drift the platform
+            // adds - it marks where the barrel points (the gunner's aim). See GunnerCrosshair.
+            Vec3 muzzleVel = fire.scale(Math.max(0.0, weapon.initialSpeed()));
+            Vec3 platformVel = this.lastTickDisplacement.scale(20.0);
+            roundVel = platformVel.lengthSqr() > 1.0e-6 ? muzzleVel.add(platformVel) : muzzleVel;
             Vec3 aimT = aim != null ? aim.target() : null;
             HaloOmniMotive.LOGGER.info(
                     "[gunfire] rig aimUsed={} muzzle=({},{},{}) target=({},{},{}) fire=({},{},{})",
@@ -2000,12 +2073,19 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             muzzle = new Vec3(this.getX() + rotated.x, this.getY() + rotated.y, this.getZ() + rotated.z)
                     .add(look.scale(0.8));
             fire = look;
+            // Same inertia as the muzzle-rig branch: this round inherits the launcher's own motion too.
+            Vec3 muzzleVelLegacy = fire.scale(Math.max(0.0, weapon.initialSpeed()));
+            Vec3 platformVelLegacy = this.lastTickDisplacement.scale(20.0);
+            roundVel = platformVelLegacy.lengthSqr() > 1.0e-6 ? muzzleVelLegacy.add(platformVelLegacy)
+                    : muzzleVelLegacy;
         }
 
-        LargeCaliberBulletEntity.shoot(this.level(), gunner, muzzle, fire,
-                weapon.initialSpeed(), (float) weapon.damage(),
+        // Spawn with the COMPLETE velocity (muzzle + platform), not a direction plus speed: normalising inside
+        // the spawn would throw the inherited part away again.
+        LargeCaliberBulletEntity.shootVelocity(this.level(), gunner, muzzle, roundVel,
+                (float) weapon.damage(),
                 weapon.decayStart(), weapon.range(), weapon.lifeTicks(), weapon.explosion(),
-                weapon.sound());
+                weapon.sound(), weapon.textureSpec(), weapon.smokeTrail());
         // A round has left the barrel: announce it. Placed after the spawn rather than at the top of the
         // method so a slot with no seat (the early return above) never counts a shot that did not happen -
         // the client plays one sound per count, and a phantom count would be an audible extra round.
@@ -2120,6 +2200,11 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // so a turret whose gunner stepped out still traverses back to neutral at its own speed instead of
     // snapping. -1 = no turret has been manned on this vehicle yet.
     private int lastTurretSlot = -1;
+
+    // The vehicle's world displacement over its last physics tick, in metres (see runPhysicsAndMove). Used to
+    // give a fired round the launcher's velocity: a gun moving at speed throws its round FORWARD of the barrel,
+    // the way it does in reality.
+    private Vec3 lastTickDisplacement = Vec3.ZERO;
 
     // Server-only, each tick: advance + publish the turret's aim, firing state and heat so every client
     // renders the turret the same way (see VehiclePartLayer / TurretPartAnimation). The turret SLEWS
@@ -2466,6 +2551,17 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
     }
 
+    // Server -> tracking clients: the brake-light state. Edge-triggered, plus a periodic re-send while
+    // braking so a client that starts tracking mid-brake still receives it. A custom payload because this
+    // class cannot add another SynchedEntityData field (see the warning at the accessor block).
+    private void syncBrakingState() {
+        if (this.braking != this.lastSentBraking || (this.braking && this.tickCount % 10 == 0)) {
+            this.lastSentBraking = this.braking;
+            PacketDistributor.sendToPlayersTrackingEntity(this,
+                    new VehicleBrakeStatePayload(this.getId(), this.braking));
+        }
+    }
+
     // Re-initialize the client's physics state from the synced (server-authoritative) values when
     // resuming local prediction after the vehicle was a remote/parked entity. Only the local
     // driver's client runs this.
@@ -2474,6 +2570,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.velocityYaw = this.getYRot();
         this.yawRate = 0.0;
         this.drifting = false;
+        this.handbrake = false; // a fresh prediction starts unbraked; the first tick re-reads the key
+        this.braking = false;
+        this.remoteBraking = false;
+        this.lastSentBraking = false;
         this.recovering = false;
         this.slip = 0.0;
         this.driftTimer = 0.0;
@@ -2558,11 +2658,18 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.wheelSpin = false; // ...and the same for wheel slip: nothing is touching the ground
             // The pedal still counts: revving in mid-air is exactly when the loaded/coasting character should
             // follow the driver's foot, since the engine is free-revving on throttle alone (docs §1.4).
-            Player airPedal = this.getControllingPassenger() instanceof Player p ? p : null;
-            this.throttleLevel = airPedal == null ? 0.0 : Math.min(1.0, Math.abs(airPedal.zza));
+            // The handbrake still cuts the pedal, and the engine falls to idle even with no wheels loaded.
+            Player airDriver = this.getControllingPassenger() instanceof Player p ? p : null;
+            boolean airHandbrake = this.isHandbrakeHeld(airDriver);
+            this.handbrake = airHandbrake;
+            // Brake lights still work in the air (the pedal/handbrake is a driver input, not a contact
+            // state); same pedal definition as the grounded branch.
+            boolean airW = airDriver != null && airDriver.zza > 0.0f;
+            boolean airS = airDriver != null && airDriver.zza < 0.0f;
+            this.braking = airHandbrake || (airS && !this.reversing) || (airW && this.reversing);
+            this.throttleLevel = airDriver == null || airHandbrake ? 0.0 : Math.min(1.0, Math.abs(airDriver.zza));
             this.slip = 0.0;
             this.shiftTimer = 0; // no shift survives a jump: land in gear rather than mid-shift
-            Player airDriver = this.getControllingPassenger() instanceof Player p ? p : null;
             boolean a = airDriver != null && airDriver.xxa > 0.0f;
             boolean d = airDriver != null && airDriver.xxa < 0.0f;
             boolean steering = a != d;
@@ -2572,7 +2679,13 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             // The wheels are unloaded, so the engine is no longer tied to road speed: it free-revs
             // towards the throttle (docs/powertrain.md §1.4). Purely the tacho and the turbo's boost -
             // the frozen flight physics below is untouched.
-            this.updateEngineSpeed(false, airDriver != null ? airDriver.zza : 0.0f);
+            this.updateEngineSpeed(false, airHandbrake || airDriver == null ? 0.0f : airDriver.zza, airHandbrake);
+        }
+        // Brake-light state is visual and needs no physics tick, but it must follow the PEDAL, including
+        // the stationary handbrake/brake-hold case. Push it from the server (edge + periodic re-send) so
+        // every observer sees the same brake light; the local driver reads its own field directly.
+        if (!this.level().isClientSide) {
+            this.syncBrakingState();
         }
         // Gravity supplies the downward speed; move() collision settles the vehicle on the terrain
         // and drops it off ledges. Obstacles up to 2 blocks are auto-stepped by vanilla maxUpStep
@@ -2602,6 +2715,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
         Vec3 disp = new Vec3(h.x, -this.fallSpeed * DT, h.z);
         this.setDeltaMovement(disp);
+        // World-space displacement this tick, in metres. Kept because a round fired from a MOVING vehicle
+        // inherits the launcher's velocity (see fireWeapon), and `getDeltaMovement()` cannot be used for that:
+        // it is this per-tick step, and it is rewritten every tick (including by gravity alone).
+        this.lastTickDisplacement = disp;
         if (debugLog) {
             HaloOmniMotive.LOGGER.info("vehicle_wheel move pre  pos={} disp=({},{},{}) speed={} fall={}",
                     this.position(), (float) disp.x, (float) disp.y, (float) disp.z, (float) this.speed, (float) this.fallSpeed);
@@ -2719,16 +2836,26 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
 
     private void updatePhysics() {
         Player driver = this.getControllingPassenger() instanceof Player p ? p : null;
+        // Handbrake: the driver holding SPACE. Set before the pedal so the engine sees "off throttle"
+        // in the same tick, and before updateLongitudinal so it cannot drive through the handbrake.
+        boolean handbrake = this.isHandbrakeHeld(driver);
+        this.handbrake = handbrake;
         boolean w = driver != null && driver.zza > 0.0f;
         boolean s = driver != null && driver.zza < 0.0f;
         boolean a = driver != null && driver.xxa > 0.0f;
         boolean d = driver != null && driver.xxa < 0.0f;
+        // Brake-light state. This is the PEDAL / handbrake state, not a deceleration reading: S is the
+        // brake while driving forward, W is the brake while reversing, and the handbrake counts in both
+        // directions. A car held stationary on the brake has ~zero LONG_G, so deriving the light from
+        // acceleration would turn it off exactly when the driver is standing on the pedal.
+        this.braking = handbrake || (s && !this.reversing) || (w && this.reversing);
         double prevSpeed = this.speed; // for longitudinal G (accel/decel) this tick
 
         // The pedal, as the engine SOUND understands it: the component of the driver's input that asks the
         // engine to work. Forward while driving forward, backward while reversing (that is the accelerator in
-        // reverse, not a brake), and nothing otherwise - so coasting and braking are both "off throttle".
-        this.throttleLevel = driver == null ? 0.0
+        // reverse, not a brake), and nothing otherwise - so coasting, braking and the handbrake are "off
+        // throttle".
+        this.throttleLevel = driver == null || handbrake ? 0.0
                 : Math.min(1.0, Math.abs(this.reversing ? driver.zza : Math.max(0.0f, driver.zza)));
 
         // DEBUG: throttled diagnostics (server only, remove after tuning)
@@ -2737,8 +2864,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             // produced (GradePhysics). Both are logged because the whole feature is invisible otherwise:
             // -0.05 net on a 5 degree hill and "the vehicle feels slow" look identical from the outside.
             HaloOmniMotive.LOGGER.info("vehicle_wheel input zza={} xxa={} w={} s={} a={} d={} speed={} "
-                            + "drifting={} grade={}° gradeAccel={} m/s^2 mass={} mu={}",
-                    driver.zza, driver.xxa, w, s, a, d, (float) this.speed, this.drifting,
+                            + "drifting={} handbrake={} grade={}° gradeAccel={} m/s^2 mass={} mu={}",
+                    driver.zza, driver.xxa, w, s, a, d, (float) this.speed, this.drifting, handbrake,
                     String.format("%.1f", this.terrainPitch),
                     String.format("%.2f", this.gradeResistance()),
                     (int) this.mass, this.maxLateralG);
@@ -2786,7 +2913,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // EXCEPT while a shift is in progress, when the clutch is out and the crank free-revs off the
         // throttle instead (§2.4). The throttle is passed for that blip: it was irrelevant to the grounded
         // case before, so this call used to pass a literal 0.
-        this.updateEngineSpeed(true, driver != null ? driver.zza : 0.0f);
+        this.updateEngineSpeed(true, driver != null ? driver.zza : 0.0f, handbrake);
         this.updateGForces(prevSpeed);
     }
 
@@ -2846,6 +2973,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
 
     // Slip accumulation + drift state machine. Grip breaks when the accumulated INTENDED lateral G
     // exceeds the tire's grip limit (maxLateralG); recovery when the slide-G drops below maxLateralG*0.5.
+    // The handbrake is a second entry path that skips the load build-up entirely (see handbrakeHolding).
     private void updateSlipAndDrift(boolean steering, double intendedLatG) {
         if (steering) {
             this.slip = Math.min(this.slip + intendedLatG * DT, SLIP_CAP);
@@ -2857,16 +2985,28 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         float slide = Math.abs(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
         double slideG = slide / DRIFT_SLIDE_FULL_G_DEG;
 
+        // Holding the handbrake at speed keeps the rear locked and the tires in the slip state: enter
+        // unconditionally (no accumulated slip needed) and refuse the normal "released and recovered"
+        // exit while it is held. At walking pace there is no slide to hold, so it behaves as a brake.
+        boolean handbrakeHolding = this.handbrake && !this.reversing && this.speed > STOP_DRIFT_SPEED;
+
         if (this.drifting) {
             this.driftTimer += DT;
             // Ends once released and the slide drops below the grip-recovery threshold, or when the
             // vehicle effectively stops. Gated on DRIFT_MIN_TIME so rapid taps don't kill a fresh drift.
-            if ((this.driftTimer > DRIFT_MIN_TIME && !steering && slideG < this.maxLateralG * 0.5) || this.speed < STOP_DRIFT_SPEED) {
+            if (!handbrakeHolding
+                    && ((this.driftTimer > DRIFT_MIN_TIME && !steering && slideG < this.maxLateralG * 0.5)
+                            || this.speed < STOP_DRIFT_SPEED)) {
                 this.drifting = false;
                 this.recovering = true;
                 this.driftTimer = 0.0;
                 this.slip = 0.0; // grip re-engages: clear the spent load so a re-drift has to re-accumulate it
             }
+        } else if (handbrakeHolding) {
+            this.drifting = true;
+            this.recovering = false;
+            this.slip = 0.0;
+            this.driftTimer = 0.0;
         } else if (!this.reversing) {
             // Steering-driven entry: sustained steering overloads the grip (needs built-up slip so a
             // casual tap doesn't re-slip). Slide-driven entry: a large EXISTING slide - e.g. the driver
@@ -2892,6 +3032,24 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // POSITIVE when that ground rises towards the front (it costs speed), NEGATIVE downhill (it
         // adds speed), zero on the flat. Signature, derivation and the traction limit: GradePhysics.
         double gradeAccel = this.gradeResistance();
+        // Handbrake: the clutch is out, so the engine cannot drive either way (no W, no reverse). The
+        // locked rear axle scrubs speed at handbrakeAccel(), and because the wheels are not being
+        // driven, wheelSpin is cleared. No reverse is engaged while the handbrake is held; the slope
+        // still acts afterwards, so gravity can beat the handbrake on a steep enough hill.
+        if (this.handbrake) {
+            double decel = this.handbrakeAccel() * DT;
+            if (forward > 0.0) {
+                forward = Math.max(0.0, forward - decel);
+            } else if (forward < 0.0) {
+                forward = Math.min(0.0, forward + decel);
+            }
+            if (forward == 0.0) {
+                this.reversing = false;
+            }
+            forward = this.applyGrade(forward, gradeAccel);
+            this.wheelSpin = false;
+            return forward;
+        }
         if (this.reversing) {
             if (s) {
                 // Reverse drive: the same torque curve and turbo, geared through `reverse ratio`
@@ -3011,7 +3169,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // it locks the velocity to the heading.
     private double updateLateral(double lateral) {
         if (this.drifting) {
-            double latDecay = this.brakeAccel() * DT; // lateral loss at the same efficiency as braking
+            // The handbrake keeps the rear sliding: it can only scrub a fraction of the lateral grip a
+            // rolling tire would, so the slide is carried instead of being wiped out at braking rate.
+            double latDecay = this.brakeAccel()
+                    * (this.handbrake ? HANDBRAKE_LATERAL_GRIP : 1.0) * DT;
             if (Math.abs(lateral) <= latDecay) {
                 lateral = 0.0;
             } else {
@@ -3444,6 +3605,11 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private void spawnTireSmoke() {
         double slide = Math.abs(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
         int count = (int) Math.round(Mth.clamp(slide / 45.0 * 4.0, 0.0, 4.0));
+        // A straight-line handbrake lock-up has ~0 slide angle but the rear tires are still scrubbing,
+        // so it keeps a minimum plume instead of falling through the slide-scaled count.
+        if (this.handbrake) {
+            count = Math.max(count, HANDBRAKE_SMOKE_COUNT);
+        }
         if (count <= 0) {
             return;
         }
@@ -3940,6 +4106,19 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             return this.entityData.get(REVERSING);
         }
         return this.reversing;
+    }
+
+    // Brake-light state for the `braking` light_bloom condition. The local driver uses its own pedal /
+    // handbrake state; a remote client uses the value pushed by VehicleBrakeStatePayload (the server
+    // cannot add another synched entity-data field - see the warning at the accessor block).
+    public boolean isBraking() {
+        return this.level().isClientSide && !this.isControlledByLocalInstance()
+                ? this.remoteBraking : this.braking;
+    }
+
+    // Client-side receiver for VehicleBrakeStatePayload.
+    public void setRemoteBraking(boolean braking) {
+        this.remoteBraking = braking;
     }
 
     // Current speed for the HUD: the local driver uses its predicted speed, remote/parked vehicles

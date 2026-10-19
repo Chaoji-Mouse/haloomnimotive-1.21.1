@@ -23,8 +23,13 @@ public class LargeCaliberBulletRenderer extends EntityRenderer<LargeCaliberBulle
     public static final ResourceLocation TEXTURE =
             ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/entity/bullet.png");
 
-    // Half-width of the drawn quad in blocks (the round's on-screen size).
+    // Half-width of the drawn quad in blocks when the weapon names no `texture_size`.
     private static final float SIZE = 0.25f;
+
+    // Floor on the glow's size, in multiples of the round's half-size. A round is a few pixels on screen, so a
+    // glow at the round's own scale is not visible at all; this keeps the flash readable however small
+    // `flash_size` is authored. Raise the pack's `flash_size` for a bigger bloom.
+    private static final float FLASH_MIN_SCALE = 3.0f;
 
     public LargeCaliberBulletRenderer(EntityRendererProvider.Context context) {
         super(context);
@@ -33,30 +38,45 @@ public class LargeCaliberBulletRenderer extends EntityRenderer<LargeCaliberBulle
     @Override
     public void render(LargeCaliberBulletEntity entity, float entityYaw, float partialTick,
             PoseStack poseStack, MultiBufferSource bufferSource, int packedLight) {
+        // The round's own look, from the firing weapon's `texture` block (synced entity data). A weapon that
+        // names no texture - or names one the pack does not ship - keeps the built-in round (see
+        // WeaponTextureSpec), so a typo can never show the missing-texture tile.
+        ResourceLocation texture = entity.getLookTexture();
+        if (texture == null) {
+            texture = TEXTURE;
+        }
+        float size = entity.getLookSize();
         poseStack.pushPose();
         // Face the camera like a vanilla thrown item; the texture's up stays screen-up.
         poseStack.mulPose(this.entityRenderDispatcher.cameraOrientation());
         poseStack.mulPose(Axis.YP.rotationDegrees(180.0f));
         Matrix4f matrix = poseStack.last().pose();
         PoseStack.Pose pose = poseStack.last();
-        VertexConsumer consumer = bufferSource.getBuffer(RenderType.entityCutoutNoCull(TEXTURE));
-        this.addVertex(consumer, matrix, pose, -SIZE, -SIZE, 0.0f, 1.0f, packedLight);
-        this.addVertex(consumer, matrix, pose, SIZE, -SIZE, 1.0f, 1.0f, packedLight);
-        this.addVertex(consumer, matrix, pose, SIZE, SIZE, 1.0f, 0.0f, packedLight);
-        this.addVertex(consumer, matrix, pose, -SIZE, -SIZE, 0.0f, 1.0f, packedLight);
-        this.addVertex(consumer, matrix, pose, SIZE, SIZE, 1.0f, 0.0f, packedLight);
-        this.addVertex(consumer, matrix, pose, -SIZE, SIZE, 0.0f, 0.0f, packedLight);
+        // The round itself is drawn EMISSIVE: a tracer round is its own light source, so it must not be shaded
+        // by the time of day, fog or the block light where it happens to be. Its alpha is NOT used as a cutout
+        // (the artwork is a glow, so treating it as solid geometry is what makes it read as a lit tracer).
+        //
+        // The round's `flash_texture` is NOT drawn here: that is a screen-space bloom, handled by
+        // BulletGlowLayer, so it is neither dimmed by world light nor hidden by anything the round passes.
+        VertexConsumer consumer = bufferSource.getBuffer(RenderType.entityTranslucentEmissive(texture));
+        this.addVertex(consumer, matrix, pose, -size, -size, 0.0f, 1.0f);
+        this.addVertex(consumer, matrix, pose, size, -size, 1.0f, 1.0f);
+        this.addVertex(consumer, matrix, pose, size, size, 1.0f, 0.0f);
+        this.addVertex(consumer, matrix, pose, -size, -size, 0.0f, 1.0f);
+        this.addVertex(consumer, matrix, pose, size, size, 1.0f, 0.0f);
+        this.addVertex(consumer, matrix, pose, -size, size, 0.0f, 0.0f);
         poseStack.popPose();
         super.render(entity, entityYaw, partialTick, poseStack, bufferSource, packedLight);
     }
 
+    // A round vertex: full-bright (the round is its own light) andwhite, so the artwork's own colours show.
     private void addVertex(VertexConsumer consumer, Matrix4f matrix, PoseStack.Pose pose,
-            float x, float y, float u, float v, int packedLight) {
+            float x, float y, float u, float v) {
         consumer.addVertex(matrix, x, y, 0.0f)
                 .setColor(255, 255, 255, 255)
                 .setUv(u, v)
                 .setOverlay(OverlayTexture.NO_OVERLAY)
-                .setLight(packedLight)
+                .setLight(0xF000F0)
                 .setNormal(pose, 0.0f, 0.0f, 1.0f);
     }
 
@@ -65,3 +85,5 @@ public class LargeCaliberBulletRenderer extends EntityRenderer<LargeCaliberBulle
         return TEXTURE;
     }
 }
+
+

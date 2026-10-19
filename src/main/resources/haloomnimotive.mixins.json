@@ -4,6 +4,7 @@
   "package": "com.cmhh.haloomnimotive.mixin",
   "compatibilityLevel": "JAVA_21",
   "mixins": [
+    "LivingEntityJumpingAccessor",
     "ProjectileUtilMixin"
   ],
   "client": [

@@ -6,6 +6,7 @@ import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
 import com.cmhh.haloomnimotive.pack.model.PartAppearance;
 import com.cmhh.haloomnimotive.pack.model.SeatDef;
 import com.cmhh.haloomnimotive.pack.model.WeaponDef;
+import com.cmhh.haloomnimotive.pack.model.WeaponTextureSpec;
 
 import com.mojang.blaze3d.systems.RenderSystem;
 
@@ -41,7 +42,68 @@ public final class GunnerCrosshair {
     private static final int CROSSHAIR_SIZE = 16; // crosshair_hmg.png is 16x16
     private static final int CROSSHAIR_HALF = CROSSHAIR_SIZE / 2;
 
+    private static long fovLogMs;
+
+    // The scoped camera asks for the impact point during Camera.setup, then the HUD asks again later in
+    // the same frame. The point is camera-orientation independent, so cache it per frame instead of
+    // running the bounded block/entity raycast twice.
+    private static long impactFrame = Long.MIN_VALUE;
+    private static Vec3 impactCache;
+    private static boolean impactCacheValid;
+
     private GunnerCrosshair() {
+    }
+
+    // The world point the next round would stop at, from the turret's CURRENT (synced) aim and the same
+    // zeroing the real shot uses. Public because the scoped camera looks at this point.
+    public static Vec3 impactPoint(Minecraft mc, VehicleWheelEntity vehicle, SeatDef seat,
+                                   PartAppearance part, float partialTick) {
+        if (mc.level == null || mc.player == null || part.weapons().isEmpty()) {
+            return null;
+        }
+        long frame = mc.getFrameTimeNs();
+        if (frame == impactFrame && impactCacheValid) {
+            return impactCache;
+        }
+        impactFrame = frame;
+        impactCacheValid = true;
+        impactCache = null;
+
+        WeaponDef weapon = part.weapons().get(0); // first spec drives firing (VehicleWheelEntity)
+        // Where the barrel ACTUALLY points (the turret slews toward the gunner's request at the part's
+        // traverse speed and stops at its limits), which is the direction the round follows - not the
+        // request itself. Both this and the sent aim come from the same synced turret state.
+        Vec3 dir = SeatCameraAnchor.turretAimDirection(vehicle, partialTick);
+        boolean hasMuzzle = part.muzzle() != null && part.muzzle().cameraOffset() != null;
+        Vec3 origin;
+        if (hasMuzzle) {
+            // Muzzle in the TURRET's own frame: turret origin (chassis mount bone pivot) + muzzle rig,
+            // matching the frame the muzzle data is authored in (NOT the gunner seat, which sits below).
+            origin = SeatCameraAnchor.muzzleWorld(vehicle, seat.turretIndex(), part.muzzle(), partialTick);
+            if (origin == null) {
+                return null; // mount not resolvable this frame
+            }
+        } else {
+            origin = legacyOrigin(vehicle, seat, dir, partialTick);
+        }
+        double maxDist = weapon.range() > 0.0 ? weapon.range() : 256.0;
+        Vec3 fire = dir;
+        if (hasMuzzle) {
+            // Zero on the ACTUAL eye (the anchor the fixed centre crosshair is rendered from - the FP
+            // turret-view anchor, or the third-person chase anchor), matching the aim the client sends
+            // the server, so the marker lands where the real zeroed round does.
+            Vec3 eye = actualAimOrigin(mc, vehicle, mc.player, partialTick);
+            Vec3 target = surfaceTarget(mc.level, mc.player, eye, dir, maxDist);
+            Vec3 d = target.subtract(origin);
+            if (d.lengthSqr() >= 1.0e-8) {
+                fire = d.normalize();
+            }
+        }
+        // Straight, range-bounded ray from the muzzle = where the (near-hitscan) round stops. The old
+        // per-tick ballistics here raycast ~1000 blocks per frame in open air and caused a stutter when
+        // the aim crossed a block edge into the sky.
+        impactCache = surfaceTarget(mc.level, mc.player, origin, fire, maxDist);
+        return impactCache;
     }
 
     // --- TEMP DIAGNOSTICS (remove once the vehicle-tilt mismatch is settled) ---
@@ -72,41 +134,14 @@ public final class GunnerCrosshair {
         if (part == null || part.crosshair() == null || part.weapons().isEmpty()) {
             return; // the part gates the crosshair via its `crosshair` field; absent = never drawn
         }
-        WeaponDef weapon = part.weapons().get(0); // first spec drives firing (VehicleWheelEntity)
-
-        // Where the barrel ACTUALLY points (the turret slews toward the gunner's request at the part's
-        // traverse speed and stops at its limits), which is the direction the round follows - not the
-        // request itself. Both this and the sent aim come from the same synced turret state.
+        // Where the (near-hitscan) round actually stops. Shared with the scoped camera, which looks at
+        // this exact point so the projected marker sits at the screen centre.
+        Vec3 hit = impactPoint(mc, vehicle, seat, part, partialTick);
+        if (hit == null) {
+            return; // muzzle/mount not resolvable this frame
+        }
+        // Only for the temporary [mark] diagnostic below.
         Vec3 dir = SeatCameraAnchor.turretAimDirection(vehicle, partialTick);
-        boolean hasMuzzle = part.muzzle() != null && part.muzzle().cameraOffset() != null;
-        Vec3 origin;
-        if (hasMuzzle) {
-            // Muzzle in the TURRET's own frame: turret origin (chassis mount bone pivot) + muzzle rig,
-            // matching the frame the muzzle data is authored in (NOT the gunner seat, which sits below).
-            origin = SeatCameraAnchor.muzzleWorld(vehicle, seat.turretIndex(), part.muzzle(), partialTick);
-            if (origin == null) {
-                return; // mount not resolvable this frame
-            }
-        } else {
-            origin = legacyOrigin(vehicle, seat, dir, partialTick);
-        }
-        double maxDist = weapon.range() > 0.0 ? weapon.range() : 256.0;
-        Vec3 fire = dir;
-        if (hasMuzzle) {
-            // Zero on the ACTUAL eye (the anchor the fixed centre crosshair is rendered from - the FP
-            // turret-view anchor, or the third-person chase anchor), matching the aim the client sends
-            // the server, so the marker lands where the real zeroed round does.
-            Vec3 eye = actualAimOrigin(mc, vehicle, mc.player, partialTick);
-            Vec3 target = surfaceTarget(mc.level, mc.player, eye, dir, maxDist);
-            Vec3 d = target.subtract(origin);
-            if (d.lengthSqr() >= 1.0e-8) {
-                fire = d.normalize();
-            }
-        }
-        // Straight, range-bounded ray from the muzzle = where the (near-hitscan) round stops. The old
-        // per-tick ballistics here raycast ~1000 blocks per frame in open air and caused a stutter when
-        // the aim crossed a block edge into the sky.
-        Vec3 hit = surfaceTarget(mc.level, mc.player, origin, fire, maxDist);
 
         int[] scr = project(mc, hit);
         if (scr == null) {
@@ -207,6 +242,15 @@ public final class GunnerCrosshair {
     // (actualAimOrigin): third person puts the camera behind the anchor but on this same line, so the aim
     // line is identical either way, and the anchor cannot end up buried in terrain behind the vehicle.
     public static Vec3 aimDirection(Minecraft mc) {
+        // While scoped the camera is slaved to the IMPACT point, so the camera look is no longer the
+        // player's request. Use the raw look captured before the scope offset - that is the direction
+        // the turret should traverse toward, and the direction the wandering centre marker shows.
+        if (HaloOmniMotiveClient.isGunnerZoomActive()) {
+            Vec3 raw = HaloOmniMotiveClient.scopeRawAimDirection();
+            if (raw != null && raw.lengthSqr() > 1.0e-8) {
+                return raw.normalize();
+            }
+        }
         org.joml.Vector3f look = mc.gameRenderer.getMainCamera().getLookVector();
         Vec3 dir = new Vec3(look.x(), look.y(), look.z());
         if (dir.lengthSqr() < 1.0e-8) {
@@ -230,6 +274,22 @@ public final class GunnerCrosshair {
         return origin != null ? origin : rider.getEyePosition();
     }
 
+    // Screen position of the raw (pre-scope) aim direction. While scoped the camera looks at the impact
+    // point instead, so this is where the ORIGINAL centre crosshair is drawn: a wandering marker showing
+    // what the player is actually asking the turret to traverse toward. Null when scoped but the raw aim
+    // is behind the camera / the seat is unresolved.
+    public static int[] scopeMarkerScreen(Minecraft mc) {
+        Vec3 raw = HaloOmniMotiveClient.scopeRawAimDirection();
+        if (raw == null || mc.player == null || mc.level == null
+                || !(mc.player.getVehicle() instanceof VehicleWheelEntity)) {
+            return null;
+        }
+        // Project from the ACTUAL camera position (after Camera.setup, unlike the camera event), so the
+        // marker's screen position is exactly where that world direction lands this frame.
+        Vec3 camPos = mc.gameRenderer.getMainCamera().getPosition();
+        return project(mc, camPos.add(raw.scale(32.0)));
+    }
+
     // The first surface (nearest hittable block or entity, excluding the shooter's own vehicle) along the
     // ray origin->`look` up to `maxDist`, or the far point when the ray meets nothing. Mirrors the server
     // aim selection (VehicleWheelEntity.zeroedFire) so both sides pick the same point under the crosshair.
@@ -248,10 +308,19 @@ public final class GunnerCrosshair {
     }
 
     // World -> GUI-scaled screen pixels using the RENDERED camera (its position + rotation already carry
-    // the mod's chase-cam anchor and roll/pitch/kick), or null when the point is behind the camera. The
-    // projection mirrors GameRenderer.renderLevel: world -> camera by rotating with the inverse camera
-    // orientation, then the same perspective matrix at the frame's actual FOV (HaloOmniMotiveClient
-    // captures it in onComputeFov, so the reticle stays aligned with the world under the gunner RMB zoom).
+    // the mod's chase-cam anchor and roll/pitch/kick), or null when the point is behind the camera.
+    //
+    // ⚠️ THE FIELD OF VIEW IS RECOVERED FROM THE PROJECTION MATRIX ITSELF, never from a separately tracked
+    // value. A tracked FOV had to agree with whatever the renderer actually used, and it did not: with the
+    // game's FOV option at its default 70 the marker lined up, but at 120 it sat OUTSIDE the impact and at 30
+    // INSIDE it - the classic signature of projecting with a scale that is not the one on screen (the tracked
+    // value went through the mod's own zoom maths and vanilla's own field-of-view hook separately, so the two
+    // could disagree). Reading the FOV back out of the matrix removes the possibility of disagreement.
+    //
+    // For a perspective matrix built by Matrix4f.perspective(fovY, aspect, near, far), m11 = 1/tan(fovY/2)
+    // (verified for 30/70/90/110/120 degrees). So:
+    //     halfV = atan(1 / m11)                       -> fovY = 2 * halfV
+    //     halfH = atan(tan(halfV) * aspect)            (aspect from the window, as perspective() was fed)
     private static int[] project(Minecraft mc, Vec3 world) {
         Camera camera = mc.gameRenderer.getMainCamera();
         Vec3 camPos = camera.getPosition();
@@ -262,7 +331,25 @@ public final class GunnerCrosshair {
         if (rel.z() >= 0.0f) {
             return null; // behind the camera
         }
-        Matrix4f proj = mc.gameRenderer.getProjectionMatrix(HaloOmniMotiveClient.currentFrameFov);
+        // Use the REAL projection the world was rendered with (captured at AFTER_WEATHER), not one rebuilt
+        // from the FOV option: dynamic FOV and other mods' ComputeFov changes make those disagree, which
+        // shifts an off-centre world point on screen (and would make the wandering scope marker lie about
+        // where the raw aim is).
+        Matrix4f proj = HaloOmniMotiveClient.worldProjection;
+        double halfV = Math.atan(1.0 / proj.m11());
+        // TEMP DIAGNOSTIC: the tracked FOV versus the game's own FOV option, plus the frame's projection
+        // element. If these disagree, the reticle is projecting at a different scale than the world was drawn
+        // with - which is the only way a world point can land on the wrong pixel (the NDC -> pixel step itself
+        // is exact, so the field of view fed into the matrix is the thing that decides this).
+        long now = System.currentTimeMillis();
+        if (now - fovLogMs > 500L) {
+            fovLogMs = now;
+            HaloOmniMotive.LOGGER.info("[fov] tracked={} option={} recoveredFromMatrix={} m11={}",
+                    HaloOmniMotiveClient.currentFrameFov,
+                    mc.options.fov().get(),
+                    String.format("%.3f", Math.toDegrees(halfV) * 2.0),
+                    String.format("%.6f", proj.m11()));
+        }
         proj.transform(rel);
         if (rel.w() == 0.0f) {
             return null;
@@ -276,3 +363,5 @@ public final class GunnerCrosshair {
         return new int[]{(int) sx, (int) sy};
     }
 }
+
+

@@ -16,6 +16,12 @@
   "obb":[
     {"position":[0,0,0],"size":[0.5,0.25,0.5],"bone":"turret"}
   ],
+  "view":{
+    "first-person offset":{
+      "canzoom":true,
+      "zoom distance":1.5
+    }
+  },
   "weapon":[
     {
       "ammo":"rocket",
@@ -24,17 +30,18 @@
       "heat": 100,
       "cooldown": 4,
       "damage": 10,
-      "initial speed":300,
+      "initial speed":50,
       "spread": 3,
-      "range": 64,
-      "decay start": 32,
+      "range": 256,
+      "decay start": 64,
       "magazine type": "ammo rack",
       "magazine size": 2,
       "reload time": 20,
       "reload amount": 2,
       "fire mode": "rapid",
       "rapid number":2,
-      "life":1,
+      "life":16,
+      "smoke trail":true,
       "explosion":{
         "radius": 2,
         "damage": 20,
@@ -47,6 +54,12 @@
         "super_hit": "default_vehicle:sounds/appearance/weapon/super_hit",
         "kill": "default_vehicle:sounds/appearance/weapon/kill",
         "volume": 1
+      },
+      "texture": {
+        "entity_texture": "default_vehicle:textures/weapon/shell.png",
+        "texture_size": 1,
+        "flash_texture": "default_vehicle:textures/bloom/roc_flash.png",
+        "flash_size": 0.5
       }
     }
   ],

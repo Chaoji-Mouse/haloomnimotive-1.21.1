@@ -327,11 +327,15 @@ v2 还撞上一个物理事实：**这套引擎的换挡点就在红线上**（�
 #### 现在：换挡就是扭矩中断
 
 ```
-接地（grounded）：
-    rpm = rpmAt(|v|, 当前挡)        // 换挡前后都是这一条，没有第三个分支
+接地（grounded，未拉手刹）：
+    rpm = rpmAt(|v|, 当前挡)        // 换挡前后都是这一条
+手刹（handbrake，按住空格）：
+    rpm = idleRpm()                 // 离合器分离，与车速/油门无关
+腾空（airborne）：
+    rpm = airborneRpm(油门, 当前, dt)
 ```
 
-**发动机不脱离车轮，就没有理由空转。** 接地时转速**恒**由车速经齿比推导，换挡期间也一样——`updateEngineSpeed()` 只有**两态**：接地 → `rpmAt(速度, 挡)`；腾空 → `airborneRpm(油门, 当前, dt)`。`Powertrain` 里**只剩 `airborneRpm` 一个自由升转入口**，全仓库没有 `shiftRpm` / `preShiftRpm` / `SHIFT_BLIP` 的残留。
+**发动机不脱离车轮，就没有理由空转。** 除手刹外，接地时转速**恒**由车速经齿比推导，换挡期间也一样——`updateEngineSpeed()` 的接地分支 → `rpmAt(速度, 挡)`；腾空 → `airborneRpm(油门, 当前, dt)`。**手刹是 2026-10-19 新增的第三条路径**：按住空格时离合器分离，目标转速改为 `idleRpm()`，松手后按显示缓动回到齿比推导值（不引入新的自由升转模型，见 [new-physics.md](new-physics.md) §9）。`Powertrain` 里**仍然只剩 `airborneRpm` 一个自由升转入口**，全仓库没有 `shiftRpm` / `preShiftRpm` / `SHIFT_BLIP` 的残留。
 
 于是"换挡"这件事在模型里**只由一处表达**：`SHIFT_TORQUE_SCALE = 0.0` 的扭矩中断。转速的"掉"是**齿比的算术结果**，不是被模拟出来的动作：
 

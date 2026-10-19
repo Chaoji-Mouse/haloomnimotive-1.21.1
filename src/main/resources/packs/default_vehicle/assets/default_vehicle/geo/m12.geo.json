@@ -16,6 +16,66 @@
 					"pivot": [0, 0, 0]
 				},
 				{
+					"name": "light_blooms",
+					"parent": "root",
+					"pivot": [0, 0, 0]
+				},
+				{
+					"name": "light11",
+					"parent": "light_blooms",
+					"pivot": [-7, 22, 45]
+				},
+				{
+					"name": "light10",
+					"parent": "light_blooms",
+					"pivot": [7, 22, 45]
+				},
+				{
+					"name": "light9",
+					"parent": "light_blooms",
+					"pivot": [0, 36, 14]
+				},
+				{
+					"name": "light8",
+					"parent": "light_blooms",
+					"pivot": [-12, 24, 45]
+				},
+				{
+					"name": "light7",
+					"parent": "light_blooms",
+					"pivot": [12, 24, 45]
+				},
+				{
+					"name": "light6",
+					"parent": "light_blooms",
+					"pivot": [8, 38, -12]
+				},
+				{
+					"name": "light5",
+					"parent": "light_blooms",
+					"pivot": [-8, 38, -12]
+				},
+				{
+					"name": "light4",
+					"parent": "light_blooms",
+					"pivot": [-13, 20, -40]
+				},
+				{
+					"name": "light3",
+					"parent": "light_blooms",
+					"pivot": [13, 20, -40]
+				},
+				{
+					"name": "light2",
+					"parent": "light_blooms",
+					"pivot": [5, 19, -41]
+				},
+				{
+					"name": "light1",
+					"parent": "light_blooms",
+					"pivot": [-5, 19, -41]
+				},
+				{
 					"name": "base",
 					"parent": "root",
 					"pivot": [0, 0, 0],

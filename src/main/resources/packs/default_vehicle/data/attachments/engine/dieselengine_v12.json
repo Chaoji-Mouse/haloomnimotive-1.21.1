@@ -3,7 +3,7 @@
   "tag": "car engine",
   "mass": 480,
   "health": 26,
-  "reliability": 0.15,
+  "reliability": -0.12,
   "startup time": 20,
   "sound": {
     "file": "default_vehicle:sounds/appearance/v12",

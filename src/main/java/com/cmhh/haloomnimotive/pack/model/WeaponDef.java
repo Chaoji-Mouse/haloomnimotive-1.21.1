@@ -56,7 +56,12 @@ public record WeaponDef(
         // that omits the key is harmless either way).
         int rapidNumber,
         ExplosionDef explosion,
-        WeaponSoundSpec sound) {
+        WeaponSoundSpec sound,
+        // Round texture/size and the muzzle-flash glow (the weapon's `texture` block). EMPTY = the built-in
+        // round texture and no glow, which is what packs written before the field existed get.
+        WeaponTextureSpec texture,
+        // `smoke trail`: leave a short-lived smoke trail behind the round while it flies.
+        boolean smokeTrail) {
 
     // Rounds per tick -> ticks between shots. rpm 600 = 10 rps = one round every 2 ticks.
     public int intervalTicks() {
@@ -108,4 +113,10 @@ public record WeaponDef(
             return Items.AIR;
         }
     }
+
+    // The weapon's visual spec; never null (a weapon that authors no `texture` block carries EMPTY).
+    public WeaponTextureSpec textureSpec() {
+        return this.texture != null ? this.texture : WeaponTextureSpec.EMPTY;
+    }
 }
+

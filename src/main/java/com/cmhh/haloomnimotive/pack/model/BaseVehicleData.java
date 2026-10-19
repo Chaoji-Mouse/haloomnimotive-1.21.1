@@ -45,7 +45,10 @@ public record BaseVehicleData(
         double modelScale,
         // Chassis one-shot audio (fall / crash / hurt / skid / brake - see ChassisSoundSpec). Never null:
         // a chassis that authors no `sound` block gets ChassisSoundSpec.EMPTY, i.e. those events are silent.
-        ChassisSoundSpec sound) {
+        ChassisSoundSpec sound,
+        // Screen-space lamp glows (headlights / brake lights / reverse lights), authored as `light_bloom`.
+        // Never null; empty = no glows. See LightBloomDef and VehicleLightBloomRenderer.
+        List<LightBloomDef> lightBlooms) {
 
     // The fallback scale, matching the m12-tuned VehicleWheelEntity.MODEL_SCALE (5 blocks / 68 units).
     public static final double DEFAULT_MODEL_SCALE = 5.0 / 68.0;

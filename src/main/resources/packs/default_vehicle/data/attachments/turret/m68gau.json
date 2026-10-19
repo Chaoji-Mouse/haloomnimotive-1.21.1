@@ -24,13 +24,13 @@
       "heat": 100,
       "cooldown": 3,
       "damage": 50,
-      "initial speed":2000,
+      "initial speed":500,
       "spread": 0.3,
       "range": 256,
       "decay start": 128,
       "magazine type": "chain",
       "fire mode": "single",
-      "life":1,
+      "life":4,
       "explosion":{
         "radius": 1,
         "damage": 10,
@@ -43,6 +43,10 @@
         "super_hit": "default_vehicle:sounds/appearance/weapon/super_hit",
         "kill": "default_vehicle:sounds/appearance/weapon/kill",
         "volume": 1
+      },
+      "texture": {
+        "entity_texture": "default_vehicle:textures/weapon/shell.png",
+        "texture_size": 1
       }
     }
   ],
@@ -61,7 +65,7 @@
     }
   },
   "muzzle":{
-    "position":[0,2,1.5],
+    "position":[0,1.8,1.5],
     "axial rotation":true,
     "axial yaw":[0,0,0],
     "axial pitch":[0,1.25,1]

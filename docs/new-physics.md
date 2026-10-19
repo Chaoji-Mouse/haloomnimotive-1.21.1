@@ -35,10 +35,10 @@
 | 子系统 | 职责 |
 | --- | --- |
 | `updateSteering` | yawRate：抓地线性爬升 + 甩尾混合（指数逼近 driftOmega、惯性、反打阻力）+ 电子稳定（甩尾按 slide 角对正打锁舵）；视觉 steerAngle |
-| `updateSlipAndDrift` | slip 累积 + 甩尾状态机（进入阈值 = 抓地极限，恢复 = 抓地极限 ×0.5） |
-| `updateLongitudinal` | 前向/刹车/倒挡；**W 用动力总成 `driveAccel()`（有变速箱）或引擎曲线 `getAcceleration(speed)`（回退）**；**S 刹车 `brakeAccel()`（抓地力×重量）**；换挡状态机也在这里（`updateGear`） |
+| `updateSlipAndDrift` | slip 累积 + 甩尾状态机（进入阈值 = 抓地极限，恢复 = 抓地极限 ×0.5；**手刹可无条件强制进入并保持**） |
+| `updateLongitudinal` | 前向/刹车/倒挡；**W 用动力总成 `driveAccel()`（有变速箱）或引擎曲线 `getAcceleration(speed)`（回退）**；**S 刹车 `brakeAccel()`（抓地力×重量）**；换挡状态机也在这里（`updateGear`）；**手刹分支先于驱动分支**（切断动力 + 后轮抱死减速） |
 | `updateTurnDrag` | 转弯掉速 `系数 × speed × \|yawRate\|` |
-| `updateLateral` | 侧向衰减（甩尾按 `brakeAccel()`）/ 抓地锁定 |
+| `updateLateral` | 侧向衰减（甩尾按 `brakeAccel()`，手刹时再 ×`HANDBRAKE_LATERAL_GRIP`）/ 抓地锁定 |
 | `rebuildVelocity` | 速度/方向重建（极速封顶） |
 | `updateRecovery` | 甩尾恢复指数缓出对齐车头 |
 | `updateWallClamp` | 贴墙速度投影 |
@@ -96,3 +96,18 @@
 
 - 示例曲线 `[{angle:20,sensitivity:1},{25,0.3},{35,0.3},{40,0.5}]`：slide ≤20° 正打不锁 → 20–25° 打舵目标线性降到 30% → 25–35° 维持 30%（甩尾中最多只能打 30% 舵，防甩过头）→ 35–40° 回升到 50%（可维持大角度甩尾）。
 - 只作用于**甩尾时**的正打；抓地状态与反打救车保持原手感。不装该配件 = 无电子辅助（原手感）。
+
+## 9. 手刹（驾驶中按住空格）
+
+按住**空格**（原版跳跃键）即拉手刹，松开恢复。它同时做三件事：
+
+| 效果 | 实现 | 说明 |
+| --- | --- | --- |
+| **切断动力** | `updateLongitudinal` 的手刹分支先于 W/S/倒挡分支返回 | 驱动推力一律为 0，W 不能前进、S 不会挂倒挡；`throttleLevel` 为 0，引擎音效进入松油门状态 |
+| **引擎怠速** | `updateEngineSpeed(..., handbrake)` 的目标转速改为 `idleRpm()` | 离合器分离，转速不再随齿比/车速；松手后按显示缓动回到 `rpmAt(速度, 当前挡)`。这是动力总成的第三种转速状态，见 [powertrain.md](powertrain.md) §1.3 |
+| **强制打滑** | `updateSlipAndDrift` 的 `handbrakeHolding` | 车速 > `STOP_DRIFT_SPEED`（0.5 m/s）且非倒挡时**直接**进入 `drifting`，不需要先积累 slip；按住期间禁止正常甩尾退出；侧向抓地按 `HANDBRAKE_LATERAL_GRIP`（0.35 × `brakeAccel`）衰减，所以打方向时车尾持续外甩 |
+
+- **减速**：后轮抱死，按 `HANDBRAKE_BRAKE_RATIO`（0.55 × `brakeAccel`）减速。它比脚刹弱（只锁后轴），坡道上重力仍可能压过它；速度低于 0.5 m/s 后不再维持打滑状态，只按抱死减速。
+- **烟**：打滑状态服务端本就在四轮撒胎烟；直线抱死时 slide 角≈0，所以手刹状态把每轮烟量下限抬到 `HANDBRAKE_SMOKE_COUNT`（2），保证“抱死也在冒烟”。打滑声仍按 `drifting` 的上升沿触发（只有本地驾驶者能听到，见 [engine-sound.md](engine-sound.md)）。
+- **输入来源**：读取驾驶者的原版 `jumping` 标志（默认空格；若玩家改了跳跃键，手刹跟随该键）。`LocalPlayer` 每 tick 把 `input.jumping` 写进该字段，服务端通过 `ServerboundPlayerInputPacket` → `ServerPlayer.setPlayerInput` 收到同一位；因此驾驶端预测与服务端权威读的是**同一个已同步输入**，不需要新增网络包。`LivingEntityJumpingAccessor` 只负责读 `LivingEntity` 的 protected `jumping` 字段。
+- **远端旁观**：手刹状态本身不同步，也没有必要——引擎转速/油门/车速都已同步，胎烟由服务端生成；`isDrifting()` 与既有甩尾一样只服务本地驾驶者的打滑声。不要为它新增 `SynchedEntityData`（本类字段数已到上限，见类内警告）。

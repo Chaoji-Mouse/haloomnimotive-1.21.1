@@ -86,6 +86,38 @@
       "position":[0, 1.2, -1],
       "is driver":false
     }
+  ],
+  "light_bloom":[
+    {
+      "bone":["light1","light2"],
+      "size":1.5,
+      "texture":"default_vehicle:textures/bloom/white_bloom.png",
+      "pitch angle range":90,
+      "yaw angle range":90,
+      "line direction":0,
+      "line pitch":0,
+      "distance":64,
+      "condition":{
+        "driving":true,
+        "breaking":true,
+        "reversing":true,
+        "turning left":true,
+        "turning right":true
+      }
+    },
+    {
+      "bone":["light3","light4"],
+      "size":1.5,
+      "texture":"default_vehicle:textures/bloom/red_bloom.png",
+      "pitch angle range":90,
+      "yaw angle range":90,
+      "line direction":180,
+      "line pitch":0,
+      "distance":64,
+      "condition":{
+        "breaking":true
+      }
+    }
   ]
   
 }

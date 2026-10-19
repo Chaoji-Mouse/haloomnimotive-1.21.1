@@ -16,6 +16,31 @@
 					"pivot": [0, -1, 0]
 				},
 				{
+					"name": "light_blooms",
+					"parent": "root",
+					"pivot": [0, 0, 0]
+				},
+				{
+					"name": "light4",
+					"parent": "light_blooms",
+					"pivot": [8, 18, 26]
+				},
+				{
+					"name": "light3",
+					"parent": "light_blooms",
+					"pivot": [-8, 18, 26]
+				},
+				{
+					"name": "light2",
+					"parent": "light_blooms",
+					"pivot": [-7, 19, -22]
+				},
+				{
+					"name": "light1",
+					"parent": "light_blooms",
+					"pivot": [7, 19, -22]
+				},
+				{
 					"name": "lancher_base",
 					"parent": "root",
 					"pivot": [0, 0, 0],
