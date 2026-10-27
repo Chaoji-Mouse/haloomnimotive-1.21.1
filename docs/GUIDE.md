@@ -21,7 +21,7 @@
 | Mod ID / 包名 | `haloomnimotive` / `com.cmhh.haloomnimotive` |
 
 玩法链路（从“设计”到“开上街”）：
-**设计台**（选底盘+改装 → 生成**蓝图**）→ **车床**（蓝图 + 车钥匙 + 材料 → 钥匙绑定该设计）→ **车钥匙右键地面** → 召唤载具实体 → 右键上车驾驶（W/A/S/D、空格手刹、甩尾、X 换座、J 下车）。
+**设计台**（选底盘+改装 → 生成**蓝图**）→ **车床**（手持已写蓝图 + 材料 → 直接产出绑定该设计的**车钥匙**）→ **车钥匙右键地面** → 召唤载具实体 → 右键上车驾驶（W/A/S/D、空格手刹、甩尾、X 换座、J 下车）。
 
 ---
 
@@ -55,7 +55,7 @@
 | `menu/` | `DesignDeskMenu`、`LatheMenu`（服务端容器）及其 `client/` GUI |
 | `menu/client/` | **设计台 GUI**：`DesignDeskScreen`（720×405 自适应页签式菜单）+ 保留但已不用的 3D 视口 `GuiViewport`/`ModelViewport`/`VehicleViewport`；`LatheScreen` |
 | `mixin/` | **Camera Mixin**：第三人称 advanced 追尾相机（配合 `haloomnimotive.mixins.json` 资源） |
-| `network/` | 自定义 payload（见 §9）：`DismountVehiclePayload`、`SwitchSeatPayload`、`GenerateBlueprintPayload`、`CreateVehiclePayload`、`DesignDeskHintPayload` |
+| `network/` | 自定义 payload（见 §9）：`DismountVehiclePayload`、`SwitchSeatPayload`、`GenerateBlueprintPayload`、`CreateVehiclePayload`、`LatheRequestPayload`、`LatheCountsPayload`、`DesignDeskHintPayload` |
 | `pack/` | `PackManager`：内容包扫描/解析/解析为 `ResolvedVehicle` |
 | `pack/model/` | 数据模型：底盘/配件/座位 `BaseVehicleData`、`AttachmentDef`、`PartAppearance`、`ResolvedVehicle`、`SeatDef`、`AttachmentBinding`、`PackInfo`；物理曲线 `AccelPhase`（回退）、`StabilityNode`；**动力总成** `EngineCurve`、`TorqueNode`、`Gearbox`、`TurboSpec`、`Powertrain`；武器 `WeaponDef`、`ExplosionDef`、`TurretView`、`TurretTraverse` |
 
@@ -101,14 +101,14 @@
 | 物件 | 存的配置 | 生成方式 |
 | --- | --- | --- |
 | 蓝图 `blue_print` | `{vehicle, parts}` 写入物品 `CUSTOM_DATA` | 设计台点“生成设计”把设计覆写进手持蓝图（服务端 `GenerateBlueprintPayload`） |
-| 车钥匙 `carkey` | 同形状 `{vehicle, parts}` | 车床“创造载具”（`CreateVehiclePayload`）用蓝图+材料把设计绑进钥匙；或右键已配置载具“收车” |
+| 车钥匙 `carkey` | 同形状 `{vehicle, parts}` | 车床“确认载具”（`CreateVehiclePayload`）：校验手持已写蓝图 + 材料（含钥匙配方 1 红石中继器 + 1 铁锭）→ 直接生成绑定该设计的钥匙；或右键已配置载具“收车” |
 | 载具实体 `vehicle_wheel` | 实体同步字段 `VEHICLE`（底盘 id）+ `PARTS`（CompoundTag） | 车钥匙右键地面 / `/haloomi test` / CarKeyItem 召唤 |
 | 外观渲染 | 实体拿到 id/parts → `resolveVehicle()` → GeckoLib 底座模型 + 配件层 | `VehicleWheelModel`/`VehiclePartLayer` 每帧烘焙 |
 
 ### 4.3 完整一段：“设计 → 钥匙 → 驾驶”
 
-1. **设计台**：手持蓝图右键 `design_desk`（没蓝图会提示“需要蓝图”）。GUI 里选底盘 → 逐个配件标签选配件 → 3D 预览跟随 → 点“生成设计”把 `{vehicle, parts}` 写进蓝图。
-2. **车床**：把**已写蓝图 + 空白车钥匙**放进车床两个格子，“创造载具”→ 服务端校验材料、扣材料、把蓝图设计绑进钥匙（钥匙变“已绑”发亮）。
+1. **设计台**：手持蓝图右键 `design_desk`（没蓝图会提示“需要蓝图”）。GUI 里选底盘 → 逐个配件标签选配件 → 点“生成设计”把 `{vehicle, parts}` 写进蓝图。
+2. **车床**：手持**已写蓝图**右键 `lathe`（车床只认已写蓝图）。页签列出底盘 / 各配件 / 车钥匙的配方；材料统计玩家背包 + 车床相邻存储方块。全部满足后出现“确认载具”页，点击 → 服务端扣材料（含钥匙配方 1 红石中继器 + 1 铁锭）并**直接给玩家一把绑定该设计的车钥匙**（不再需要空白钥匙）→ 关闭 GUI。
 3. **召唤**：手持已绑钥匙右键地面 → 生成一辆按 `{vehicle, parts}` 配置的 `vehicle_wheel`（钥匙清空）。
 4. **驾驶**：右键上车（首位是司机）；W 加速/S 刹车倒车/A/D 转向；**按住空格手刹**（切断动力、引擎怠速、后轮抱死强制打滑）；第三人称看车、第一人称 advanced 视野；X 换座；长按 J 3 秒下车。
 5. **收车**：用空白钥匙右键车 → 记下车+parts 并消失（钥匙变已绑）。
@@ -258,16 +258,26 @@
 
 - 画布 **720×405 设计坐标**；除 `smooth_dark_bg.png` 拉伸铺满整个窗口外，其余元素**等比缩放并居中**（不拉伸）。这一版是**纯页签式菜单**：不再渲染 3D 模型，也不再显示极速/重量等数值摘要。
 - 顶部：`(0,123)` 的 720×16 `white_line_bg.png` 亮条（页签文字就压在它上面）；`(58,89)` 的 364×26 `design_station_text.png` 标题。
-- 页签：`(58,127)` 起，9px 高文字、每个按钮间距 18px。内容 = **底盘** + 当前底盘的全部配件槽位（`cover.attachments` 等树形子槽随配件出现），可生成时在末尾追加 **生成设计**。未选亮灰、当前页白色带阴影、缺必选件/冲突的页签标红。
-- 卡片网格：`(58,147)` 起，118×66、横纵间距 4px、5 列 × 3 行。底盘页列全部底盘；配件页列该槽位的可选件（按配件 **id 字典序**排列；点已选中的卡片再点一次即取消选择），选中卡背景换成 `designh5_btnsec.png`；生成设计页只留一个卡片（**显示当前底盘 icon**），**悬停显示车辆详细**（底盘 / 引擎 / 极速 / 0-100 / 重量 / 可靠性 / 生命值 / 跨越高度 / 爬坡极限），点击写入蓝图并**自动关闭 GUI**。
+- 页签：`(58,127)` 起，9px 高文字、每个按钮间距 18px。内容 = **底盘** + 当前底盘的全部配件槽位（`cover.attachments` 等树形子槽随配件出现），可生成时在末尾追加 **生成设计**。未选亮灰、当前页白色带阴影、缺必选件/冲突的页签标红。页签行**不压缩字号**；超宽时鼠标滚轮**平滑横向滚动**。
+- 卡片网格：`(58,147)` 起，118×66、横纵间距 4px、5 列；可视区高 258px（约 3 行），超过 3 行时鼠标滚轮**平滑纵向滚动**，第 4 行会露出一点提示可滚。底盘页列全部底盘；配件页列该槽位的可选件（按配件 **id 字典序**排列；点已选中的卡片再点一次即取消选择），选中卡背景换成 `designh5_btnsec.png`；生成设计页只留一个卡片（**显示当前底盘 icon**），**悬停显示车辆详细**（底盘 / 引擎 / 极速 / 0-100 / 重量 / 可靠性 / 生命值 / 跨越高度 / 爬坡极限），点击写入蓝图并**自动关闭 GUI**。
 - 悬停任意按钮在光标处显示名称。卡片不画文字；**底盘卡片**/写了 `icon` 的配件卡会在卡片背景上叠画图标（118×66 的 1:1；其它尺寸等比缩放并居中，不拉伸），选中卡的黄角/边框从图标透明处透出。
 - 右上角 **已选图标条**：已选底盘 + 各已选配件的 `icon` 等比缩到 18px 高、4px 间距，顶部 y=38、整体右边缘 x=662，向左排列；**悬停某个小图标会在光标处显示对应底盘/配件名称**。当前只有 3 个底盘有 icon，所以通常只看到当前底盘一个；给配件 JSON 写 `"icon"` 后会自动加入。状态仍为 `bases / selectedChassis / tags / currentTagIndex / selection(tag→partId)`，缓存与蓝图载入/生成逻辑不变。
 - 载入已写蓝图会还原其设计；无蓝图（副手/主手都没有）不打开 GUI，而是服务端发 `DesignDeskHintPayload` → 客户端物品栏上方提示“需要蓝图”。
-- 旧的 3D 视口类（`GuiViewport` / `ModelViewport` / `VehicleViewport`）仍留在代码里，但设计台已不再使用；`DesignDeskScreen` 也不再计算摘要，因此极速/0-100/爬坡等数值只保留在文档与实车/HUD 中。
+- 车辆详细摘要由共享的 `VehicleSummary.build(base, resolved)` 生成，设计台的生成卡与车床的确认卡使用同一份数值。旧的 3D 视口类（`GuiViewport` / `ModelViewport` / `VehicleViewport`）仍留在代码里，但设计台已不再使用。
 
 ### 7.3 车床 GUI（menu/client/LatheScreen + LatheMenu）
 
-两个格子：**已写蓝图 + 空白车钥匙**；按钮“创造载具”→ `CreateVehiclePayload` 服务端验证蓝图已写、钥匙空白、材料足够 → 扣材料（创造模式免扣）→ 把蓝图设计绑进钥匙。**注意：车床不直接生成实体**，钥匙才是生成器。
+- 与设计台同一套 720×405 画布、亮条和页签样式，标题换成 `lathe_text.png`；**没有物品槽**，也不再需要玩家准备空白车钥匙。
+- 只认**手持的已写蓝图**（主手优先，副手其次）。右键时没有已写蓝图只显示“请手持已写好的蓝图”，不打开 GUI；打开后若把蓝图换走，界面会清空。
+- 页签 = **底盘** + 已装配件（按 `resolve` 顺序；重名配件加序号）+ **车钥匙** + 全部材料满足时追加的 **确认载具**。9px 文字 / 18px 间距，超宽时鼠标滚轮**平滑横向滚动**。
+- 每个材料一张 118×152 大按钮，只用 `latheh5_btn_c.png`（够）和 `latheh5_btn_r.png`（不够）两种状态：
+  - `(0,0)–(117,131)`：材料物品图，16×16 放大到 **96×96**，居中、四周留白；
+  - `(0,132)–(117,151)`：白色底条上的材料名，左右留白、超长自动缩小；
+  - `(89,3)–(111,25)`：需求量（**一个数字**，居中、白色带阴影），右上角绿勾/红色警告仍可见。
+  - 卡片行可鼠标滚轮**平滑横向滚动**；第 6 张材料会从右侧露头提示可滚。页签切换时回到行首。
+- 绿色/红色按**整台载具的总需求**判定：同一材料跨页签合并（例如引擎和车钥匙都要铁锭），悬停卡片显示“已有 X / 总共需要 Y”。材料统计 = **玩家背包 + 车床 2×2 脚印周围（含上下、斜角）所有 `Container` 方块**；服务端扣材料时玩家背包优先，再扣相邻存储。客户端计数由 `LatheRequestPayload` / `LatheCountsPayload` 每秒同步一次（箱子内容本来不会同步给未打开箱子的客户端）。
+- 右上角仍显示**载具详细改装**：底盘 + 各已装配件的 `icon` 条（18px 高、4px 间距、右边缘 662、y=38，悬停显示名称）。确认页卡片悬停显示完整 `VehicleSummary`（与设计台同一份）。
+- **确认载具**页与设计台的生成页同构：一张卡片显示底盘 icon + 载具名；点击 `CreateVehiclePayload` → 服务端重新读取手持蓝图、校验并扣材料（含**车钥匙配方：1 红石中继器 + 1 铁锭**，创造模式免扣）→ 直接把一把绑定该设计的 `carkey` 放进玩家背包（满则掉落）→ 关闭 GUI。**车床仍不直接生成实体**，钥匙才是生成器；蓝图不会被消耗。
 
 ### 7.4 炮塔 / 武器
 
@@ -303,7 +313,9 @@
 | `DismountVehiclePayload` | →服务端 | 长按 J 满 3s | 服务端 `stopRiding` 下车 |
 | `SwitchSeatPayload` | →服务端 | 按 X | 服务端把该骑手换到下一空座 |
 | `GenerateBlueprintPayload` | →服务端 | 设计台点“生成设计” | 把当前设计覆写进玩家手持蓝图 |
-| `CreateVehiclePayload` | →服务端 | 车床点“创造载具” | 校验蓝图+材料 → 钥匙绑定设计 |
+| `CreateVehiclePayload` | →服务端 | 车床点“确认载具” | 校验手持已写蓝图 + 材料（含钥匙配方）→ 扣材料 → 直接生成绑定该设计的车钥匙 |
+| `LatheRequestPayload` | →服务端 | 车床界面打开 / 每秒 | 请求重新统计材料（背包 + 相邻存储） |
+| `LatheCountsPayload` | →客户端 | 响应 `LatheRequestPayload` | 把各材料可用数量发给车床界面 |
 | `DesignDeskHintPayload` | →客户端 | 空手/无蓝图点设计台 | 物品栏上方提示“需要蓝图” |
 
 注册集中在 `HaloOmniMotive.registerPayloads`。新 payload = 一个实现 `CustomPacketPayload` 的 record（`TYPE`+`STREAM_CODEC`+`handle`），模仿现有一个即可。

@@ -5,12 +5,9 @@ import com.cmhh.haloomnimotive.item.BlueprintItem;
 import com.cmhh.haloomnimotive.menu.DesignDeskMenu;
 import com.cmhh.haloomnimotive.network.GenerateBlueprintPayload;
 import com.cmhh.haloomnimotive.pack.PackManager;
-import com.cmhh.haloomnimotive.pack.model.AccelPhase;
 import com.cmhh.haloomnimotive.pack.model.AttachmentDef;
 import com.cmhh.haloomnimotive.pack.model.BaseVehicleData;
-import com.cmhh.haloomnimotive.pack.model.GradePhysics;
 import com.cmhh.haloomnimotive.pack.model.PartAppearance;
-import com.cmhh.haloomnimotive.pack.model.Powertrain;
 import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
 
 import com.mojang.blaze3d.platform.NativeImage;
@@ -69,8 +66,11 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
 
     private static final int CARD_W = 118, CARD_H = 66, CARD_GAP = 4;
     private static final int GRID_X = 58, GRID_Y = 147;
-    private static final int GRID_COLS = 5, GRID_ROWS = 3;
-    private static final int MAX_CARDS = GRID_COLS * GRID_ROWS;
+    private static final int GRID_COLS = 5;
+    // The card viewport is the whole area below the tab band: five columns wide and tall enough for
+    // three rows (206px) plus a peek at the next row, which signals that the grid can be scrolled.
+    private static final int CARD_VIEWPORT_W = GRID_COLS * CARD_W + (GRID_COLS - 1) * CARD_GAP;
+    private static final int CARD_VIEWPORT_H = DESIGN_H - GRID_Y;
 
     // Top-right strip of the icons of everything selected so far: 18px tall, 4px apart, the whole
     // row right-aligned at x=662 and growing leftwards from y=38.
@@ -82,6 +82,12 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
     private static final int TAB_INACTIVE_COLOR = 0xFFBFBFBF; // light grey
     private static final int TAB_ACTIVE_COLOR = 0xFFFFFFFF;   // current page: white + shadow
     private static final int TAB_RED_COLOR = 0xFFFF5555;      // missing required part / conflict
+
+    // Mouse-wheel scrolling. The tab row always scrolls horizontally; the 5-column card grid scrolls
+    // vertically (only the design desk - the lathe's material row scrolls horizontally).
+    private static final float TAB_SCROLL_STEP = 60.0f;
+    private static final float CARD_SCROLL_STEP = CARD_H + CARD_GAP;
+    private static final float SCROLL_EASE = 0.35f;
 
     private static final ResourceLocation BG_TEXTURE = guiTexture("smooth_dark_bg.png");
     private static final ResourceLocation LINE_TEXTURE = guiTexture("white_line_bg.png");
@@ -129,6 +135,15 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
     private List<Component> cachedSummary;
     private Set<String> cachedUnsatisfiedTags;
     private Set<String> cachedIncompatibleTags;
+
+    // Smooth scroll offsets. Targets are set by the mouse wheel; the current value eases towards it.
+    private float tabScroll;
+    private float tabScrollTarget;
+    private float cardScroll;
+    private float cardScrollTarget;
+    // Used to reset the card scroll when the page or the edited tag changes.
+    private Page lastCardPage;
+    private int lastCardTag = -1;
 
     // Button rects for the current frame (rebuilt in renderBg, used by mouse hit-testing).
     private final List<Clickable> buttons = new ArrayList<>();
@@ -289,17 +304,8 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
         return this.cachedResolved;
     }
 
-    // The selected part's display name (localized via the part's pack localization file).
-    private Component partDisplayName(String tag, String sel) {
-        for (PartAppearance app : PackManager.partsForTag(acceptedTag(tag))) {
-            if (app.id().equals(sel)) {
-                return app.displayName();
-            }
-        }
-        return Component.literal(sel);
-    }
-
-    // The vehicle-details tooltip shown when hovering the generate card. Cached with the design.
+    // The vehicle-details tooltip shown when hovering the generate card. Cached with the design; the
+    // lines themselves are shared with the lathe's confirm card (see VehicleSummary).
     private List<Component> summaryLines() {
         if (this.cachedSummary == null) {
             this.cachedSummary = buildSummaryLines();
@@ -308,157 +314,10 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
     }
 
     private List<Component> buildSummaryLines() {
-        List<Component> lines = new ArrayList<>();
         BaseVehicleData base = selectedBase();
-        if (base == null) {
-            return lines;
-        }
-        var resolved = resolveCurrent();
-        // Find the actual engine by its data (a part carrying an `engine` curve), not by a hardcoded
-        // "car engine" tag: third-party chassis are free to name the slot whatever they want.
-        PartAppearance enginePart = null;
-        if (resolved != null) {
-            for (PartAppearance part : resolved.equippedParts().values()) {
-                if (part.engine() != null) {
-                    enginePart = part;
-                    break;
-                }
-            }
-        }
-        String engineSel = enginePart == null ? "" : enginePart.id();
-        String engineTag = enginePart == null ? "" : enginePart.tag();
-        Component engineName = enginePart == null
-                ? Component.translatable("haloomnimotive.part.none")
-                : partDisplayName(engineTag, enginePart.id());
-
-        // 底盘: "M12 疣猪号 底盘"
-        lines.add(Component.translatableWithFallback("haloomnimotive.base." + base.id(), base.id())
-                .copy().append(" ")
-                .append(Component.translatable("haloomnimotive.design.chassis_suffix")));
-
-        // 引擎: "{engine} {fuel} 引擎" (just "无" when no engine picked)
-        if (engineSel.isEmpty()) {
-            lines.add(engineName);
-        } else {
-            String fuel = resolved == null ? "" : resolved.fuel();
-            Component fuelName = fuel.isEmpty() ? Component.literal("")
-                    : Component.translatableWithFallback("haloomnimotive.fuel." + fuel, fuel).copy().append(" ");
-            lines.add(engineName.copy().append(" ").append(fuelName)
-                    .append(Component.translatableWithFallback("haloomnimotive.tag." + engineTag, engineTag)));
-        }
-        String kmh = Component.translatable("haloomnimotive.unit.kmh").getString();
-        String seconds = Component.translatable("haloomnimotive.unit.seconds").getString();
-        String kg = Component.translatable("haloomnimotive.unit.kg").getString();
-
-        // 极速: "极速 120km/h" (机密 when the engine doesn't cap the speed).
-        // With a geared drivetrain the top speed is ALWAYS defined (top gear at redline), so the "机密"
-        // rule - which exists to hide a curve that never reaches zero acceleration - only applies to the
-        // legacy acceleration-phase path (docs/powertrain.md §7.3).
-        Powertrain powertrain = resolved == null ? null : resolved.powertrain();
-        boolean engineCapsSpeed = resolved != null && !resolved.accelerationPhases().isEmpty()
-                && resolved.accelerationPhases().get(resolved.accelerationPhases().size() - 1).acceleration() == 0.0;
-        String speed;
-        if (enginePart == null || resolved == null || (powertrain == null && !engineCapsSpeed)) {
-            speed = Component.translatable("haloomnimotive.design.speed_secret").getString();
-        } else {
-            speed = (int) Math.round(resolved.maxSpeed() * 3.6) + kmh;
-        }
-        lines.add(Component.translatable("haloomnimotive.design.speed").copy().append(" ").append(Component.literal(speed)));
-
-        // 0-100 加速: "0-100km/h 5s" (— when unreachable).
-        // Drivetrain: replay the real model (gear shifts, boost lag, F/m) through the shared Powertrain,
-        // so this number matches what the vehicle actually does. Legacy: the old curve integrator.
-        String accel;
-        if (enginePart == null || resolved == null) {
-            accel = Component.translatable("haloomnimotive.design.speed_secret").getString();
-        } else {
-            double t = powertrain != null
-                    ? powertrain.timeToSpeed(100.0 / 3.6, resolved.mass())
-                    : timeToSpeedKmh(resolved.accelerationPhases(), 100.0);
-            accel = t < 0.0 ? "-" : (int) Math.round(t) + seconds;
-        }
-        lines.add(Component.translatable("haloomnimotive.design.accel").copy().append(" ").append(Component.literal(accel)));
-
-        // 重量: "重量 2345kg"
-        lines.add(Component.translatable("haloomnimotive.design.weight").copy().append(" ")
-                .append(Component.literal((resolved == null ? 0 : (int) Math.round(resolved.mass())) + kg)));
-
-        // 可靠性: "可靠性 50%"
-        lines.add(Component.translatable("haloomnimotive.design.reliability").copy().append(" ")
-                .append(Component.literal((resolved == null ? 0 : (int) Math.round(resolved.reliability() * 100)) + "%")));
-
-        // 生命值: "生命值 100"
-        lines.add(Component.translatable("haloomnimotive.design.health").copy().append(" ")
-                .append(Component.literal((resolved == null ? 0 : (int) Math.round(resolved.health())) + "")));
-
-        // 跨越高度: "跨越高度 2格" (机密 when no equipped part defines a climb height, e.g. no tire)
-        boolean hasClimb = resolved != null && resolved.equippedParts().values().stream()
-                .anyMatch(app -> app.overcomingHeights() > 0);
-        if (resolved == null || !hasClimb) {
-            lines.add(Component.translatable("haloomnimotive.design.climb").copy().append(" ")
-                    .append(Component.translatable("haloomnimotive.design.speed_secret")));
-        } else {
-            lines.add(Component.translatable("haloomnimotive.design.climb").copy().append(" ")
-                    .append(Component.literal((int) Math.round(resolved.overcomingHeights()) + ""))
-                    .append(Component.translatable("haloomnimotive.design.unit_block")));
-        }
-
-        // 爬坡极限: "爬坡极限 39°" - the steepest grade the vehicle can ACTUALLY climb. It is the lower
-        // of two ceilings (see GradePhysics.maxClimbGradeDeg):
-        //   - what the fitted tire/track can hold: tan(theta) = mu (its `maximum lateral g`);
-        //   - what the engine can push: the best 1st-gear wheel thrust (peak torque, gearing, mass and
-        //     the chassis `engine efficiency`) against the slope's gravity component.
-        // So a weak or low-efficiency drivetrain lowers the number even on a high-grip tire, and a
-        // strong one is simply grip-limited. ("机密" until a tire and an engine are both selected.)
-        boolean hasGrip = resolved != null && resolved.equippedParts().values().stream()
-                .anyMatch(app -> app.maxLateralG() > 0);
-        if (resolved == null || !hasGrip || enginePart == null) {
-            lines.add(Component.translatable("haloomnimotive.design.grade").copy().append(" ")
-                    .append(Component.translatable("haloomnimotive.design.speed_secret")));
-        } else {
-            double driveAccel;
-            if (powertrain != null) {
-                driveAccel = powertrain.maxDriveAccel(resolved.mass());
-            } else if (!resolved.accelerationPhases().isEmpty()) {
-                // Legacy (no gearbox): the entity mass-scales the curve's reference acceleration.
-                driveAccel = resolved.accelerationPhases().get(0).acceleration()
-                        * Math.pow(GradePhysics.REF_MASS / Math.max(1.0, resolved.mass()), 1.5);
-            } else {
-                driveAccel = 0.0;
-            }
-            double maxGrade = GradePhysics.maxClimbGradeDeg(resolved.maxLateralG(), driveAccel, resolved.mass());
-            lines.add(Component.translatable("haloomnimotive.design.grade").copy().append(" ")
-                    .append(Component.literal((int) Math.round(maxGrade) + "°")));
-        }
-        return lines;
+        return base == null ? List.of() : VehicleSummary.build(base, resolveCurrent());
     }
 
-    // Time (seconds) to accelerate from 0 to targetKmh through the engine's piecewise acceleration
-    // curve (speeds in km/h, accelerations in m/s^2). Returns -1 if the target is never reached.
-    private static double timeToSpeedKmh(List<AccelPhase> phases, double targetKmh) {
-        if (phases == null || phases.isEmpty()) {
-            return -1.0;
-        }
-        double time = 0.0;
-        for (int i = 1; i < phases.size(); i++) {
-            AccelPhase prev = phases.get(i - 1);
-            AccelPhase cur = phases.get(i);
-            double a = (prev.acceleration() + cur.acceleration()) / 2.0; // m/s^2, segment average
-            double dv = cur.speedKmh() - prev.speedKmh();
-            if (cur.speedKmh() >= targetKmh) {
-                double toTarget = targetKmh - prev.speedKmh();
-                if (a <= 0.0 || toTarget <= 0.0) {
-                    return -1.0;
-                }
-                return time + toTarget / (a * 3.6); // km/h -> m/s
-            }
-            if (a <= 0.0) {
-                return -1.0; // no acceleration past this point
-            }
-            time += dv / (a * 3.6);
-        }
-        return -1.0; // never reaches the target
-    }
 
     // Red: a required tag still empty, a selected part conflicting with another selected tag, or a
     // selected part whose requirement/condition is not answered by the rest of the design (see
@@ -760,6 +619,17 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
             return;
         }
 
+        List<TabEntry> tabEntries = buildTabEntries();
+        updateScroll(maxTabScroll(tabEntries), maxCardScroll());
+
+        // A different page or edited tag starts the card grid at the top again.
+        if (this.page != this.lastCardPage || this.currentTagIndex != this.lastCardTag) {
+            this.cardScroll = 0.0f;
+            this.cardScrollTarget = 0.0f;
+            this.lastCardPage = this.page;
+            this.lastCardTag = this.currentTagIndex;
+        }
+
         // GuiGraphics.blit uses the raw position_tex shader and relies on the caller enabling blend
         // (the same thing vanilla's renderMenuBackgroundTexture does). All header/card textures are
         // translucent, so this is required - otherwise the gradient would paint as opaque black.
@@ -774,8 +644,7 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
 
         // Clip everything to the design canvas: on a non-16:9 window the canvas is letterboxed and
         // an over-long tab row must not spill into the gradient bars.
-        gg.enableScissor((int) Math.floor(left), (int) Math.floor(top),
-                (int) Math.ceil(left + DESIGN_W * scale), (int) Math.ceil(top + DESIGN_H * scale));
+        enableCanvasScissor(gg, scale, left, top);
 
         PoseStack pose = gg.pose();
         pose.pushPose();
@@ -786,12 +655,25 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
         gg.blit(LINE_TEXTURE, LINE_X, LINE_Y, 0, 0, LINE_W, LINE_H, LINE_W, LINE_H);
         gg.blit(TITLE_TEXTURE, TITLE_X, TITLE_Y, 0, 0, TITLE_W, TITLE_H, TITLE_W, TITLE_H);
 
-        drawTabs(gg);
+        enableTabScissor(gg, scale, left, top);
+        drawTabs(gg, tabEntries);
+        gg.disableScissor();
+
         // Text drawing manages its own RenderType state and may turn blending off; the card/icon
-        // blits still need it.
+        // blits still need it. The tab/card scissors are nested inside the canvas scissor, so each
+        // disableScissor() returns to the canvas and the final one below leaves the stack empty.
         RenderSystem.enableBlend();
         RenderSystem.defaultBlendFunc();
+        enableCardScissor(gg, scale, left, top);
+        pose.pushPose();
+        pose.translate(0.0f, -this.cardScroll, 0.0f);
         drawCards(gg);
+        pose.popPose();
+        gg.disableScissor();
+
+        RenderSystem.enableBlend();
+        RenderSystem.defaultBlendFunc();
+        RenderSystem.disableDepthTest();
         drawSelectedIcons(gg);
 
         pose.popPose();
@@ -834,8 +716,8 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
     }
 
     // Top tab row: chassis, one tab per attachment tag (child tags follow their parent), then the
-    // generate tab only while generation is possible. Starts at (58,127), 18px between tabs.
-    private void drawTabs(GuiGraphics gg) {
+    // generate tab only while generation is possible. Starts at (58,127), 9px text, 18px gaps.
+    private List<TabEntry> buildTabEntries() {
         List<TabEntry> entries = new ArrayList<>();
         entries.add(new TabEntry(Component.translatable("haloomnimotive.lathe.chassis"),
                 this.page == Page.CHASSIS, false, () -> this.page = Page.CHASSIS));
@@ -850,65 +732,59 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
             entries.add(new TabEntry(Component.translatable("haloomnimotive.design.generate"),
                     this.page == Page.GENERATE, false, this::openGeneratePage));
         }
+        return entries;
+    }
 
-        // The row is specified as 9px text with 18px gaps. The shipped Chinese labels fit that on
-        // the base page; longer localizations / extra child tabs / custom tags may run past the
-        // canvas, so only in that case shrink the gaps first and then the text, keeping every tab -
-        // including "generate" - reachable. The normal case never leaves the 9px/18px layout.
-        float baseScale = TAB_TEXT_H / (float) this.font.lineHeight;
-        float textScale = baseScale;
-        int gap = TAB_GAP;
-        int available = DESIGN_W - TAB_X - 8;
-        int widthAtBase = 0;
-        int widthAtOne = 0;
+    // The tab row keeps its 9px text and 18px gaps. If it is wider than the canvas it scrolls
+    // horizontally (mouse wheel), so longer localizations / extra child tabs stay reachable.
+    private float maxTabScroll(List<TabEntry> entries) {
+        if (entries.isEmpty()) {
+            return 0.0f;
+        }
+        float textScale = TAB_TEXT_H / (float) this.font.lineHeight;
+        float total = 0.0f;
         for (TabEntry entry : entries) {
-            int w = this.font.width(entry.label());
-            widthAtOne += w;
-            widthAtBase += Math.max(1, Math.round(w * baseScale));
+            total += Math.max(1, Math.round(this.font.width(entry.label()) * textScale));
         }
-        if (entries.size() > 1 && widthAtBase + TAB_GAP * (entries.size() - 1) > available) {
-            int minGap = 4;
-            int gapFit = (available - widthAtBase) / (entries.size() - 1);
-            if (gapFit >= minGap) {
-                gap = gapFit;
-            } else {
-                gap = minGap;
-                int textBudget = available - minGap * (entries.size() - 1);
-                if (widthAtOne > 0) {
-                    textScale = Math.min(baseScale, textBudget / (float) widthAtOne);
-                    textScale = Math.max(4.0f / this.font.lineHeight, textScale);
-                }
-            }
-        }
+        total += TAB_GAP * (entries.size() - 1);
+        return Math.max(0.0f, total - (DESIGN_W - TAB_X));
+    }
 
-        int x = TAB_X;
+    private void drawTabs(GuiGraphics gg, List<TabEntry> entries) {
+        float textScale = TAB_TEXT_H / (float) this.font.lineHeight;
+        float x = TAB_X;
         for (TabEntry entry : entries) {
             int width = Math.max(1, Math.round(this.font.width(entry.label()) * textScale));
-            drawTab(gg, x, width, textScale, entry);
-            x += width + gap;
+            drawTab(gg, x - this.tabScroll, width, textScale, entry);
+            x += width + TAB_GAP;
         }
     }
 
-    // A backgroundless text button, fitted to a 9px line box (the default font's line height is 9,
-    // so this is 1:1); an over-long row may use a smaller scale (see drawTabs). Colours: light grey
-    // normally, white + shadow on the current page, red when the slot has an error.
-    private void drawTab(GuiGraphics gg, int x, int width, float textScale, TabEntry entry) {
+    // A backgroundless text button fitted to a 9px line box. Colours: light grey normally, white +
+    // shadow on the current page, red when the slot has an error.
+    private void drawTab(GuiGraphics gg, float drawX, int width, float textScale, TabEntry entry) {
+        if (drawX + width < TAB_X || drawX > DESIGN_W) {
+            return;
+        }
         int color = entry.red() ? TAB_RED_COLOR
                 : (entry.active() ? TAB_ACTIVE_COLOR : TAB_INACTIVE_COLOR);
         boolean shadow = entry.active() || entry.red();
 
         PoseStack pose = gg.pose();
         pose.pushPose();
-        pose.translate(x, TAB_Y, 0.0f);
+        pose.translate(drawX, TAB_Y, 0.0f);
         pose.scale(textScale, textScale, 1.0f);
         gg.drawString(this.font, entry.label(), 0, 0, color, shadow);
         pose.popPose();
 
-        // The clickable area is the text row itself (per the layout: backgroundless text buttons).
-        this.buttons.add(new Clickable(x, TAB_Y, width, TAB_TEXT_H, List.of(entry.label()), entry.action()));
+        // The clickable area is the visible part of the 9px text row.
+        addClippedButton(Math.round(drawX), TAB_Y, width, TAB_TEXT_H,
+                TAB_X, TAB_Y, DESIGN_W, TAB_Y + TAB_TEXT_H,
+                List.of(entry.label()), entry.action());
     }
 
-    // Card grid below the band: 5 columns x 3 rows, 118x66 cards with a 4px gap on every side.
+    // Card grid below the band: five columns, 118x66 cards, 4px gaps. The viewport is the area below
+    // the tab band; the wheel scrolls the grid vertically (one row per notch, smoothly eased).
     private void drawCards(GuiGraphics gg) {
         switch (this.page) {
             case CHASSIS -> drawChassisCards(gg);
@@ -917,17 +793,42 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
         }
     }
 
+    private int currentCardCount() {
+        return switch (this.page) {
+            case CHASSIS -> this.bases.size();
+            case PARTS -> currentTagParts().size();
+            case GENERATE -> 1;
+        };
+    }
+
+    private int maxCardScroll() {
+        int count = currentCardCount();
+        int rows = (count + GRID_COLS - 1) / GRID_COLS;
+        int content = rows * CARD_H + Math.max(0, rows - 1) * CARD_GAP;
+        return Math.max(0, content - CARD_VIEWPORT_H);
+    }
+
+    // Is this card (absolute content y) at least partly inside the vertically scrolled viewport?
+    private boolean cardVisible(int y) {
+        return y + CARD_H >= GRID_Y + this.cardScroll
+                && y <= GRID_Y + this.cardScroll + CARD_VIEWPORT_H;
+    }
+
     private void drawChassisCards(GuiGraphics gg) {
-        int count = Math.min(this.bases.size(), MAX_CARDS);
-        for (int i = 0; i < count; i++) {
-            BaseVehicleData base = this.bases.get(i);
+        for (int i = 0; i < this.bases.size(); i++) {
             int x = cardX(i);
             int y = cardY(i);
+            if (!cardVisible(y)) {
+                continue;
+            }
+            BaseVehicleData base = this.bases.get(i);
             drawCard(gg, x, y, base.id().equals(this.selectedChassis));
             drawCardIcon(gg, base.icon(), x, y);
             Component name = Component.translatableWithFallback("haloomnimotive.base." + base.id(), base.id());
             int index = i;
-            this.buttons.add(new Clickable(x, y, CARD_W, CARD_H, List.of(name), () -> selectChassis(index)));
+            addClippedButton(x, Math.round(y - this.cardScroll), CARD_W, CARD_H,
+                    GRID_X, GRID_Y, GRID_X + CARD_VIEWPORT_W, GRID_Y + CARD_VIEWPORT_H,
+                    List.of(name), () -> selectChassis(index));
         }
     }
 
@@ -938,15 +839,18 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
         }
         List<PartAppearance> parts = currentTagParts();
         String selected = this.selection.getOrDefault(tag, "");
-        int count = Math.min(parts.size(), MAX_CARDS);
-        for (int i = 0; i < count; i++) {
-            PartAppearance part = parts.get(i);
+        for (int i = 0; i < parts.size(); i++) {
             int x = cardX(i);
             int y = cardY(i);
+            if (!cardVisible(y)) {
+                continue;
+            }
+            PartAppearance part = parts.get(i);
             drawCard(gg, x, y, part.id().equals(selected));
             drawCardIcon(gg, part.icon(), x, y);
-            this.buttons.add(new Clickable(x, y, CARD_W, CARD_H, List.of(part.displayName()),
-                    () -> selectPart(tag, part.id())));
+            addClippedButton(x, Math.round(y - this.cardScroll), CARD_W, CARD_H,
+                    GRID_X, GRID_Y, GRID_X + CARD_VIEWPORT_W, GRID_Y + CARD_VIEWPORT_H,
+                    List.of(part.displayName()), () -> selectPart(tag, part.id()));
         }
     }
 
@@ -962,7 +866,9 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
         if (base != null) {
             drawCardIcon(gg, base.icon(), x, y);
         }
-        this.buttons.add(new Clickable(x, y, CARD_W, CARD_H, summaryLines(), this::generateBlueprint));
+        addClippedButton(x, Math.round(y - this.cardScroll), CARD_W, CARD_H,
+                GRID_X, GRID_Y, GRID_X + CARD_VIEWPORT_W, GRID_Y + CARD_VIEWPORT_H,
+                summaryLines(), this::generateBlueprint);
     }
 
     private static void drawCard(GuiGraphics gg, int x, int y, boolean selected) {
@@ -1070,6 +976,107 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
         return GRID_Y + (index / GRID_COLS) * (CARD_H + CARD_GAP);
     }
 
+    // --- Scrolling helpers ---
+
+    private void updateScroll(float maxTab, float maxCard) {
+        this.tabScrollTarget = clamp(this.tabScrollTarget, 0.0f, maxTab);
+        this.cardScrollTarget = clamp(this.cardScrollTarget, 0.0f, maxCard);
+        this.tabScroll = approach(this.tabScroll, this.tabScrollTarget);
+        this.cardScroll = approach(this.cardScroll, this.cardScrollTarget);
+        if (this.tabScrollTarget == 0.0f && this.tabScroll < 0.01f) {
+            this.tabScroll = 0.0f;
+        }
+        if (this.cardScrollTarget == 0.0f && this.cardScroll < 0.01f) {
+            this.cardScroll = 0.0f;
+        }
+    }
+
+    private static float approach(float current, float target) {
+        float next = current + (target - current) * SCROLL_EASE;
+        return Math.abs(target - next) < 0.01f ? target : next;
+    }
+
+    private static float clamp(float value, float min, float max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    // Screen pixels -> design pixels, shared by hover/click/wheel handling.
+    private double designX(double mouseX) {
+        float scale = uiScale();
+        return scale <= 0.0f ? -1.0 : (mouseX - uiLeft(scale)) / scale;
+    }
+
+    private double designY(double mouseY) {
+        float scale = uiScale();
+        return scale <= 0.0f ? -1.0 : (mouseY - uiTop(scale)) / scale;
+    }
+
+    @Override
+    public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
+        double dx = designX(mouseX);
+        double dy = designY(mouseY);
+        if (dx < 0.0 || dx >= DESIGN_W || dy < 0.0 || dy >= DESIGN_H) {
+            return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
+        }
+        // Wheel up = back/left, wheel down = forward/right; horizontal wheel events work too.
+        double amount = scrollY != 0.0 ? -scrollY : scrollX;
+        if (amount == 0.0) {
+            return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
+        }
+        // The tab band (a little extra above/below the 9px row) scrolls the tabs horizontally.
+        if (dy >= TAB_Y - 4 && dy <= TAB_Y + TAB_TEXT_H + 4 && dx >= TAB_X) {
+            float max = maxTabScroll(buildTabEntries());
+            if (max <= 0.0f) {
+                return false;
+            }
+            this.tabScrollTarget = clamp(this.tabScrollTarget + (float) amount * TAB_SCROLL_STEP, 0.0f, max);
+            return true;
+        }
+        // The card grid below the band scrolls vertically.
+        if (dy >= GRID_Y && dx >= GRID_X && dx <= GRID_X + CARD_VIEWPORT_W) {
+            float max = maxCardScroll();
+            if (max <= 0.0f) {
+                return false;
+            }
+            this.cardScrollTarget = clamp(this.cardScrollTarget + (float) amount * CARD_SCROLL_STEP, 0.0f, max);
+            return true;
+        }
+        return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
+    }
+
+    // --- Scissors ---
+
+    private void enableCanvasScissor(GuiGraphics gg, float scale, float left, float top) {
+        gg.enableScissor((int) Math.floor(left), (int) Math.floor(top),
+                (int) Math.ceil(left + DESIGN_W * scale), (int) Math.ceil(top + DESIGN_H * scale));
+    }
+
+    private void enableTabScissor(GuiGraphics gg, float scale, float left, float top) {
+        gg.enableScissor((int) Math.floor(left + TAB_X * scale), (int) Math.floor(top + TAB_Y * scale),
+                (int) Math.ceil(left + DESIGN_W * scale),
+                (int) Math.ceil(top + (TAB_Y + TAB_TEXT_H) * scale));
+    }
+
+    private void enableCardScissor(GuiGraphics gg, float scale, float left, float top) {
+        gg.enableScissor((int) Math.floor(left + GRID_X * scale), (int) Math.floor(top + GRID_Y * scale),
+                (int) Math.ceil(left + (GRID_X + CARD_VIEWPORT_W) * scale),
+                (int) Math.ceil(top + (GRID_Y + CARD_VIEWPORT_H) * scale));
+    }
+
+    // Adds a button rect clipped to a viewport. This keeps partially visible cards/tabs clickable
+    // while making invisible, scrolled-out content non-interactive.
+    private void addClippedButton(int x, int y, int w, int h,
+                                  int clipX0, int clipY0, int clipX1, int clipY1,
+                                  List<Component> tooltip, Runnable action) {
+        int x0 = Math.max(x, clipX0);
+        int y0 = Math.max(y, clipY0);
+        int x1 = Math.min(x + w, clipX1);
+        int y1 = Math.min(y + h, clipY1);
+        if (x1 > x0 && y1 > y0) {
+            this.buttons.add(new Clickable(x0, y0, x1 - x0, y1 - y0, tooltip, action));
+        }
+    }
+
     // Hover: the name at the cursor (standard tooltip).
     @Override
     public void render(GuiGraphics gg, int mouseX, int mouseY, float partialTick) {
@@ -1114,12 +1121,8 @@ public class DesignDeskScreen extends AbstractContainerScreen<DesignDeskMenu> {
 
     // Screen pixels -> design pixels, using the same scale/origin as renderBg.
     private boolean isHovered(int x, int y, int w, int h, double mouseX, double mouseY) {
-        float scale = uiScale();
-        if (scale <= 0.0f) {
-            return false;
-        }
-        double dx = (mouseX - uiLeft(scale)) / scale;
-        double dy = (mouseY - uiTop(scale)) / scale;
+        double dx = designX(mouseX);
+        double dy = designY(mouseY);
         if (dx < 0.0 || dx >= DESIGN_W || dy < 0.0 || dy >= DESIGN_H) {
             return false; // outside the letterboxed canvas (invisible clipped content)
         }

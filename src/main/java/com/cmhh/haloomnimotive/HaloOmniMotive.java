@@ -21,6 +21,8 @@ import com.cmhh.haloomnimotive.network.DesignDeskHintPayload;
 import com.cmhh.haloomnimotive.network.DismountVehiclePayload;
 import com.cmhh.haloomnimotive.network.GenerateBlueprintPayload;
 import com.cmhh.haloomnimotive.network.GunnerAimPayload;
+import com.cmhh.haloomnimotive.network.LatheCountsPayload;
+import com.cmhh.haloomnimotive.network.LatheRequestPayload;
 import com.cmhh.haloomnimotive.network.SwitchSeatPayload;
 import com.cmhh.haloomnimotive.network.SwitchWeaponPayload;
 import com.cmhh.haloomnimotive.network.VehicleBrakeStatePayload;
@@ -34,7 +36,6 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
-import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.damagesource.DamageType;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.MobCategory;
@@ -125,9 +126,9 @@ public class HaloOmniMotive {
             MENUS.register("design_desk", () -> new MenuType<>((id, inv) -> new DesignDeskMenu(id, inv), FeatureFlags.DEFAULT_FLAGS));
 
     // Lathe GUI menu - opened by right-clicking the block (see LatheScreen). The server builds it via
-    // LatheBlockEntity.createMenu with the real machine container; this factory runs on the client.
+    // LatheBlockEntity.createMenu with the real block position; this factory runs on the client.
     public static final DeferredHolder<MenuType<?>, MenuType<LatheMenu>> LATHE_MENU =
-            MENUS.register("lathe", () -> new MenuType<>((id, inv) -> new LatheMenu(id, inv, new SimpleContainer(2)), FeatureFlags.DEFAULT_FLAGS));
+            MENUS.register("lathe", () -> new MenuType<>(LatheMenu::new, FeatureFlags.DEFAULT_FLAGS));
 
     // Deferred Register to hold EntityTypes, registered under the "haloomnimotive" namespace
     public static final DeferredRegister<EntityType<?>> ENTITY_TYPES = DeferredRegister.create(Registries.ENTITY_TYPE, MODID);
@@ -220,59 +221,70 @@ public class HaloOmniMotive {
     }
 
     // Register custom payloads: hold-J to dismount, design desk generates a written blueprint.
-    // Version 2 added VehicleMotionStatePayload / VehicleImpactEventPayload; bumping the registrar makes
-    // an old client fail the handshake instead of silently missing the new remote-state stream.
+    // Version 2 added VehicleMotionStatePayload / VehicleImpactEventPayload; version 3 added the
+    // lathe's LatheRequestPayload / LatheCountsPayload. Bumping the registrar makes an old client fail
+    // the handshake instead of silently missing the new remote-state stream.
     private static void registerPayloads(RegisterPayloadHandlersEvent event) {
-        event.registrar("2").playToServer(
+        event.registrar("3").playToServer(
                 DismountVehiclePayload.TYPE,
                 DismountVehiclePayload.STREAM_CODEC,
                 DismountVehiclePayload::handle);
-        event.registrar("2").playToServer(
+        event.registrar("3").playToServer(
                 GenerateBlueprintPayload.TYPE,
                 GenerateBlueprintPayload.STREAM_CODEC,
                 GenerateBlueprintPayload::handle);
-        event.registrar("2").playToServer(
+        event.registrar("3").playToServer(
                 CreateVehiclePayload.TYPE,
                 CreateVehiclePayload.STREAM_CODEC,
                 CreateVehiclePayload::handle);
-        event.registrar("2").playToServer(
+        // Lathe material counts: the screen requests them (on open and once per second) because
+        // adjacent chest inventories are not otherwise synced to the client.
+        event.registrar("3").playToServer(
+                LatheRequestPayload.TYPE,
+                LatheRequestPayload.STREAM_CODEC,
+                LatheRequestPayload::handle);
+        event.registrar("3").playToClient(
+                LatheCountsPayload.TYPE,
+                LatheCountsPayload.STREAM_CODEC,
+                LatheCountsPayload::handle);
+        event.registrar("3").playToServer(
                 SwitchSeatPayload.TYPE,
                 SwitchSeatPayload.STREAM_CODEC,
                 SwitchSeatPayload::handle);
-        event.registrar("2").playToServer(
+        event.registrar("3").playToServer(
                 SwitchWeaponPayload.TYPE,
                 SwitchWeaponPayload.STREAM_CODEC,
                 SwitchWeaponPayload::handle);
-        event.registrar("2").playToServer(
+        event.registrar("3").playToServer(
                 VehicleFirePayload.TYPE,
                 VehicleFirePayload.STREAM_CODEC,
                 VehicleFirePayload::handle);
-        event.registrar("2").playToServer(
+        event.registrar("3").playToServer(
                 GunnerAimPayload.TYPE,
                 GunnerAimPayload.STREAM_CODEC,
                 GunnerAimPayload::handle);
-        event.registrar("2").playToClient(
+        event.registrar("3").playToClient(
                 DesignDeskHintPayload.TYPE,
                 DesignDeskHintPayload.STREAM_CODEC,
                 DesignDeskHintPayload::handle);
         // The one sound event the client cannot recompute: a weapon impact's damage and kill are
         // server-authoritative, so the crew's hit / super_hit / kill one-shot is pushed from the server
         // (see WeaponImpactSoundPayload).
-        event.registrar("2").playToClient(
+        event.registrar("3").playToClient(
                 WeaponImpactSoundPayload.TYPE,
                 WeaponImpactSoundPayload.STREAM_CODEC,
                 WeaponImpactSoundPayload::handle);
         // Brake-light state for the `light_bloom` condition (S pedal, reverse brake, or handbrake).
-        event.registrar("2").playToClient(
+        event.registrar("3").playToClient(
                 VehicleBrakeStatePayload.TYPE,
                 VehicleBrakeStatePayload.STREAM_CODEC,
                 VehicleBrakeStatePayload::handle);
         // Motion state / one-shot events that only a remote observer needs (it does not run physics).
-        event.registrar("2").playToClient(
+        event.registrar("3").playToClient(
                 VehicleMotionStatePayload.TYPE,
                 VehicleMotionStatePayload.STREAM_CODEC,
                 VehicleMotionStatePayload::handle);
-        event.registrar("2").playToClient(
+        event.registrar("3").playToClient(
                 VehicleImpactEventPayload.TYPE,
                 VehicleImpactEventPayload.STREAM_CODEC,
                 VehicleImpactEventPayload::handle);

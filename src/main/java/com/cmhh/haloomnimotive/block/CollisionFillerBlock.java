@@ -88,7 +88,7 @@ public class CollisionFillerBlock extends Block {
 
     // Right-clicking any cell of a multi-block machine routes through the MASTER machine's own use
     // handler, so clicking the rendered machine body anywhere applies its rules (e.g. the design
-    // desk's "hold a blueprint" check). Machines without a MenuProvider (e.g. lathe) just consume.
+    // desk / lathe "hold a written blueprint" check).
     @Override
     protected InteractionResult useWithoutItem(BlockState state, Level level, BlockPos pos,
                                                Player player, BlockHitResult hitResult) {

@@ -2549,30 +2549,70 @@ public final class PackManager {
     public record Material(Item item, int count) {
     }
 
-    // The crafting materials for a design: the chassis recipe + each equipped part's recipe. A part's
-    // recipe describes ONE unit; the chassis catalog's `number` (e.g. 4 for the m12's medium wheels)
-    // multiplies it. Recipe entries look like "minecraft:iron_ingot 5"; the count is summed per item.
+    // The car-key recipe the lathe adds to every design. The lathe creates the bound key itself, so
+    // the key is a material requirement instead of an item the player has to bring.
+    public static List<Material> keyMaterials() {
+        List<Material> out = new ArrayList<>();
+        addMaterial(out, Items.REPEATER, 1);   // redstone repeater
+        addMaterial(out, Items.IRON_INGOT, 1); // iron ingot
+        return out;
+    }
+
+    // The crafting materials for one recipe list (a chassis or one part), merged per item and
+    // multiplied by `multiplier`. Recipe entries look like "minecraft:iron_ingot 5".
+    public static List<Material> recipeMaterials(List<String> recipe, int multiplier) {
+        List<Material> out = new ArrayList<>();
+        if (recipe != null) {
+            for (String entry : recipe) {
+                addMaterial(out, entry, multiplier);
+            }
+        }
+        return out;
+    }
+
+    // The materials for one equipped part. A part's recipe describes ONE unit; the chassis catalog's
+    // `number` (e.g. 4 for the m12's medium wheels) multiplies it - the same rule designMaterials uses.
+    public static List<Material> partMaterials(BaseVehicleData base, PartAppearance app) {
+        if (app == null) {
+            return List.of();
+        }
+        int multiplier = 1;
+        String tag = app.tag();
+        if (base != null && tag != null) {
+            AttachmentDef def = base.attachments().get(tag);
+            if (def != null) {
+                multiplier = Math.max(1, def.number());
+            }
+        }
+        return recipeMaterials(app.recipe(), multiplier);
+    }
+
+    // The crafting materials for a design: the chassis recipe + each equipped part's recipe. The count
+    // is summed per item, so two parts needing iron ingots report a single total.
     public static List<Material> designMaterials(String vehicleId, Map<String, String> parts) {
         List<Material> out = new ArrayList<>();
         ResolvedVehicle v = resolve(vehicleId, parts);
         if (v == null) {
             return out;
         }
-        for (String entry : v.base().recipe()) {
-            addMaterial(out, entry, 1);
+        for (Material m : recipeMaterials(v.base().recipe(), 1)) {
+            addMaterial(out, m.item(), m.count());
         }
         for (PartAppearance app : v.equippedParts().values()) {
-            int multiplier = 1;
-            String tag = app.tag();
-            if (tag != null) {
-                AttachmentDef def = v.base().attachments().get(tag);
-                if (def != null) {
-                    multiplier = Math.max(1, def.number());
-                }
+            for (Material m : partMaterials(v.base(), app)) {
+                addMaterial(out, m.item(), m.count());
             }
-            for (String entry : app.recipe()) {
-                addMaterial(out, entry, multiplier);
-            }
+        }
+        return out;
+    }
+
+    // Everything the lathe consumes for one design: the chassis + part recipes plus the car key recipe.
+    // This is the aggregate list the lathe checks and consumes; the per-tab lists above are its
+    // breakdown. The key's iron ingot merges with any iron the vehicle itself needs.
+    public static List<Material> latheMaterials(String vehicleId, Map<String, String> parts) {
+        List<Material> out = new ArrayList<>(designMaterials(vehicleId, parts));
+        for (Material m : keyMaterials()) {
+            addMaterial(out, m.item(), m.count());
         }
         return out;
     }
@@ -2585,19 +2625,23 @@ public final class PackManager {
         try {
             Item item = BuiltInRegistries.ITEM.get(ResourceLocation.parse(entry.substring(0, idx)));
             int count = Integer.parseInt(entry.substring(idx + 1).trim()) * multiplier;
-            if (item == null || item == Items.AIR) {
-                return;
-            }
-            for (int i = 0; i < out.size(); i++) {
-                if (out.get(i).item() == item) {
-                    out.set(i, new Material(item, out.get(i).count() + count));
-                    return;
-                }
-            }
-            out.add(new Material(item, count));
+            addMaterial(out, item, count);
         } catch (Exception ignored) {
             // unparseable recipe entry - skip
         }
+    }
+
+    private static void addMaterial(List<Material> out, Item item, int count) {
+        if (item == null || item == Items.AIR || count <= 0) {
+            return;
+        }
+        for (int i = 0; i < out.size(); i++) {
+            if (out.get(i).item() == item) {
+                out.set(i, new Material(item, out.get(i).count() + count));
+                return;
+            }
+        }
+        out.add(new Material(item, count));
     }
 
     // Resolve a vehicle: the chassis (base) + the equipped attachments (NBT `parts`). Returns null for

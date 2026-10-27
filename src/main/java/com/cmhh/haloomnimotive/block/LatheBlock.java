@@ -2,10 +2,12 @@ package com.cmhh.haloomnimotive.block;
 
 import com.cmhh.haloomnimotive.HaloOmniMotive;
 import com.cmhh.haloomnimotive.block.entity.LatheBlockEntity;
+import com.cmhh.haloomnimotive.item.BlueprintItem;
 import com.mojang.serialization.MapCodec;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.network.chat.Component;
 import net.minecraft.world.Containers;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.MenuProvider;
@@ -116,16 +118,28 @@ public class LatheBlock extends MultiBlockHorizontalBlock {
     }
 
     // Right-click the master block to open the lathe GUI (the filler cells delegate here via
-    // CollisionFillerBlock).
+    // CollisionFillerBlock). Like the design desk, the lathe only opens with a blueprint in hand -
+    // and it must be a WRITTEN one, because the lathe reads the design out of it.
     @Override
     protected InteractionResult useWithoutItem(BlockState state, Level level, BlockPos pos,
                                                Player player, BlockHitResult hitResult) {
         if (!level.isClientSide) {
-            BlockEntity be = level.getBlockEntity(pos);
-            if (be instanceof MenuProvider menuProvider) {
-                player.openMenu(menuProvider);
+            boolean written = isWrittenBlueprint(player.getMainHandItem())
+                    || isWrittenBlueprint(player.getOffhandItem());
+            if (!written) {
+                player.displayClientMessage(
+                        Component.translatable("haloomnimotive.lathe.need_blueprint"), true);
+            } else {
+                BlockEntity be = level.getBlockEntity(pos);
+                if (be instanceof MenuProvider menuProvider) {
+                    player.openMenu(menuProvider);
+                }
             }
         }
-        return InteractionResult.SUCCESS;
+        return InteractionResult.sidedSuccess(level.isClientSide);
+    }
+
+    private static boolean isWrittenBlueprint(ItemStack stack) {
+        return stack.is(HaloOmniMotive.BLUE_PRINT.get()) && BlueprintItem.isWritten(stack);
     }
 }

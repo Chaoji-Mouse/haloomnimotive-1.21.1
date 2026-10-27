@@ -24,7 +24,9 @@ import software.bernie.geckolib.animation.AnimatableManager;
 import software.bernie.geckolib.util.GeckoLibUtil;
 
 // Block entity for the lathe. Animated via GeckoLib (model/texture placeholders for now) and opens
-// the lathe GUI on right-click (MenuProvider). Owns the blueprint + car key container (persisted).
+// the lathe GUI on right-click (MenuProvider). The old blueprint + car-key container is kept only for
+// backwards compatibility with existing saves: the new GUI has no slots and reads the blueprint the
+// player holds. The container's contents are still dropped when the lathe is broken.
 public class LatheBlockEntity extends BlockEntity implements GeoBlockEntity, MenuProvider {
     private final AnimatableInstanceCache cache = GeckoLibUtil.createInstanceCache(this);
 
@@ -63,7 +65,7 @@ public class LatheBlockEntity extends BlockEntity implements GeoBlockEntity, Men
     @Nullable
     @Override
     public AbstractContainerMenu createMenu(int containerId, Inventory playerInventory, Player player) {
-        return new LatheMenu(containerId, playerInventory, this.machineContainer, this.worldPosition);
+        return new LatheMenu(containerId, playerInventory, this.worldPosition);
     }
 
     @Override

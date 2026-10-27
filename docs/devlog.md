@@ -7160,3 +7160,37 @@ ap<av → 仍是 `max(0, 5-(av-ap)×10)%`。核心盒保持 100/70，爆炸仍�
 **配件名**：`lang/part/*.json` 由 49 个补到 **51 个**，补 `m808_turret`（M808 Turret）与 `m808can`（M808 Cannon）；每个文件统一写 `en_us / zh_cn / ar_sa / fr_fr / ru_ru / es_es` 六种语言。修正中文不统一：`carengine_l4/l6/v12` 统一为“汽油引擎”、`mini_turret`→“微型炮塔”、`vertical_turret`→“垂直炮塔”、`truck_trans`→“卡车变速箱”、`extra_seats`→“额外座位”。
 **说明**：`truck_trans.json` 这个语言文件对应不到现有配件（旧卡车变速箱残留），先保留未删；`m808_turret` 的 `icon` 指向 `textures/hud/wheel.png`，疑似占位，本次未改。另外核对 50 个配件的 `icon` 路径全部存在。
 **验证**：95 keys × 6 主文件、51 part 文件 × 6 语言，key/placeholder/JSON 校验通过；`gradlew build` BUILD SUCCESSFUL。**未进游戏实测**——重点看中文/英文/阿拉伯文/法文/俄文/西班牙文下设计台页签、卡片 Tooltip、车床和创造标签的换行与截断。
+
+### 2026-10-27 — 车床 GUI 重做 + 设计台平滑滚轮滚动
+
+**需求（用户）**：车床照抄设计台 GUI（720×405），标题换成 `lathe_text.png`；中间小文字页签显示配件；下方大按钮改为 118×152 `latheh5_btn`，专门显示材料——`(0,132)–(117,151)` 材料名（留白）、`(0,0)–(117,131)` 材料物品图（留白、居中）、`(89,3)–(111,25)` 数量（留白、单个数字、居中）；材料满足时换 `latheh5_btn_c`、不满足换 `latheh5_btn_r`（只用这两种）。车床和设计台一样要手持蓝图互动，右上角仍显示载具详细改装；能访问相邻存储方块；材料齐全时追加“确认载具”页，点击直接给一把对应车钥匙（不再需要玩家准备空白钥匙），但材料里要有一页“车钥匙：1 红石中继器 + 1 铁锭”。另外鼠标滚轮要平滑滚动：设计台的大按钮上下滚，其余（含设计台页签、车床页签、车床材料卡）左右滚。
+
+**布局/交互（`LatheScreen` 重写）**：
+- 与设计台同一套画布：`smooth_dark_bg` 拉伸铺满；`(0,123)` 白条；`(58,89)` `lathe_text`；页签 `(58,127)` 9px/18px；材料卡 `(58,147)` 118×152、4px 间距。
+- 页签 = 底盘 + 已装配件（按 `resolve` 顺序，重名加序号）+ 车钥匙 + 材料齐全时的“确认载具”。页签与材料卡都支持鼠标滚轮**平滑横向滚动**（缓动 0.35），材料行右侧会露出第 6 张卡提示可滚；切页签回到行首。
+- 材料卡：物品图 16×16 放大到 96×96 居中；底部白条材料名（左右 4px、超长缩放）；右上 22×22 区域画总需求量（白色带阴影），并把卡面右上 30×28 的状态角重绘到物品图上，保证绿勾/红色警告不被大图标盖住。
+- 绿/红按**整台载具的总需求**判定（同一材料跨页签合并），悬停显示“已有 X / 总共需要 Y（in total）”；创造模式全绿并显示“材料免费”。
+- 右上角图标条复用：底盘 + 各已装配件 `icon`，18px 高、4px 间距、右边缘 662、y=38，悬停名称。
+- 确认页：一张 `latheh5_btn_c` 卡，底盘 icon + 载具名，悬停 `VehicleSummary` 完整参数；点击 `CreateVehiclePayload` → 服务端校验手持已写蓝图 + 材料（含钥匙配方）→ 扣材料 → 直接生成绑定钥匙 → 关闭 GUI（背包满则掉落）。创造模式免扣。
+
+**数据/服务端**：
+- `PackManager` 新增 `recipeMaterials` / `partMaterials` / `keyMaterials` / `latheMaterials`；车钥匙配方为 1 `minecraft:repeater` + 1 `minecraft:iron_ingot`，与整车材料按物品合并。
+- `LatheMenu` 去掉两个槽位，改读**手持已写蓝图**（主手优先、副手其次）；材料统计 = 玩家背包（含护甲/副手）+ 车床 2×2 脚印周围（含上下/斜角）所有 `Container` 方块；扣除时玩家背包优先，再扣相邻存储。旧 `machineContainer` 只为兼容旧存档保留，破坏车床仍会掉落。
+- 新增 `LatheRequestPayload`（→服务端，打开/每秒请求）与 `LatheCountsPayload`（→客户端，物品 id→可用数）；payload 注册版本由 `2` 升到 `3`。
+- `CreateVehiclePayload` 重写：不再读钥匙槽，改为校验/扣材料后 `new ItemStack(CAR_KEY)` + `CarKeyItem.bindVehicle(...)` 放进背包。
+- `LatheBlock` 只认**已写蓝图**（主手/副手），否则动作栏提示“请手持已写好的蓝图”。
+- 抽出 `VehicleSummary`，设计台生成卡与车床确认卡共用同一份 9 行摘要。
+
+**平滑滚动（设计台）**：
+- 页签行固定 9px/18px，不再压缩字号；超宽时滚轮横向平滑滚动。
+- 卡片网格 5 列、可视区高 258px；超过 3 行时滚轮纵向平滑滚动（第 4 行露头提示），不再截断到 15 张。
+- 新增 `mouseScrolled`、`updateScroll`、`designX/Y`、滚动裁切与 `addClippedButton`（只让可见部分可点）。
+
+**本地化**：删除旧 `lathe.create` / `lathe.need_key` / `lathe.need_player` / `lathe.mods` / `lathe.materials`，新增 `lathe.key` / `lathe.confirm` / `lathe.material_status` / `lathe.creative` / `lathe.key_given`，六语言仍为 **95 键**、键序/占位符一致；`lathe.need_blueprint` 文案改为“请手持已写好的蓝图”。
+
+**验证**：`./gradlew.bat build` BUILD SUCCESSFUL；六语言 95 键 × 6、键序/占位符一致。**未进游戏实测**——重点看车床材料卡 96×96 物品图与右上数量/状态角、页签/材料卡滚轮手感、相邻箱子计数与扣除、确认页生成钥匙并关闭、设计台页签横向与卡片纵向滚动、六语言长标签滚动可达。
+
+**修正（同日，用户反馈）**：
+- **黑边 / 背景不拉伸**：`GuiGraphics.enableScissor` 是 **栈**（push/pop），新滚动代码里画布/页签/卡片三层裁切多 push 了两次，最后一帧仍残留画布裁切（720×405 居中），所以左右黑边、整窗背景被裁成画布大小，退出车床后仍不消失。去掉页签后、卡片后两次多余的 `enableCanvasScissor`，两边恢复 **3 push / 3 pop**，最后一次 `disableScissor` 清空栈，背景恢复整窗拉伸。
+- **数字处的白块**：不是代码画的白底，是整块 30×28 状态角（含半透明卡片底色）在物品图标上**二次叠画**，导致该矩形比卡片其它区域更不透明、更白。新增 badge-only 透明底贴图 `latheh5_badge_c.png` / `latheh5_badge_r.png`（从两张卡裁 30×28，去掉半透明底色、保留绿勾/白描边/红色警告），`drawStateOverlay` 改画 badge-only；现在状态角周围直接露出物品图/卡片底色，不再有白矩形。绿勾本身的白描边仍在（属于状态图标）。
+- `.\gradlew.bat processResources compileJava` BUILD SUCCESSFUL。**未进游戏实测**——重点看左右黑边是否消失、背景是否整窗拉伸、数字周围白矩形是否消失。
