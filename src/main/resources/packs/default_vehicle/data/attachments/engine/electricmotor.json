@@ -1,6 +1,7 @@
 {
   "id": "electricmotor",
   "tag": "car engine",
+  "icon":"default_vehicle:textures/hud/engine.png",
   "mass": 500,
   "health": 20,
   "reliability": -0.20,

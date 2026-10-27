@@ -1,6 +1,7 @@
 {
   "id": "heavy_front_bumper",
   "tag": "front bumper",
+  "icon":"default_vehicle:textures/hud/stable.png",
   "mass": 30,
   "health": 70,
   "reliability": 0.2,

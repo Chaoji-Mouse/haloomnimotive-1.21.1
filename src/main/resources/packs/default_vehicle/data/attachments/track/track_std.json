@@ -1,0 +1,24 @@
+{
+  "id": "track_std",
+  "tag": "track",
+  "icon":"default_vehicle:textures/hud/wheel.png",
+  "mass": 500,
+  "health": 40,
+  "reliability": 0.1,
+  "maximum lateral g": 1,
+  "overcoming heights": 2,
+  "wheel radius": 0.45,
+  "armor":{
+    "front": 2,
+    "rear": 2,
+    "left": 2,
+    "right": 2,
+    "top": 2,
+    "bottom": 2
+  },
+  "recipe": [
+    "minecraft:iron_block 4",
+    "minecraft:iron_ingot 8",
+    "minecraft:leather 4"
+  ]
+}

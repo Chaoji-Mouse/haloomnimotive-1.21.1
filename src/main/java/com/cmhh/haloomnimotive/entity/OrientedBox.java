@@ -1,5 +1,6 @@
 package com.cmhh.haloomnimotive.entity;
 
+import com.cmhh.haloomnimotive.pack.model.ArmorSet;
 import com.cmhh.haloomnimotive.pack.model.ObbDef;
 import com.cmhh.haloomnimotive.pack.model.ResolvedObb;
 
@@ -124,6 +125,54 @@ public final class OrientedBox {
         return this.center;
     }
 
+    // The OUTWARD normal of the box face nearest `point`: the local axis on which the point sits
+    // furthest out, pointing away from the centre. Used by the armour model, which measures the impact
+    // angle from the surface normal (0 = dead-on, 90 = grazing) - see ArmorMath.impactAngle.
+    public Vec3 faceNormal(Vec3 point) {
+        Vec3 rel = point.subtract(this.center);
+        double lx = Math.abs(rel.dot(this.ax));
+        double ly = Math.abs(rel.dot(this.ay));
+        double lz = Math.abs(rel.dot(this.az));
+        // Compare how "saturated" each axis is, so a long thin box still reports the face it was hit on
+        // rather than the face with the largest absolute distance.
+        double nx = this.half.x <= 0 ? 0 : lx / this.half.x;
+        double ny = this.half.y <= 0 ? 0 : ly / this.half.y;
+        double nz = this.half.z <= 0 ? 0 : lz / this.half.z;
+        Vec3 axis;
+        double signed;
+        if (nx >= ny && nx >= nz) {
+            axis = this.ax;
+            signed = rel.dot(this.ax);
+        } else if (ny >= nz) {
+            axis = this.ay;
+            signed = rel.dot(this.ay);
+        } else {
+            axis = this.az;
+            signed = rel.dot(this.az);
+        }
+        return signed < 0.0 ? axis.scale(-1.0) : axis;
+    }
+
+    // WHICH authored face of the box `point` lies on, in the packs' `armor` naming. The box's local frame
+    // is the vehicle-local one (see the class comment): +z = front, +x = the vehicle's LEFT (so the
+    // right-hand plate is local -x), +y = up.
+    public ArmorSet.Face localFace(Vec3 point) {
+        Vec3 rel = point.subtract(this.center);
+        double lx = rel.dot(this.ax);
+        double ly = rel.dot(this.ay);
+        double lz = rel.dot(this.az);
+        double nx = this.half.x <= 0 ? 0 : Math.abs(lx) / this.half.x;
+        double ny = this.half.y <= 0 ? 0 : Math.abs(ly) / this.half.y;
+        double nz = this.half.z <= 0 ? 0 : Math.abs(lz) / this.half.z;
+        if (nx >= ny && nx >= nz) {
+            return lx >= 0.0 ? ArmorSet.Face.LEFT : ArmorSet.Face.RIGHT;
+        }
+        if (ny >= nz) {
+            return ly >= 0.0 ? ArmorSet.Face.TOP : ArmorSet.Face.BOTTOM;
+        }
+        return lz >= 0.0 ? ArmorSet.Face.FRONT : ArmorSet.Face.REAR;
+    }
+
     // The 12 edges of the box as corner-index pairs (for the F3+B debug wireframe).
     public static final int[][] EDGES = {
             {0, 1}, {2, 3}, {4, 5}, {6, 7}, // bottom / top quads along x
@@ -141,7 +190,7 @@ public final class OrientedBox {
     public AABB enclosing() {
         double ex = Math.abs(this.ax.x) * this.half.x + Math.abs(this.ay.x) * this.half.y + Math.abs(this.az.x) * this.half.z;
         double ey = Math.abs(this.ax.y) * this.half.x + Math.abs(this.ay.y) * this.half.y + Math.abs(this.az.y) * this.half.z;
-        double ez = Math.abs(this.ax.z) * this.half.x + Math.abs(this.ay.z) * this.half.z + Math.abs(this.az.z) * this.half.z;
+        double ez = Math.abs(this.ax.z) * this.half.x + Math.abs(this.ay.z) * this.half.y + Math.abs(this.az.z) * this.half.z;
         return new AABB(this.center.subtract(new Vec3(ex, ey, ez)), this.center.add(new Vec3(ex, ey, ez)));
     }
 

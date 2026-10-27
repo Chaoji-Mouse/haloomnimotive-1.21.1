@@ -1,0 +1,32 @@
+{
+  "id": "trans_heavy",
+  "tag": "heavy transmission",
+  "icon":"default_vehicle:textures/hud/trans.png",
+  "mass": 900,
+  "health": 30,
+  "reliability": 0.05,
+  "gearbox": {
+    "gears": [
+      10.0,
+      6.33,
+      4.01,
+      2.54,
+      1.61,
+      1.02,
+      0.645,
+      0.407
+    ],
+    "final drive": 20.0,
+    "reverse ratios": [
+      -10.0,
+      -3.7,
+      -1.35
+    ],
+    "shift time": 1
+  },
+  "recipe": [
+    "minecraft:iron_block 4",
+    "minecraft:iron_ingot 10",
+    "minecraft:redstone 8"
+  ]
+}

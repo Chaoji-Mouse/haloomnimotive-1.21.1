@@ -13,13 +13,36 @@
 
 ## 2. 实现要点（对照 GeckoLib 4.8.1）
 
+### 2.0 底盘动画（`idle` controller）
+
+底盘的动画文件一直由 `BaseVehicleData.animation` 解析（`VehicleWheelModel.getAnimationResource`），但此前 `VehicleWheelEntity.registerControllers` 是**空的**，所以文件里的关键帧从未被播放。现在注册了一个控制器：
+
+```java
+private static final RawAnimation IDLE_ANIMATION = RawAnimation.begin().thenLoop("idle");
+
+@Override
+public void registerControllers(AnimatableManager.ControllerRegistrar controllers) {
+    controllers.add(new AnimationController<>(this, "chassis_idle", 0,
+            state -> state.setAndContinue(IDLE_ANIMATION)));
+}
+```
+
+- 约定：底盘动画文件里名为 **`idle`** 的 clip 常驻循环；m808 的 `root.scale` 就是通过它生效的。
+- 支持 GeckoLib 的所有通道（`scale` / `rotation` / `position` 等）；`handleAnimations` 先跑控制器，再调用 `setCustomAnimations`，所以 `VehicleWheelModel` 里**程序化的轮子自转/转向在动画之后**，动画无法覆盖轮子的物理读数（不要在 idle 里转轮子）。
+- `VehiclePartLayer` 的 `renderForBone` 在 `prepMatrixForBone` 之后执行，**会继承底盘的缩放/旋转**，所以缩放 `root` 时挂载的炮塔/武器也一起缩放。
+- 空动画文件写成 `{"format_version":"1.8.0","animations":{}}`（之前是 `{}`，GeckoLib 加载时找不到 `animations` 成员会打印异常；现在不会）。没有 `idle` clip 的底盘是安全的 no-op。
+- 底盘没有 `animation` 字段时回退到 `vehicle_wheel.animation.json`（同样是一个空动画集）。
+
+### 2.1 程序化车轮
+
 - **`VehicleWheelModel.setCustomAnimations`**：每渲染帧调用（`handleAnimations` → `setCustomAnimations`，bytecode 确认）。用 `getBone(name)` → `GeoBone.setRotX/setRotY`——**注意：GeckoLib 期望弧度**（渲染走 `Axis.rotation()` 收弧度，动画加载用 `Math.toRadians` 转弧度；传角度会放大 57.3×，这是「转速过快 + 转向转圈」的根因，已修）。
   - **自转**：4 个轮毂骨 `wheelR0Turn` / `wheelL0Turn` / `wheelR1` / `wheelL1` 绕 **X**（车轴）滚动，传弧度（`getWheelAngle` 直接是弧度）。
   - **转向**：前两骨 `wheelR0Turn`/`wheelL0Turn` 绕 **Y**（左右同向 = 平行），满舵角 **`STEER_MAX = atan(WHEELBASE / TURN_RADIUS)` ≈ 30°**（自行车模型/Ackermann：前轮角 = atan(轮距/转弯半径)，与物理 8 格转弯半径一致），度→弧度（`Math.toRadians`）。
 - **`VehicleWheelRenderer.applyRotations`**：yaw 之后叠加 pitch / roll（PoseStack 旋转）。
 - **`VehicleWheelEntity`**：提供插值后的动画值（`getWheelAngle` / `getPitch` / `getRoll`，partialTick 插值）；同步 `SPEED` 给远程观众做轮子自转。
+- **地形适配 `terrain adaptation`**（轮式底盘，单位格）：每个轮胎骨骼可以独立上下浮动，上限 ±该值。地形残差取负；G 力前后取负；G 力左右取正（普通车与 `motorcycle center of gravity` 统一）。目标是在压弯/加减速/地形起伏时轮胎往贴地方向走，不过分陷地。行程按 `1 / base.modelScale()` 转模型单位后 `GeoBone.setPosY(initialY + lift)`；每帧用 `0.25` 指数平滑（首帧直接取目标），避免压上台阶时硬跳。履带底盘忽略此值。
 
-### 2.1 独立轮胎模型（wheel_offroad，S1-3 改装系统预留）
+### 2.2 独立轮胎模型（wheel_offroad，S1-3 改装系统预留）
 
 M12 车身模型（`m12.geo.json`）**不再包含轮胎方块**——`wheel` 骨只作为空父骨，下面挂着 4 个预留轮位骨 `wheelR0Turn` / `wheelL0Turn` / `wheelR1` / `wheelL1`（pivot 即车轴位置）。轮胎是**独立 geo 模型** `geo/appearance/wheel_offroad.json`（单轮，贴图 `textures/appearance/wheel_offroad.png`），方便后续改装系统按车换装不同轮胎而不改车身。
 
@@ -90,12 +113,14 @@ G 力：
   纵向 G  longG = Δspeed / DT / g       （加速正=蹲、刹车负=点头）→ 加减速俯仰 pitch
 倾斜：
   gPitch = 10° × longG
-  gRoll  = 10° × latG
+  gRoll  = 10° × latG × (motorcycle center of gravity ? -1 : 1)
 总倾斜 = 地形倾斜 + G 力倾斜（钳制 ±45°）
 ```
 
 - 驾驶者端用本地预测的 G 值；远程/停放用同步的 `LAT_G`/`LONG_G`。
 - `6°/g`：1g 侧向 → 侧倾 6°，刹车 -0.8g → 点头 -4.8°。
+- **`motorcycle center of gravity: true`**（高重心两轮车）：只把 **G 力侧倾**反向，让车**压弯**而不是像汽车那样向外侧倾；地形侧倾仍按地面走。车手座椅/相机和 OBB 都读同一个 `visualRoll`，所以整台车一起反向。
+- **视角的左右倾斜符号**：模型用 `Z(+visualRoll)`，而 `Camera.setRotation` 的 quaternion 是 `rotationYXZ(..., -roll)`；所以相机 roll 常量必须是**负**的（第一人称 `FP_TILT_ROLL = -0.5`、第三人称 `TP_TILT_ROLL = -0.25`），否则视角会和车身往反方向倾斜。第一人称取一半、第三人称取四分之一，是为了避免转头时世界摆动过大。
 
 ## 5. 可调参数汇总（当前值）
 

@@ -17,13 +17,13 @@ import net.neoforged.neoforge.network.handling.IPayloadContext;
 
 // Client -> server, sent every tick while the player mans a muzzle-rig turret:
 //   muzzle - the barrel tip in world space (turret origin + the muzzle rig at the turret's ACTUAL aim)
-//   target - the world point under that actual aim the round is zeroed on: the first surface along the
-//            turret's aim ray from the sight anchor, so rounds leave the barrel and land under the
-//            crosshair once the turret has slewed onto it (VehicleWheelEntity.fireWeapon)
-//   aim    - the gunner's REQUESTED aim direction (the centre-crosshair ray, view tilt included): the
-//            turret slews toward it at the part's `yawspeed` / `pitchspeed` and clamps to its
-//            `yawlimits` / `pitchlimits` (see TurretTraverse), so while it is still traversing - or when
-//            the requested aim sits outside the arc - the rounds follow `target`, not `aim`.
+//   target - the point under the FIXED centre crosshair (eye/camera ray). The server zeroes the barrel to
+//            this point with Ballistics.aimDirection (gravity + inherited platform velocity compensated),
+//            so the round lands on the centre reticle even though the barrel points slightly above/off it.
+//   aim    - the gunner's REQUESTED aim direction (the centre-crosshair ray, view tilt included): used as
+//            the fallback / turret steering signal when no `target` is available. The turret itself is
+//            zeroed toward `target` when present and otherwise follows this request at `yawspeed` /
+//            `pitchspeed`, clamped to `yawlimits` / `pitchlimits` (see TurretTraverse).
 public record GunnerAimPayload(Vec3 muzzle, Vec3 target, Vec3 aim) implements CustomPacketPayload {
     public static final Type<GunnerAimPayload> TYPE =
             new Type<>(ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "gunner_aim"));

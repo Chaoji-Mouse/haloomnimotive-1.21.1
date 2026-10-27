@@ -18,24 +18,43 @@ import net.minecraft.world.phys.Vec3;
 //   - turretPivot != null, barrelPivot == null -> yaw about turretPivot;
 //   - both != null                            -> pitch about barrelPivot, THEN yaw about turretPivot
 //                                                (chassis -> turret -> barrel).
-public record ResolvedObb(Vec3 center, Vec3 size, @Nullable Vec3 turretPivot, @Nullable Vec3 barrelPivot) {
+//
+// `stationIndex` is the chassis-slot `index` of the WEAPON STATION this box belongs to (-1 = no joint).
+// Each station aims on its own (VehicleWheelEntity.turretAims, one per index), so a box must read ITS
+// station's angles - using the vehicle's single synced yaw/pitch made a box on one mount swing with a
+// different mount's turret.
+//
+// `partKey` names the equipped part this box belongs to (a key of ResolvedVehicle.equippedParts), or
+// null for the bare HULL (the chassis-body box). Together with `armor` it drives the armour model
+// (see ArmorSet / ArmorMath): the hit's ap-vs-av multiplier comes from the struck FACE of THIS value, and
+// the box may soak at most `av * 10` points of one hit before the rest lands on the hull and the part.
+public record ResolvedObb(Vec3 center, Vec3 size, @Nullable Vec3 turretPivot, @Nullable Vec3 barrelPivot,
+        int stationIndex, @Nullable String partKey, ArmorSet armor) {
 
-    // No joint: used by chassis-body / chassis-slot boxes and by part boxes with no `bone` key. The
-    // caller has already baked the bone anchor into `center`.
+    // No joint: used by chassis-body boxes and by part boxes with no `bone` key. The caller has already
+    // baked the bone anchor into `center`, and must attach the part identity with part(...) below.
     public static ResolvedObb plain(Vec3 center, Vec3 size) {
-        return new ResolvedObb(center, size, null, null);
+        return new ResolvedObb(center, size, null, null, -1, null, ArmorSet.NONE);
     }
 
     // Follows the turret ring (JSON `"bone":"turret"`); `anchor` is the part's binding-bone pivot,
     // which is also the turret's rotation centre (the render layer aligns the part root pivot onto it).
-    public static ResolvedObb turretJoint(ObbDef def, Vec3 anchor) {
-        return new ResolvedObb(anchor.add(def.center()), def.size(), anchor, null);
+    public static ResolvedObb turretJoint(ObbDef def, Vec3 anchor, int stationIndex) {
+        return new ResolvedObb(anchor.add(def.center()), def.size(), anchor, null, stationIndex, null, ArmorSet.NONE);
     }
 
     // Follows the barrel (JSON `"bone":"barrel"`): pitch about `barrelPivot`, then the turret's yaw
     // about `anchor`.
-    public static ResolvedObb barrelJoint(ObbDef def, Vec3 anchor, Vec3 barrelPivot) {
-        return new ResolvedObb(anchor.add(def.center()), def.size(), anchor, barrelPivot);
+    public static ResolvedObb barrelJoint(ObbDef def, Vec3 anchor, Vec3 barrelPivot, int stationIndex) {
+        return new ResolvedObb(anchor.add(def.center()), def.size(), anchor, barrelPivot, stationIndex,
+                null, ArmorSet.NONE);
+    }
+
+    // Attach the owning part (null = the bare hull) and its armour. Chained by PackManager so the many
+    // construction paths do not have to thread two more arguments through every factory.
+    public ResolvedObb part(@Nullable String partKey, ArmorSet armor) {
+        return new ResolvedObb(this.center, this.size, this.turretPivot, this.barrelPivot, this.stationIndex,
+                partKey, armor == null ? ArmorSet.NONE : armor);
     }
 
     public Vec3 halfExtents() {

@@ -64,10 +64,11 @@ public record SeatDef(
         return this.yawMin != null && this.yawMax != null;
     }
 
-    // True when a yaw already normalized to [-180, 180] is inside the allowed arc. When yawMax < yawMin
-    // the allowed arc wraps through ±180 = the "back half" (from min increasing through 180/-180 to
-    // max); otherwise it is the plain closed interval [min, max].
-    public boolean allowsYaw(double yaw) {
+    // True when a yaw RELATIVE TO THE VEHICLE'S FORWARD (0 = straight ahead, 180 = straight back),
+    // already normalized to [-180, 180], is inside the allowed arc. When yawMax < yawMin the allowed arc
+    // wraps through ±180 = the "back half" (from min increasing through 180/-180 to max); otherwise it is
+    // the plain closed interval [min, max].
+    public boolean allowsYaw(double relativeYaw) {
         Double minBoxed = this.yawMin;
         Double maxBoxed = this.yawMax;
         if (minBoxed == null || maxBoxed == null) {
@@ -76,22 +77,22 @@ public record SeatDef(
         double min = minBoxed;
         double max = maxBoxed;
         if (min <= max) {
-            return yaw >= min && yaw <= max;
+            return relativeYaw >= min && relativeYaw <= max;
         }
-        return yaw >= min || yaw <= max;
+        return relativeYaw >= min || relativeYaw <= max;
     }
 
-    // Clamp a yaw (degrees) into this seat's allowed arc, snapping to the nearer boundary. Unchanged
-    // when the seat has no yaw range.
-    public double clampYaw(double yaw) {
+    // Clamp a yaw RELATIVE TO THE VEHICLE'S FORWARD into this seat's allowed arc, snapping to the nearer
+    // boundary. Unchanged when the seat has no yaw range. The caller adds/removes the vehicle yaw.
+    public double clampYaw(double relativeYaw) {
         Double minBoxed = this.yawMin;
         Double maxBoxed = this.yawMax;
         if (minBoxed == null || maxBoxed == null) {
-            return yaw;
+            return relativeYaw;
         }
         double min = minBoxed;
         double max = maxBoxed;
-        double a = wrap180(yaw);
+        double a = wrap180(relativeYaw);
         if (this.allowsYaw(a)) {
             return a;
         }

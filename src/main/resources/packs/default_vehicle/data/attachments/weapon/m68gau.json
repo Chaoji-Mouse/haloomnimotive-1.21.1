@@ -1,21 +1,15 @@
 {
   "id": "m68gau",
-  "tag": "vertical turret",
+  "tag": "medium weapon",
   "model": "default_vehicle:geo/appearance/turret_gau.json",
   "texture": "default_vehicle:textures/appearance/turret_gau.png",
   "crosshair": "default_vehicle:textures/hud/crosshair_gau.png",
   "crosshair center dot": "default_vehicle:textures/hud/center_dot1.png",
   "animation": "default_vehicle:animations/turret_gau.animation.json",
+  "icon":"default_vehicle:textures/hud/gau.png",
   "mass": 100,
   "health": 20,
   "reliability": -0.2,
-  "yawspeed":180,
-  "pitchspeed":180,
-  "yawlimits":[-180,180],
-  "pitchlimits":[-30,60],
-  "obb":[
-    {"position":[0,0,0],"size":[1.5,2,1.5],"bone":"turret"}
-  ],
   "weapon":[
     {
       "ammo":"ap_bullet_core",
@@ -23,14 +17,14 @@
       "heat per shot": 100,
       "heat": 100,
       "cooldown": 3,
-      "damage": 50,
+      "damage": 100,
       "initial speed":500,
       "spread": 0.3,
       "range": 256,
       "decay start": 128,
       "magazine type": "chain",
       "fire mode": "single",
-      "life":4,
+      "life":6,
       "explosion":{
         "radius": 1,
         "damage": 10,
@@ -46,7 +40,8 @@
       },
       "texture": {
         "entity_texture": "default_vehicle:textures/weapon/shell.png",
-        "texture_size": 1
+        "texture_size": 1,
+        "hud texture": "default_vehicle:textures/hud/gau_gun.png"
       }
     }
   ],
@@ -57,7 +52,20 @@
       "zoom distance":1.5,
       "axial rotation":true,
       "axial yaw":[0,0,0],
-      "axial pitch":[0,1.25,1]
+      "axial pitch":[0,1.25,1],
+      "hide hand":true,
+      "hide inventory":true,
+      "screen cover":{
+        "default texture":"",
+        "zoom texture":["default_vehicle:textures/hud/zoom_screen.png","default_vehicle:textures/hud/zoomdark_screen.png"],
+        "stretch":true,
+        "zoom stretch":true
+      },
+      "sound":{
+        "zoomin":"default_vehicle:sounds/hud/zoomin",
+        "zoomout":"default_vehicle:sounds/hud/zoomout",
+        "volume":1
+      }
     },
     "third-person offset":{
       "anchor":[0,2.5,0],

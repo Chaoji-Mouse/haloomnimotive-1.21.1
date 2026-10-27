@@ -3,7 +3,7 @@
   "model": "default_vehicle:geo/m12.geo.json",
   "texture": "default_vehicle:textures/entity/m12.png",
   "animation": "default_vehicle:animations/m12.animation.json",
-  "icon": "haloomnimotive:textures/attachment/m12.png",
+  "icon": "default_vehicle:textures/hud/m12.png",
   "mass":2345,
   "health":100,
   "reliability":0.5,
@@ -11,6 +11,11 @@
   "turning radius": 8,
   "tank size": 1000,
   "engine efficiency":1,
+  "wheelbase": 4.63,
+  "track": 2.69,
+  "wheel locators": [[-1.345, 0, 2.315], [1.345, 0, 2.315], [-1.345, 0, -2.315], [1.345, 0, -2.315]],
+  "turning wheel locators": [[-1.345, 0, 2.315], [1.345, 0, 2.315], [-1.345, 0, -2.315], [1.345, 0, -2.315]],
+  "visual wheel radius": 0.7,
   "sound": {
     "fall":  "default_vehicle:sounds/appearance/fall",
     "crash": "default_vehicle:sounds/appearance/crash",
@@ -34,7 +39,8 @@
       },
       "appearance cover":"wheel",
       "visibility":true,
-      "number":4
+      "number":4,
+      "terrain adaptation":0.5
     },
     "vertical turret":{
       "bone":"turret",

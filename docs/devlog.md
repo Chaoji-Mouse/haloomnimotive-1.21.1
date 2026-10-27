@@ -5354,3 +5354,1809 @@ Vec3 request = clampToTurretArc(vehicle, seat.turretIndex(), GunnerCrosshair.aim
 - 仍保留：炮塔实际指向滞后于请求（`yawspeed`/`pitchspeed`/限位）；开镜只改变**观察视角**，不改变炮塔转向速度或请求逻辑。
 
 **未做游戏内验证**；`./gradlew build` BUILD SUCCESSFUL。已知取舍：开镜时鼠标不再直接转视角，而是改变"请求标记"（即原中心准心）；视角会等炮塔把落点带过来。
+
+> 2026-10-21 已改回固定中心准星（撤销本条的相机绑定），见文末条目。
+
+---
+
+### 2026-10-19 — 炮塔三层结构（底盘 -> 炮塔底座 -> 武器）
+
+**需求（用户）**：炮塔与底座拆成三层；转速/角度限制按“最深一层优先”遍历（底盘、炮塔底座、武器都写时以武器为准）。
+
+**实现**：
+- `AttachmentDef` 增加可选的槽位级 `traverse`；`PartAppearance` 增加子配件目录 `attachments`；`AttachmentBinding` 增加 `parentKey`，子配件渲染在父配件模型的骨上。
+- `PackManager.resolve` 把配件解析成树：一级 = 底盘 `attachments`，子级 = 已装配件自己的 `attachments`（炮塔底座 -> `medium weapon` / `light weapon`）。新增 `WeaponMount` 作为“槽位 + 底座 + 武器”的唯一解析结果，`view`/`muzzle`/`crosshair`/`weapon`/`traverse` 均按最深层优先合并。
+- `TurretTraverse` 改为**逐字段可空**并新增 `merge()`：例如武器只写 `yawspeed` 时角度限制仍继承底座，不会整体回退到默认值。
+- 渲染：`VehiclePartLayer` 对炮塔底座应用 yaw/pitch，武器子配件画在底座的 `barrel` 骨上；武器自己的 idle/fire 动画也由 `TurretPartAnimation` 驱动。
+- 设计台：选中炮塔底座后自动出现其子槽（`medium weapon`），蓝图/车钥匙仍按 `partType -> id` 保存；旧键找不到 partType 时按 id 回退。
+- 数据：`vertical_turret` / `mini_turret` 为炮塔底座，`m41hmg`/`m68gau`/`m79roc`/`xm250grn` 移到 `weapon/` 并改用子槽标签；修正 `mini_turret` 的 tag 为 m274 槽位名 `mini turret`。
+- 文档：`attachmentsdatasample.md` 新增三层结构与继承规则；`m12datasample.md`/`architecture.md`/`content.md`/`GUIDE.md` 同步。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；专用服务器启动 `Content packs loaded: 2 bases, 45 attachment files`；RCON 生成 m12 后解析到 `vertical_turret` 槽位 0、`armed=true`、`traverse=180/180 [-180,180] [-30,60]`；m274 + `xm250grn` 正确以武器的 `90/90 [-15,15] [0,10]` 覆盖底座。**未做游戏内目视/手感验证**。
+
+---
+
+### 2026-10-19 — 乘员随车体倾斜
+
+**需求（用户）**：载具倾斜时，玩家的位置也要跟着倾斜/移动。
+
+**实现**：新增 `VehicleWheelEntity.tiltVehicleLocal(local, partialTick)`，按渲染器的 `Y(180-yaw)·X(pitch)·Z(roll)` 在车体局部系里的镜像形式 `X(-pitch)·Z(-roll)` 处理座位点，再套 yaw。应用于：
+- `getPassengerAttachmentPoint`：骑手坐标不再固定于水平座位面，车身俯仰/侧倾时随座位移动；
+- `firstPersonCameraAnchor` / `thirdPersonCameraAnchor`：第一/第三人称高级机位锚点同步倾斜；
+- `SeatCameraAnchor.toWorld` / `toWorldInterp`：炮手第一/第三人称、muzzle 与投影准心的世界坐标同步倾斜。
+
+相机朝向本就由 `getPitch`/`getRoll` 倾斜（`onComputeCameraAngles` 与 `CameraMixin`），这次只补位置。`./gradlew build` BUILD SUCCESSFUL；**未做游戏内目视验证**（重点看上下坡、侧倾时司机是否仍贴在座椅上、第一人称视点是否跟着车身移动）。
+
+---
+
+### 2026-10-20 — 转向轴：车身绕转向轮中心旋转
+
+**需求（用户）**：新增 `turning wheel locators`，用多个转向轮的位置确定转向旋转轴；在轮式物理中，转向轴应为这些轮子位置的中心。
+
+**实现**：
+- `BaseVehicleData` 新增 `turningWheelLocators`；`PackManager.parseTurningWheelLocators` 接受任意数量 >=1 的车体局部点，支持 `[x,z]` / `[x,y,z]`。缺省、空数组或全坏时回退到全部 `wheel locators`（对称布局中心仍在原点，旧包行为不变）。
+- `VehicleWheelEntity.applyResolvedAttributes` 用 `centroidXZ()` 求平均 x/z 得到 `steeringAxisLocal`；y 忽略（yaw 轴是竖直的）。
+- `updateSteering` 在写新 yaw 前计算这一 tick 的原点补偿：`R(old)·P − R(new)·P`（`P` 为转向轴局部点）。`runPhysicsAndMove` 把它加进本 tick 的 `h`，所以补偿仍走正常 `move()`/碰撞，而不是 `setPos` 瞬移。
+- 结果：转向轴点按 `speed × DT` 沿速度方向前进，车身绕它 yaw；m12 的 4 个转向轮中心在原点（行为不变），m274 的前 2 个中心在前轴中点（车身绕前轴转）。
+- 视觉车轮仍各自绕自己的 Y 轴转；本字段只改**物理/车身 yaw 轴**。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未做游戏内验证**。重点看 m274 停车/低速打方向时前轴是否像“钉住”一样、后车尾是否绕前轴摆，以及转向时贴墙是否不会瞬移穿墙。
+
+
+---
+
+### 2026-10-20 — 功能：m808 履带物理（`vehicle_track`）
+
+**需求（用户）**：写了一个使用新履带物理的 m808 底盘（`"physics": "vehicle_track"`、`track locators`、`dual-flow transmission`），要求把履带物理落实；并说明 m808 很多配件目前只是占位符。
+
+**先说一个此前就会让 m808 整个底盘加载失败的 bug**：`data/base/m808.json` 的履带槽位把 `bone` 的每个槽位写成**骨骼数组**（`"left wheel":["wheelL0", ..., "wheelL10"]`），而 `PackManager` 之前对每个值直接 `getAsString()` —— 数组会抛异常，被 `parseBaseFile` 的 catch 吞掉，**整个 m808 底盘根本没注册**（设计台看不到、召唤出来是占位符）。现在 `bone` 的每个槽位接受 `"bone"` 或 `["bone", ...]`，`AttachmentDef` / `AttachmentBinding` / `VehicleViewport` / `VehicleWheelModel` 全链路改为 `Map<String, List<String>>`。
+
+**实现**：
+- 数据：`BaseVehicleData` 新增 `trackLocators` 与 `dualFlowTransmission`；`PackManager.parseTrackLocators`（任意数量 >=1、支持 `[x,z]`/`[x,y,z]`，空则回退 `wheel locators`）；`resolve` 的 `hasPhysics` 接受 `vehicle_wheel` 与 `vehicle_track`。
+- 物理：`VehicleWheelEntity.updatePhysics` 按 `trackPhysics` 分支到 `updateTrackPhysics`。车身速度 = 两条履带速度平均，yaw rate = 差 / `trackGauge`（由 `track locators` 的左右平均 x 求得）。转向复用 `updateSteering` 的斜率/转向轴补偿，但 `steerAngle` 恒 0。
+  - 双流转向（`dual-flow transmission: true`）：`TRACK_STEER_OMEGA (1.1 rad/s) × (0.5 + 0.5×油门)`，怠速 0.55 rad/s，**可以原地中心转向**；倒车时 A 仍表示车头向左（坦克是车体相对转向，不像轮式镜像）。
+  - 离合-制动（false）：`min(|v| / turning radius, ω_cap × 高速锁舵)`，停车不能转。
+  - 代价：动力分流（满舵掉 35% 轮上推力）+ `TRACK_SCRUB 1.0 m/s²/(rad/s)` 刮擦 + 离合转向额外 3.5 m/s²；原有转弯阻力照旧。
+  - 纵向复用 `updateLongitudinal`（W/S/倒挡/手刹/坡度/换挡/牵引），履带纵向附着 1.30 × `maximum lateral g`；横向不进入轮胎甩尾模型；原地转向时 `wheelSpin` 触发引擎空转与履带冒烟。
+- 动画：新增每侧 `trackAngleLeft/Right`，按 `(v ∓ ω×gauge/2)` 累积；`VehicleWheelModel` 对履带绑定按左右分别驱动全部负重轮骨（m808 每侧 11 个）。远端客户端用同步的 `LAT_G` 反推 ω 做差速（停车原地转向时远端看不到履带转）。履带板本身没有 UV 滚动动画（GeckoLib 不支持）。
+- 数据/内容：m808 的 `track locators` 从 m12 的占位值改为按模型量出的 `±3.86 / ±6.5`，补 `visual wheel radius: 0.45`；新增占位配件 `track_std`（tag `track`）与 `truck_trans`（tag `truck transmission`），让 m808 的三个必选槽位（履带 / 引擎 / 卡车变速箱）能在设计台里选满；补 m808 底盘名与两个配件的中英文。
+- 调试：`/haloomi track [引擎] [变速箱] [涡轮]` 生成一辆 m808（默认 `track_std` + `dieselengine_v12` + `truck_trans`）。
+
+**验证**：`./gradlew build`/`compileJava` BUILD SUCCESSFUL；专用服务器启动 `Content packs loaded: 3 bases, 47 attachment files`（m808 首次成功加载）。RCON 召唤 `m808`（裸底盘 / 带 `track_std`+`dieselengine_v12`+`truck_trans`）后实体落地、持续 tick 无异常；`health` 聚合值 296 = 200 + 40（履带）+ 26（柴油 V12）+ 30（卡车变速箱），实测 294.26 是落地摔掉的 1.7 点，确认 `track` / `truck transmission` 两个新 tag 都能被 `resolve` 正确装配。**未做游戏内试驾/目视验证**：重点看原地转向速度、转向掉速、左右履带差速方向（外侧应更快）与 m808 的模型/履带可见性；参数都在 `VehicleWheelEntity` 类顶的 `TRACK_*` 常量与 `docs/new-physics.md` §11.4 的表里。
+
+---
+
+### 2026-10-20 — 调整：自然减速 / 刹车跟随 `engine efficiency`
+
+**需求（用户）**：载具的自然减速与刹车性能应该跟着底盘 `engine efficiency` 走。
+
+**实现**：
+- `VehicleWheelEntity` 新增 `engineEfficiency` 字段（`applyResolvedAttributes` 从 `v.base().engineEfficiency()` 读取，`>= 0`）。
+- `brakeAccel()` 在原有 `抓地力 × (REF_MASS/mass)` 之后再 × `engineEfficiency`；`NATURAL_DECEL` 与 `REVERSE_BRAKE`（倒车时按 W 刹停）在 `massScaled` 之后再 × `engineEfficiency`。
+- 手刹（`0.55 × brakeAccel`）与甩尾侧向掉速（drift 的 lateral bleed）共用 `brakeAccel`，因此自动跟随效率；轮式与履带共用 `updateLongitudinal`，两种物理同时生效。
+- 倒挡**驱动**（S 加速）与前进推力不变：动力总成那条路本来就在 `Powertrain` 内乘效率；回退曲线仍按旧语义缩放速度节点。
+- 效率 `1` = 行为完全不变（m12 / m274 / m808 当前都是 1）；`0` 会连刹车与滑行减速一起归零，属于无效数据（`Powertrain.validate` 本就要求 `engine efficiency > 0`）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未实测刹车距离 / 滑行距离**。0-100 只走轮上力，不受本次影响；刹车/滑行距离若要写进标定表需要重新实测。文档已同步：`new-physics.md` §1/§7、`powertrain.md` §4.2 与数据字段示例、`m12datasample.md` 的 `engine efficiency` 注释。
+
+---
+
+### 2026-10-20 — 调整：刹车 / 自然减速改用 `breaking efficiency`
+
+**需求（用户）**：新增了 `"breaking efficiency"`，刹车/自然减速应受该倍率控制。
+
+**实现**：
+- `BaseVehicleData` 新增 `breakingEfficiency`；`PackManager` 读取 `breaking efficiency`（同时接受 `braking efficiency` 别名），默认 1、钳 `>= 0`。
+- `VehicleWheelEntity` 用 `breakingEfficiency` 取代上一轮的 `engineEfficiency` 作为减速乘数：`brakeAccel()`、`NATURAL_DECEL`、`REVERSE_BRAKE` 全乘它；手刹与甩尾侧向刮擦共用 `brakeAccel`，自动跟随。
+- `engine efficiency` 回到**只影响驱动推力**（上一轮把它接到刹车是新字段出现前的过渡）。两个效率独立，可以组合出"加速猛但刹不住"或"肉但刹得狠"的底盘。
+- 轮式/履带共用 `updateLongitudinal`，两种物理同时生效。
+- 数据：m808 现在写的是 `"engine efficiency":3, "breaking efficiency":7`（用户填的倍率），代码不改数据；其他底盘不写 = 1，行为不变。
+- 顺带发现 m808 的配件目录已被用户整理：变速箱槽位改为 `transmission`、移除了 `track suspension`、删除了占位 `truck_trans`（现在 46 个配件文件）。`/haloomi track` 的默认变速箱随之从 `truck_trans` 改为 `trans_6sp`，否则会 resolve 不到配件；相关文档同步。
+
+**验证**：`./gradlew compileJava` + `./gradlew build` BUILD SUCCESSFUL；专用服务器启动 `Content packs loaded: 3 bases, 46 attachment files`（m808 + `breaking efficiency` 正常解析）。**未做游戏内刹车距离实测**。注意 65t 的 m808 经 `massScaled` 后刹车基值只有 ~0.11 m/s²，`breaking efficiency: 7` 后约 0.75 m/s²（从 10 m/s 刹停约 13 s），若手感偏弱直接调这个倍率即可。
+
+**文档**：`new-physics.md` §1/§7（新增"制动效率"行、两个效率分离）、`powertrain.md` §4.2/数据字段（引擎效率恢复只影响驱动）、`m12datasample.md`（新增 `breaking efficiency` 字段说明与示例）、`GUIDE.md`、`design.md` 示例。
+
+---
+
+### 2026-10-20 — 调整：爬坡极限 = min(抓地, 动力)，`engine efficiency` 进入爬坡
+
+**需求（用户）**：载具爬坡性能应该和载具抓地力与载具 `engine efficiency` 有关。
+
+**实现**：
+- `GradePhysics.maxClimbGradeDeg(mu, driveAccel, mass)`：**抓地腿** `atan(mu)`，**动力腿** `atan(a_drive/g − Crr)`，两者取小并钳到 `[0, 60]°`；滚阻 `Crr` 与 `resistance()` 同源。
+- `Powertrain.maxDriveAccel(mass)`：峰值扭矩 × 1 挡总齿比 × `efficiency` / (轮胎半径 × 质量)；boost 取 0（低速爬坡时涡轮还没起压）。
+- 设计台"爬坡极限"从原来的 `climbableGradeDeg(mu)`（只看抓地）改为 `maxClimbGradeDeg(...)`：有动力总成用 `maxDriveAccel`，无变速箱用回退曲线首节点 × `(REF_MASS/mass)^1.5`，没选引擎显示"机密"。
+- 实际物理**没有新增门槛**：`updateLongitudinal` 的推力减坡度阻力自然给出动力极限，`applyTractionLimit` 给出抓地极限；本次只是把"到底能爬多陡"变成和这两条一致的、可计算/可显示的值。
+- `overcoming heights`（跨越高度/台阶）**不变**，仍是纯轮胎机械属性，不参与坡度极限。
+
+**实测**（`tools/ClimbProbe.java`，真实 `Powertrain` + `GradePhysics`）：
+
+| 组合 | a_drive | 抓地腿 | 动力腿 | 显示 |
+| --- | --- | --- | --- | --- |
+| m12 + V8 + `trans_6sp`（η1） | 9.97 | 38.7° | 44.9° | **38.7°** |
+| m12 + L4 + `trans_6sp`（η1） | 5.11 | 38.7° | 26.7° | **26.7°** |
+| m12 + V8 + `trans_6sp`（η0.7） | 6.98 | 38.7° | 34.8° | **34.8°** |
+| m808 + 柴油 V12 + `trans_6sp`（η3，当前） | 2.47 | 45.0° | 14.0° | **14.0°** |
+| m808 + 柴油 V12 + `trans_6sp`（η1） | 0.82 | 45.0° | 4.7° | **4.7°** |
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`ClimbProbe` 输出如上；**未进游戏实测**（可对照设计台数字与实际能爬的坡）。
+**文档**：`grade.md` §5.1/§9.1/§11（含实测表与探针用法）、`new-physics.md` §4、`powertrain.md` §4.2、`GUIDE.md`、`content.md`。
+
+---
+
+### 2026-10-20 — 分析 + 修复：m808 爬坡只有 14°（汽车齿比装 65 t 车）
+
+**现象（用户）**：m808 的爬坡性能"太垃圾"——设计台联合爬坡极限只有 14°。
+
+**分析**（`tools/ClimbProbe`，64,975 kg，柴油 V12 峰值 1050 N·m，η3，`track_std` 半径 0.45，履带抓地 1.0）：
+- 原来装的是**乘用车** `trans_6sp`：1 挡总齿比 22.9、6 挡 5.0。
+  - 峰值推力 `1050 × 22.9 × 3 / (0.45 × 64975) = 2.47 m/s²`（0.25 g）→ 动力极限 **14.0°**；
+  - 怠速扭矩只有 365 N·m → 起步推力 0.86 m/s² → 起步极限 **4.9°**；
+  - 极速却被齿比拉到 **180 km/h**（65 t 坦克完全不合理）。
+  - 抓地不是瓶颈：履带 1.0 g × 1.30 纵向系数允许 ~45°+。
+- 结论：**不是 engine efficiency 不够，而是齿比完全不适合这个质量**；同时模型在接地时把发动机转速钳在怠速（`rpmAt` 的 `max(idle, ...)`），所以从静止起步只能用怠速扭矩，这解释了"停着上不去坡"。
+
+**修复（数据）**：
+- 新增 **`trans_heavy`**（`data/attachments/transmission/trans_heavy.json`，tag `transmission`）：6 挡 `5.5 / 3.9 / 2.8 / 2.0 / 1.4 / 0.9`，final drive **20.0**，倒挡 -5.0，shift time 14，质量 800。为 65 t 履带车标定：1 挡总齿比 110、6 挡 18。
+- `/haloomi track` 默认变速箱改为 `trans_heavy`；`content.md` / `powertrain.md` 变速对比表 / `new-physics.md` §11.5 / `GUIDE.md` 同步。
+- 没有改物理模型：联合爬坡公式（抓地 × 动力取小）不变，改的是喂给它的齿比。
+
+**修复后（同车同引擎同效率）**：
+| 项目 | `trans_6sp`（旧） | `trans_heavy`（新） |
+| --- | --- | --- |
+| 峰值推力 | 2.47 m/s² (0.25 g) | **11.72 m/s² (1.19 g)** |
+| 行驶爬坡极限 | 14.0° | **45.0°**（回到抓地极限） |
+| 起步爬坡极限（怠速扭矩） | 4.9° | **22.5°** |
+| 极速 | 180 km/h | **约 50 km/h** |
+
+η 降到 1 时 `trans_heavy` 仍有 21.6°（起步 7.8°），说明 `engine efficiency` 依然按上一轮的设计进入爬坡。
+
+**剩余限制（明确记录）**：起步极限 22.5° 低于行驶极限 45°，因为模型没有离合器/液力变矩器，接地转速被钳在怠速。要像真坦克那样在 30° 坡上原地起步，需要补一个"起步离合/变矩器"模型（把低速时的有效转速抬到扭矩峰值）——这次没有做，先记录为后续项。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`ClimbProbe` 输出如上；未进游戏实测。
+**文档**：`grade.md` §5.1（分析表 + 起步 vs 行驶）、§11（探针用法）、`powertrain.md` 变速对比、`content.md`、`GUIDE.md`、`new-physics.md`。
+
+---
+
+### 2026-10-20 — 再调 `trans_heavy` + 坡度负载换挡（m808 爬坡）
+
+**问题（用户）**：m808 爬坡仍然"有点垃圾"。查下来是两件事叠加，不全是齿比：
+
+1. `trans_heavy` 的 1 挡总齿比只有 110，怠速扭矩把**原地起步**极限只抬到 22.5°；30° 以上的坡仍然起不来。
+2. 更关键的是**换挡策略在坡上失效**：自动挡按**车速**在功率峰值升挡，坡上会升到已经拉不住重力分量的高档，然后"踩油门降挡保持 1 s" + 14 tick 的换挡断油直接把 65 t 的车拉停——再好的齿比也会被这套逻辑毁掉。
+
+**实现**：
+- `trans_heavy` 重调：7 挡 `10.0 / 6.7 / 4.5 / 3.0 / 2.0 / 1.35 / 0.9`，final drive 20，1 挡总齿比 **200**、末挡 18；`shift time` **14 → 1** tick；质量 800→900（第一版先调到 160/31°，30° 起步仍吃力，最终加到 200）。
+- `VehicleWheelEntity.updateGear` 新增**坡度负载修正**（对轮式/履带共用）：
+  - 升挡前：若 `driveAccel(v, next, mass, boost=0) < gradeResistance()`，**保持低挡**（下一挡拉不住这个坡就不升）；
+  - 如果**当前挡**已经拉不住坡度，立即降挡，跳过 1 s 踩油门保持与反向换挡冷却——否则这 1 s 足够把车停住；
+  - 判断用 `boost=0`，不引入客户端/服务端不同的增压状态；基础挡位仍是车速纯函数，负载修正只保持低挡，不新增"存起来的挡位"。
+- `ClimbProbe` / 新增 `ShiftClimbProbe` 重跑（同车、柴油 V12、η3、`track_std`）：
+
+| 项目 | 旧 `trans_heavy`（1 挡 110 / shift 14） | 新 `trans_heavy`（1 挡 200 / shift 1） |
+| --- | --- | --- |
+| 峰值推力 | 11.72 m/s²（1.19 g） | **21.28 m/s²（2.17 g）** |
+| 行驶爬坡极限 | 45.0° | **45.0°** |
+| 起步爬坡极限（怠速扭矩） | 22.5° | **36.9°** |
+| 极速 | 50 km/h | 50 km/h |
+| 30° 坡换挡 | 升挡后掉速、可能被 1 s 保持拉停 | 保持能拉住的挡、1 tick 断油，不停 |
+
+整段爬坡仿真（`ShiftClimbProbe`，从静止 W 按住，含换挡/断油/牵引力上限）：20° → 12 s 后 7.08 m/s（4 挡）；25° → 3.40 m/s（4 挡）；30° → 4.38 m/s（3 挡，打滑但持续爬升）；35° → 2.26 m/s（3 挡，能原地起步）；37° 起不来（怠速扭矩不足）。
+
+- 其他载具仍**不推荐**：1 挡 200 对 2–3 t 车是 **7–13 g** 轮上推力，牵引力会削到打滑上限（~0.69 g），极速 42–51 km/h；只有 m808 这种 65 t 车需要它。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`ClimbProbe` / `ShiftClimbProbe` 输出如上；**未进游戏实测**（重点看 30–35° 坡原地起步、坡中换挡不再掉速到 0）。
+**文档**：`grade.md` §5.1（表 + 分析）、`powertrain.md` §2.3（负载换挡 + 伪代码）/变速对比表、`content.md`、`GUIDE.md`、`new-physics.md`。
+
+---
+
+### 2026-10-20 — 修复：底盘动画不播放（m808 的 idle 缩放无效）
+
+**现象（用户）**：在 m808 的 `idle` 动画里加了 `root` 缩放，进游戏模型没有变化。
+
+**原因**：底盘 `.animation.json` 一直由 `BaseVehicleData.animation` 解析、由 `VehicleWheelModel.getAnimationResource` 加载并 baked，但 `VehicleWheelEntity.registerControllers` 是**空的**（早期注释写着"no animation controllers; wheel spin is procedural"）——文件在，但没有任何 controller 去播放里面的 clip，所以关键帧从未生效。
+
+**实现**：
+- 注册 `chassis_idle` controller，循环播放名为 **`idle`** 的 clip（`RawAnimation.begin().thenLoop("idle")`），m808 的 `root.scale` 由此生效。约定与炮塔配件的 `idle`/`fire` 一致。
+- `handleAnimations` 先跑控制器、再调用 `VehicleWheelModel.setCustomAnimations`，所以程序化的轮子自转/转向仍在动画之后，动画不能覆盖轮子的物理读数（idle 里不要转轮子骨）。
+- `VehiclePartLayer.renderForBone` 在 `prepMatrixForBone` 之后执行，会继承底盘骨骼的缩放/旋转，所以缩放 `root` 时挂载的炮塔/武器一起缩放。
+- 空动画文件统一改成 `{"format_version":"1.8.0","animations":{}}`（原来是 `{}`；GeckoLib 的加载器会 `getAsJsonObject("animations")` 失败并打印异常）。涉及 `vehicle_wheel` / `m12` / `m274` / `design_desk` / `lathe` 五个文件。没有 `idle` clip 的底盘是安全 no-op。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏目视验证**（需要客户端确认 m808 的 `root.scale` 生效；重点看缩放是否同时作用于履带/车轮与挂载配件）。
+**文档**：`m12-animation.md` 新增 §2.0（底盘 idle controller、通道约定、空动画文件格式）。
+
+---
+
+### 2026-10-21 — 重型柴油 V12（m808 专用引擎）
+
+**需求**：填 `heavy_dieselengine_v12` 的数据。它之前只是 `dieselengine_v12` 的复制品（仅 tag 改成 `heavy engine`），不符合 65 t 车体的定位。
+
+**数据**（`data/attachments/engine/heavy_dieselengine_v12.json`）：
+- 质量 **1400 kg**、health 45、reliability 0.15、启动 30 tick、柴油、`v12` 声音音量 0.85。
+- 怠速 **650**、红线 **4800**；扭矩曲线：650→**1200**、1100→**2300**、1600→**2500**、2400→2400、3400→1900、4800→1100 N·m（峰值 2500 N·m @1600，功率峰约 676 kW @3400）。
+- tag 仍是 `heavy engine`；m808 的 engine 槽正好是这个 tag。`/haloomi track` 的默认引擎改为 `heavy_dieselengine_v12`（之前默认的 `dieselengine_v12` 是 `car engine` tag，换到 m808 的 `heavy engine` 槽后其实装不上）。
+- 新增 `lang/part/heavy_dieselengine_v12.json`（重型柴油 V12 / Heavy Diesel V12）和 `haloomnimotive.tag.heavy engine` 的中英文本地化。
+
+**性能**（m808 = 60 t 车体 + 4×1100 履带 + 1400 引擎 + 900 `trans_heavy` = **66.7 t**，`track_std`）：
+| 配置 | `a_start` | `a_peak` | 行驶极限 | 起步极限 | 极速 |
+| --- | --- | --- | --- | --- | --- |
+| 重型柴油 V12 + `trans_heavy`，η 1 | 8.00 | 16.66 m/s² | 45.0°（抓地） | 39.1° | 45.2 km/h |
+| 重型柴油 V12 + `trans_heavy`，η 5（当前 m808 数据） | 39.98 | 83.29 m/s² | 45.0°（抓地） | 45.0°（抓地） | 45.2 km/h |
+
+- η1 时峰值 1.70 g、怠速 0.82 g，已经能把 66.7 t 车推过抓地极限；起步 39.1°。
+- 写入这份数据时 m808 的 `engine efficiency` 是 **5**（推力 4.08 g / 8.49 g，**全程被 `applyTractionLimit` 削到约 0.97 g**，扭矩曲线被掩盖）；随后已改为 **1**（见下一条"极速 100"），所以上面 η5 的数值只是历史记录。`breaking efficiency: 50` 是另一套质量补偿，和引擎无关，保留。
+- 当时的极速 45.2 km/h 由红线 4800 + 旧 `trans_heavy` 末挡 18 决定；后来加了第 8 挡超速挡（下一条），极速改为 100.0 km/h。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`ClimbProbe` 新增重型引擎两行、`ShiftClimbProbe` 改成重型引擎/η5（20°→24.7 km/h、25°→20.7、30°→40.1、35°→13.8、37°→3.3 km/h，无换挡停死）；服务器解析待确认；**未进游戏实测**。
+**文档**：`content.md` 引擎表新增 `heavy engine` 行；`GUIDE.md` / `new-physics.md` 的 `/haloomi track` 默认引擎更新；`grade.md` §5.1 增加重型引擎行与 η1/η5 说明。
+
+---
+
+### 2026-10-21 — m808 极速 100 km/h（`trans_heavy` 第 8 挡超速挡）
+
+**需求**：极速 100 km/h。
+
+**实现**：
+- `trans_heavy` 增加第 **8 挡 0.407**（final drive 20 → 总齿比 **8.14**），1–7 挡完全不动（1 挡总齿比仍 200，爬坡不受影响）。
+- 重型柴油 V12 红线 **4800** × 8.14 × 0.45 m → `4800 / (60×8.14) × 2.827 = 27.8 m/s = 100.0 km/h`。
+- 同时确认了用户已做的两处改动：m808 `engine efficiency` 从 5 改为 **1**；`trans_heavy` tag 改为 **`heavy transmission`**（m808 专用槽位，m12/m274 的 `transmission` 槽不再能装），倒挡 -10。
+
+**性能（m808 = 66.7 t，η1，8 挡，`track_std`）**：
+| 项目 | 数值 |
+| --- | --- |
+| `a_start` / `a_peak` | 8.00 / 16.66 m/s²（0.82 / 1.70 g） |
+| 行驶 / 起步爬坡极限 | 45.0°（抓地） / 39.1° |
+| **极速** | **100.0 km/h** |
+
+`ShiftClimbProbe`（从静止、W 按住）：20°→10.2 km/h、25°→7.4、30°→6.4、35°→4.9、37°→2.0 km/h，全程没有换挡停死。8 挡是纯超速挡，坡度负载修正会在坡上拒绝升入 8 挡，所以爬坡仍用 1–7 挡。
+
+**验证**：`./gradlew build`；服务器加载 48 个配件、无解析错误；`ClimbProbe` / `ShiftClimbProbe` 已重跑；**未进游戏实测**（重点看 8 挡升挡点、100 km/h 时是否在红线上）。
+**文档**：`content.md` / `powertrain.md` 变速表、`grade.md` §5.1、`GUIDE.md` 命令说明。
+
+---
+
+### 2026-10-21 — 重型变速箱：3 个倒挡 + 前进挡等比化
+
+**问题（用户）**：
+1. `trans_heavy` 只有一个倒挡 `-10 × final 20 = 200`，倒车极速只有约 **4.1 km/h**，重车倒车几乎挪不动；
+2. 前进挡 `10 / 6.7 / 4.5 / 3 / 2 / 1.35 / 0.9 / 0.407` 的前 7 挡都是约 1.5 的等比，唯独 7→8 是 **2.2 倍空档**，看起来不合理。
+
+**实现**：
+- `Gearbox` 新增 `reverseRatios`（低挡在前、绝对值递减），保留四参构造（单倒挡）兼容全部旧数据；`validate` 检查倒挡顺序。
+- `PackManager` 支持 `"reverse ratios": [...]`（也接受 `"reverse ratio"` 写成数组）；旧单值仍解析为 1 个倒挡。
+- `Powertrain`：每个倒挡预计算换挡车速；新增 `reverseGearFor`、`rpmReverse(v, R)`、`driveAccelReverse(v, mass, boost, R)`、`reverseGearCount`；`reverseTopSpeedMs` 取**最高（最后）**倒挡。
+- `VehicleWheelEntity`：`reverseGear` 由车速推导，`updateGear` 在 `reversing` 时走倒挡分支（带 `reverseShiftCooldown` 防跳挡）；倒挡推力乘换挡断油系数；倒车时转速表用 `rpmReverse(v, reverseGear)`；`gearboxTotalRatio` 用对应倒挡。HUD 仍显示 **R**。
+- `trans_heavy` 前进挡改为约 **1.58 等比**：`10.0 / 6.33 / 4.01 / 2.54 / 1.61 / 1.02 / 0.645 / 0.407`；倒挡 `-10 / -5 / -2.5`；final 20、shift 1、mass 900 不变。
+
+**结果**：
+- 前进极速仍 **100.0 km/h**（8 挡 0.407 × 20 = 8.14）。
+- 倒挡自动选择：R1 约 4.1 km/h、R2 约 8.1、**R3 最高 16.3 km/h**（红线 4800）。
+- `ClimbProbe`/`ShiftClimbProbe` 重跑：m808 η1 仍是 a_start 8.00 / a_peak 16.66 / 45° / 39.1° / 100.0；爬坡仿真 20°→9.9 km/h、25°→7.9、30°→6.2、35°→5.2、37°→2.0，无换挡停死。
+- 新增 `tools/ReverseProbe.java` 验证 3 个倒挡的选挡/rpm/推力。
+
+**验证**：`./gradlew build`；服务器解析；**未进游戏实测**（重点看倒挡 R1→R2→R3 的换挡和 16 km/h 封顶）。
+**文档**：`powertrain.md` §2.2 字段表 / §2.6 倒挡、`content.md`、`grade.md`、`GUIDE.md`。
+
+---
+
+### 2026-10-21 — 倒挡再提速：R3 16.3 → 30.2 km/h
+
+**需求（用户）**：倒挡速度再快点。
+
+**实现**：`trans_heavy` 的倒挡从 `-10 / -5 / -2.5` 改为 **`-10 / -3.7 / -1.35`**（前进挡/最终传动完全不动）：
+- R1（爬行）总齿比 200 → 约 4.1 km/h
+- R2（调车）总齿比 74 → 约 11.0 km/h
+- **R3（公路倒车）总齿比 27 → 约 30.2 km/h**（红线 4800）
+
+`ReverseProbe` 实测：R1 怠速 8.00 m/s²；R1→R2 →R3 自动选择；最高倒挡 30.16 km/h。倒挡换挡仍是 1 tick 断油 + 0.55 s 防跳挡冷却。
+
+**验证**：`./gradlew build`；服务器解析；**未进游戏实测**。如果还要更快，把 R3 从 -1.35 改成 -1.0 约 40.7 km/h，或再加 R4。
+**文档**：`content.md`、`powertrain.md`（变速表 + §2.6 倒挡表）、`grade.md`、`devlog`。
+
+---
+
+### 2026-10-21 — 开镜改回固定中心准星（撤销相机绑定投影准心）
+
+**需求（用户）**：开镜从跟随投影准心改回跟随固定准星。
+
+**实现**：
+- `HaloOmniMotiveClient.onComputeCameraAngles`：删除开镜时用 `GunnerCrosshair.impactPoint` 覆盖 `event` yaw/pitch 的整段。相机现在只保留车体倾斜 + 伤害抖动后的鼠标视角，不再被拉向弹着点。
+- `scopeRawAimDirection` 仍在覆盖前捕获；`GunnerCrosshair.aimDirection` 开镜时继续用它作为炮塔请求。由于相机不再移动，它等于固定中心射线。
+- 投影准心（`GunnerCrosshair.impactPoint` / `crosshair` 贴图）保留：画在炮塔当前指向的预测弹着点；开镜时它是**偏离指示**，不再把相机拉过去。
+- 固定中心点（`crosshair center dot`）固定在屏幕中心；`scopeMarkerScreen` 仍投影原始方向，现在自然落在中心。
+
+**行为**：
+- 开镜时鼠标直接转视角（固定准星），炮塔按 `yawspeed`/`pitchspeed` 追固定中心；
+- 炮塔还没追上时，投影准心偏离中心，作为落点提示；
+- 松开右键退出开镜，行为与之前一致。
+
+**验证**：`./gradlew build`；**未进游戏实测**（重点看开镜时视角是否保持固定、投影准心是否只作为偏离标记）。
+**文档**：`GUIDE.md` 炮塔相机段、`devlog` 2026-10-19 条目标注已撤销。
+
+---
+
+### 2026-10-21 — 文档：炮塔 `view` 详解
+
+**需求（用户）**：把炮塔的 `view` 详细写进文档。
+
+**实现**：新增 [turret-view.md](turret-view.md)，覆盖：
+
+- `view` 写在**炮塔底座**还是**武器**上，以及"武器写了就整对象覆盖底座"的规则；
+- 坐标原点是炮塔挂点，单位是**格（1 = 1 格，不是模型单位/16）**，+Y 上 / +Z 前 / +X 车体左侧（与座位 offset 一致）；
+- `first-person offset`（`position`、`canzoom`、`zoom distance`（FOV 除数）、`axial rotation`、`axial yaw`/`axial pitch` 的两轴链）；
+- `third-person offset`（`anchor`、`distance`、只对背面视角生效、地形射线拉近）；
+- 回退矩阵：view 缺失 / 只有 FP / 只有 TP / 只有 canzoom / 座位没有 `turret index`；
+- `m41hmg` / `m808can` / `xm250grn` 三个现成例子；
+- 常见坑（单位、整对象覆盖、`zoom distance` 是 FOV 除数、`axial rotation` 缺 pivot、`muzzle` 不是 `view` 等）；
+- 代码位置与作者检查表。
+
+同时修正/补充：[attachmentsdatasample.md](attachmentsdatasample.md) 的 `view` 段（单位 + 整对象覆盖 + 链接）、[GUIDE.md](GUIDE.md) 相机段链接、[m12datasample.md](m12datasample.md) 座位段链接（并修正 xm250grn "没有 view" 的旧说法——它其实有 view，只是没写 position）。
+
+**验证**：纯文档，无代码改动；`./gradlew build` 不受影响（未跑）。
+
+---
+
+### 2026-10-21 — m808 三个 geo 模型烘焙 0.75 缩放
+
+**需求（用户）**：三个 m808 模型做大了 4/3，之前只能用 `m808.animation.json` 的 `root.scale = 0.75` 把比例压回来；现在要把 0.75 烘焙进模型，不再依赖动画缩放。
+
+**实现**：
+- `tools/scale_m808_geos.py`（一次性脚本）：把三个模型的所有**位置类**数值乘以 **0.75**：
+  - 骨骼 `pivot`
+  - 方块 `origin` / `size` / `pivot` / `inflate`
+  - `visible_bounds_width` / `visible_bounds_height` / `visible_bounds_offset`
+  - 不动的：`rotation`（角度）、`uv`、`texture_width/height`、`name`/`parent`、`mirror`
+- 三个文件：
+  - [m808.geo.json](src/main/resources/packs/default_vehicle/assets/default_vehicle/geo/m808.geo.json)
+  - [m808_turret.json](src/main/resources/packs/default_vehicle/assets/default_vehicle/geo/appearance/m808_turret.json)
+  - [m808_cannon.json](src/main/resources/packs/default_vehicle/assets/default_vehicle/geo/appearance/m808_cannon.json)
+- `m808.animation.json` 的 `idle` 改为空骨骼：`"bones": {}`，不再带 `root.scale = 0.75`。
+- 同步了 `run/config/haloomnimotive/packs/default_vehicle/...` 下的三份 geo 和 animation，避免 dev 客户端继续读旧副本。
+- 原始文件备份在 `C:\Users\cmhhn\AppData\Local\Temp\m808-geo-backup-20261021-114338\`。
+
+**验证**：
+- Python 对比备份：所有坐标正好 ×0.75，最大舍入误差 < 5e-7；`uv`/`rotation`/`mirror` 完全未变。
+- `./gradlew build` BUILD SUCCESSFUL；`build/resources` 里已是缩放后的 geo 和空 idle。
+- **未进游戏目视验证**：需要重启/`F3+T` 让 GeckoLib 重新 bake，确认整车、炮塔、炮管尺寸一致且不再是 0.75 动画在压。
+
+**注意**：
+- `m808can` 的 `view` / `muzzle` 是**格**坐标，不在这次 geo 缩放范围内；我**没有改**这两个数据（期间 `m808can` 的 view 已经被你手动调过）。如果缩放后瞄具视角偏了，再按 0.75 调整 view/muzzle。
+- 座位偏移、OBB/hitbox 也没有随 geo 缩放；它们本来就不受动画 scale 影响，保持原样。
+- `m808_lmg.json` 没有任何配件数据引用，未改动；以后要挂到 m808 上也需要同样 ×0.75。
+
+---
+
+### 2026-10-21 — 炮塔稳定器 `view.stabilizer`
+
+**需求（用户）**：应用炮塔 `view` 里的 `stabilizer`；为 `true` 时视角不应跟着载具速度方向变化、不受 FOV 变化影响、不跟随车体旋转/倾斜。
+
+**实现**：
+- `TurretView` 新增 `stabilizer` 字段；`PackManager.parseTurretViewKey` 从 `view` **顶层**读取 `"stabilizer": true`（缺省 false）。它和 view 的其它字段一样是**整对象子件优先**：武器 view 没写就是 false，不继承底座。
+- **客户端第一人称**（`HaloOmniMotiveClient.onComputeCameraAngles`）：稳定时不再叠加车体 `FP_TILT_PITCH/ROLL`，也不叠加司机伤害抖动。
+- **客户端第三人称**（`CameraMixin`）：稳定时不再叠加 `TP_TILT_PITCH/ROLL`；相机仍随炮塔/车体平移，但视线保持水平。
+- **速度方向跟随**（`onClientTick`）：稳定时跳过 `updateDriverCamera` 的“>15 km/h 把视角拉向速度方向”（m808 只有司机兼炮手座，这一条正是症状来源）。
+- **速度 FOV**（`onComputeFov`）：稳定时即使走司机分支也不加 `+0..30°`；炮手本来就不加。右键 `canzoom`/`zoom distance` 是玩家主动变焦，仍保留。
+- **炮塔世界朝向**（服务端 `VehicleWheelEntity.updateTurretState`）：`TurretAim` 记录上一 tick 的车体 yaw；稳定时先把 `state.yaw` 减去车体 yaw 增量（立即补偿，不受 `yawspeed` 限制），再按回转速度追鼠标目标。车体转向时炮塔保持世界朝向，`yawlimits`/`pitchlimits` 仍然生效。
+- `m808can` 数据里已经写了 `"stabilizer": true`，现在会真正生效。
+
+**行为/取舍**：
+- 稳定的是**视线方向/炮塔世界朝向**，不是相机位置：炮手仍在炮塔里，车体移动时画面会平移；只是不再被车体转向/俯仰/滚转带歪。
+- 鼠标仍然能自由转视角，炮塔按 `yawspeed` 追；开镜变焦仍可用（不想要 FOV 变化就把 `canzoom` 设 false）。
+- 文档：[turret-view.md](turret-view.md) 新增 §7 稳定器、字段表、常见坑；`attachmentsdatasample.md` / `GUIDE.md` 已链接。
+
+**验证**：`./gradlew build`；**未进游戏实测**（重点看 m808 高速转向时视角是否不再被速度方向拖动，以及车体倾斜时准星是否保持水平）。
+
+---
+
+### 2026-10-21 — 修复：炮弹落点与投影准心系统性偏差（m808 尤其明显）
+
+**现象（用户）**：炮弹实际落点与投影准心有不小的偏差，不是随机扩散；m808 上尤其明显。
+
+**算法对比（修前）**：
+- 客户端 `GunnerCrosshair.impactPoint`：
+  1. `dir` = 炮塔实际朝向；
+  2. `origin` = 炮口；
+  3. 先沿 **炮手眼睛** 的 `dir` 打一条射线取 `target`，再令 `fire = normalize(target - origin)`；
+  4. 从 `origin` 沿 `fire` 打一条**直线**，作为准心落点。
+- 服务端 `VehicleWheelEntity.fireWeapon`：
+  1. `muzzle` = 客户端上报的炮口；
+  2. `centre = turretAimDir(ta)`（炮塔实际朝向，**不是** `target - muzzle`）；
+  3. `fire = scatter(centre, spread)`；
+  4. 初速度 = `fire * initialSpeed + platformVel`（继承载具速度），然后每 tick **重力 −9.81**、无空气阻力、按 `range`/`life` 截止。
+
+**三个系统性误差**：
+1. **准心把炮口射线重新瞄向“眼睛射线的落点”**，而服务端沿炮塔实际朝向发射。眼睛和炮口不是同一点，`target - origin` 会把弹道掰向眼睛落点；m808 的瞄具位置（view position）离炮塔原点很远、炮口 `muzzle` 又在炮塔原点，视差最大，近距离尤其夸张。
+2. **准心用直线，炮弹有重力**：500 m/s、256 m 处约下坠 `0.5×9.81×0.512² ≈ 1.29 m`；准心偏高。
+3. **准心忽略载具速度继承**：服务端炮弹初速 = 炮口速度 + 载具速度。100 km/h（27.8 m/s）打 128 m（飞行 0.256 s）时，落点会沿行进方向偏移约 **7.1 m**；m808 能跑到 100 km/h，所以特别明显。旧代码注释里“reticle deliberately ignores the ground-frame drift”正是这条误差。
+
+**修复**：
+- 删除准心的 `eye -> target -> muzzle` 重瞄；**从炮口沿炮塔实际朝向**开始。
+- 新增 `GunnerCrosshair.ballisticImpact`：按服务端同样的 20 Hz 步进重放炮弹：
+  - 初速度 = `turretAim * initialSpeed + vehicle.getDeltaMovement() * 20`（载具速度继承）；
+  - 每步 `vel += (0, -9.81*DT, 0)`，`move = vel*DT`；
+  - 用 `surfaceTarget`（方块 + 可命中实体/OBB，排除本车）做逐段命中；
+  - 按 `range` 截断、按 `lifeTicks` 限制步数；
+  - 无命中时落在射程终点。
+- 无 `muzzle` 的旧配件改为按服务端那条分支使用 **炮手原始 look**，不再用炮塔方向。
+- 更新了 `fireWeapon` / `GunnerAimPayload` 的过时注释：正常炮塔弹丸沿**炮塔实际朝向**，`target` 只保留给无炮塔回退/诊断。
+
+**性能**：m808 的 500 m/s/256 m 只需约 11 步；低速火箭最多约 100 步，按帧缓存（`impactFrame`），不会每帧重复。
+
+**补充**：准心炮口改用 `HaloOmniMotiveClient.lastSentAimMuzzle()`（服务端实际收到的那一帧炮口），而不是更新的逐帧炮口；行驶中 100 km/h 时两者差约 1.4 m/tick，近距离会把命中看成偏移。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点看 m808 静止/100 km/h 下 20–256 m 的投影准心与实际弹着点是否重合，以及远距离是否不再偏高）。
+
+---
+
+### 2026-10-21 — 归零到屏幕中心：炮塔弹道归零（修正上一版的“准心跟炮管”）
+
+**需求（用户）**：上一版把投影准心改成跟实际炮管/弹道后，**屏幕中心归零没有了**；要把归零到屏幕中心恢复。
+
+**新设计（和上一版的区别）**：
+- 投影准心 = **固定中心射线的落点**（从炮手眼睛/相机沿中心看出去的第一个表面），所以它**始终在屏幕中心**。
+- 服务端把**炮管本身**归零到这个点：`updateTurretState` 用 `Ballistics.aimDirection(muzzle, target, speed, platform, life)` 求出“从炮口打到中心目标”的发射方向（含重力与载具速度补偿），炮塔朝这个方向转。于是**炮管略高于/偏于目标**，但**炮弹落在中心**。
+- `GunnerAimPayload.target` 现在是**固定中心目标**并真正被服务端使用；`aim` 是请求方向，仅在无 target 时回退。
+- `fireWeapon` 仍然沿炮塔实际朝向（现在这个朝向已经是归零方向），不再单独改弹道。
+
+**弹道求解**：
+```
+target - origin = (dir*speed + platform)*t + (0, -0.5*g*t^2, 0)
+=> dir*speed*t = (target-origin) - platform*t + (0, 0.5*g*t^2, 0)
+```
+对 t 做 64 点扫描 + 48 次二分，取最小正根，得到单位发射方向。`tools/BallisticsProbe.java` 用 20Hz 半隐式 Euler 重放验证：64/128/256 m、静止/100 km/h/斜向平台速度下，最近距离误差 **0.03–0.13 m**（连续解 vs 离散积分的正常差）。
+
+**行为/取舍**：
+- 中心固定准心与投影准心重合；炮塔炮管视觉上会略微抬头/侧偏（这是真实归零），但炮弹命中中心。
+- 炮塔仍在 `yawlimits`/`pitchlimits` 内；目标在死角外时归零方向被钳制，命中会偏。
+- 目标被地形挡住时，炮口到目标的弹道可能先撞掩体；准心仍画在中心目标，这是“准心看到哪、弹道被什么挡住”的正常情况。
+- 当前炮塔同步有一 tick 延迟；移动/转塔瞬间仍可能有一帧级偏差。
+
+**验证**：`./gradlew build`；`BallisticsProbe` 误差如上；**未进游戏实测**（重点看 m808 静止/100 km/h 下 64/128/256 m 中心准心与实际弹着点是否重合）。
+
+---
+
+### 2026-10-21 — 恢复准心投影（保留炮塔弹道归零）
+
+**用户反馈**：上一版把投影准心改成画在固定中心目标，**准心投影功能没了**。
+
+**修正**：
+- [GunnerCrosshair.impactPoint](src/main/java/com/cmhh/haloomnimotive/entity/client/GunnerCrosshair.java#L58) **恢复为实际弹道重放**：从炮口（`lastSentAimMuzzle`）沿炮塔当前实际朝向，叠加载具速度继承、重力、射程/寿命，逐段检测方块/实体/OBB；投影准心重新跟随**真实落点**。
+- 服务端 [updateTurretState](src/main/java/com/cmhh/haloomnimotive/entity/VehicleWheelEntity.java#L2485) 的 **Ballistics 归零保留**：炮塔仍然被归零到固定中心目标（含重力/平台速度补偿）。两者不冲突：
+  - 炮塔收敛后，实际弹道落点 = 中心目标，投影准心落在屏幕中心；
+  - 炮塔还在转、目标被掩体挡住、或目标超出限位时，投影准心显示**真实落点**（偏离中心），这就是投影功能。
+- `GunnerAimPayload.target`（固定中心目标）继续用于服务端归零；`aim` 继续作为请求/回退。
+- 没有改动炮塔数据、模型、配装或 `view` 字段。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`BallisticsProbe` 弹道归零误差 0.03–0.13 m；**未进游戏实测**。
+
+---
+
+### 2026-10-21 — 应用炮塔 `screen cover`（第一人称镜筒遮罩）
+
+**需求（用户）**：应用 `view` 里的 `screen cover`。用户的数据已经写成对象：
+
+```json
+"screen cover": {
+  "default texture": "default_vehicle:textures/hud/m808_screen.png",
+  "zoom texture": "",
+  "stretch": true,
+  "zoom stretch": false
+}
+```
+
+**实现**：
+- 新增 [ScreenCover](src/main/java/com/cmhh/haloomnimotive/pack/model/ScreenCover.java) 记录；`TurretView.screenCover` 从 `ResourceLocation` 改为 `ScreenCover`。
+- [PackManager.parseTurretViewKey](src/main/java/com/cmhh/haloomnimotive/pack/PackManager.java#L1604)：
+  - 支持对象写法（`default texture` / `zoom texture` / `stretch` / `zoom stretch`）；
+  - 也兼容旧的单个贴图字符串（等价 default + stretch true）；
+  - 空 `zoom texture` = 开镜继续用 default；坏路径只丢这个字段并记日志。
+- [HaloOmniMotiveClient.drawGunnerScreenCover](src/main/java/com/cmhh/haloomnimotive/HaloOmniMotiveClient.java)：
+  - 只在**第一人称**绘制（开镜会强制第一人称，所以开镜也生效）；
+  - `stretch:true` 铺满屏幕；`false` 按 PNG 原始像素尺寸居中（用 `NativeImage` 读尺寸并缓存）；
+  - 开镜且 `zoom texture` 非空时替换为 zoom texture，并使用 `zoom stretch`；
+  - alpha 混合；先画遮罩，再画固定中心点/投影准心，所以准心在镜筒之上。
+- **m808can** 的 `screen cover` 对象现在会生效；`m808_screen.png` 已同步到 `run/config` 包。
+
+**行为**：
+- 普通第一人称：m808 镜筒遮罩铺满屏幕，中心透明区域看世界；
+- 右键开镜：`zoom texture` 为空 → 继续用默认遮罩；
+- 第三人称：不画；
+- 没有 `screen cover` 的炮塔：完全不变。
+
+**验证**：`./gradlew build`；服务器加载 50 个配件、无解析错误；**未进游戏实测**（重点看第一人称遮罩是否铺满、中心透明区域是否正常、遮罩是否在准心下方）。
+
+---
+
+### 2026-10-21 — `screen cover.default texture` 多图层叠加
+
+**需求（用户）**：`default texture` 支持多个贴图叠加，列表顺序决定图层覆盖，**索引越靠前层级越高**。
+
+**实现**：
+- `ScreenCover` 从单个 `ResourceLocation` 改为 **`List<ResourceLocation> defaultTextures` / `zoomTextures`**（不可变列表）。
+- `PackManager.parseTextureList`：`default texture` / `zoom texture` 都接受**单个字符串或字符串数组**；空串/坏路径跳过；旧的单字符串写法仍兼容。
+- `HaloOmniMotiveClient.drawGunnerScreenCover`：选择 default/zoom 列表后，**从列表末尾往索引 0 绘制**，所以 **索引 0 最后画、在最上层**；每层都做 alpha 混合，上层透明处露出下层。
+- `stretch`/`zoom stretch` 为一组图层共用。
+- `m808can` 的 `default texture` 现在是：
+  ```
+  [".../m808_screen.png", ".../tv_screen.png"]
+  ```
+  即 `m808_screen.png` 在最上层，`tv_screen.png` 在它下面。
+- 同步了 `run/config` 的 `m808can.json`、`m808_screen.png`、`tv_screen.png`。
+
+**验证**：`./gradlew build`；服务器加载 50 个配件、无解析错误；**未进游戏实测**（重点看两层是否按 m808_screen 在上、tv_screen 在下的顺序叠加）。
+
+---
+
+### 2026-10-21 — 开镜时鼠标灵敏度 ×1.778（屏幕系数）
+
+**需求（用户）**：缩放时灵敏度应该变化，按照屏幕系数 **1.778** 来算。
+
+**实现**：
+- 订阅 NeoForge `CalculatePlayerTurnEvent`（`MouseHandler.turnPlayer` 的官方钩子，无需 mixin）。
+- 条件：`gunnerZoomWasActive` 为真且本地玩家是炮手（`playerIsGunner`）；否则完全不改。
+- `event.setMouseSensitivity(event.getMouseSensitivity() * 1.778)`；常量 `HaloOmniMotiveClient.ZOOM_SENSITIVITY_SCREEN_FACTOR = 1.778`。
+- 只影响本地开镜炮手的鼠标转向；普通视角、其它玩家、非炮手不受影响。FOV 缩放逻辑不变。
+
+**注意**：按“屏幕系数 1.778”实现为**乘以 1.778**；如果实际想要的是**除以 1.778**（开镜更慢），把该常量改成 `1.0 / 1.778` 即可。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点看 m808can 右键开镜前后鼠标转速差异）。
+
+---
+
+### 2026-10-21 — 修正：开镜灵敏度按 `1.778 / zoomDistance` 随缩放变化
+
+**用户澄清**：不是固定 ×1.778；要**保留屏幕距离**，用 16:9 的 1.778 屏幕系数让**不同缩放倍率下手感一致**。
+
+**推导**：FOV = 基础FOV / `zoomDistance`，屏幕距离 ∝ 灵敏度 × zoomDistance。要让屏幕距离恒定：
+
+```
+sensitivity_zoom = sensitivity_base × (1.778 / zoomDistance)
+屏幕距离 ∝ (1.778 / zoomDistance) × zoomDistance = 1.778（常数）
+```
+
+**实现**：
+- `onCalculatePlayerTurn` 改为先取当前炮塔的 `TurretView.zoomDistance()`，再乘 `1.778 / zoomDistance`；
+- 只在 `gunnerZoomActive` 且本地玩家是炮手时生效；普通视角、其它玩家不受影响；
+- 常量：`HaloOmniMotiveClient.ZOOM_SENSITIVITY_SCREEN_COEFFICIENT = 1.778`。
+- 不同 zoom：1.5 → ×1.185；10 → ×0.178（相对倍率严格按 1/zoom，屏幕距离一致）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点对比同一鼠标移动在不同 `zoom distance` 下准心/视角的屏幕位移是否一致）。
+
+---
+
+### 2026-10-21 — 应用开镜/关镜音效（zoomin / zoomout）
+
+**需求（用户）**：应用 `zoomin`、`zoomout` 音效。
+
+**数据**（`view.first-person offset.sound`）：
+```json
+"sound": {
+  "zoomin": "default_vehicle:sounds/hud/zoomin",
+  "zoomout": "default_vehicle:sounds/hud/zoomout",
+  "volume": 1
+}
+```
+- 支持 `.ogg` 文件；`sounds/` 前缀和 `.ogg` 后缀可省；不需要 `sounds.json`（走 `PackSoundInstance.resolve`）。
+- `volume` 缺省 1。
+
+**实现**：
+- 新增 `ZoomSound` 模型；`TurretView.zoomSound`。
+- `PackManager.parseTurretViewKey` 从 `first-person offset.sound` 读取 `zoomin`/`zoomout`/`volume`（`view` 顶层也兼容）。
+- `HaloOmniMotiveClient.updateGunnerZoom`：
+  - 按住右键进入开镜的**上升沿**播放 `zoomin`；
+  - 松开右键退出开镜的**下降沿**播放 `zoomout`；
+  - 只在本地炮手处播放（`PackSoundInstance` 在玩家眼睛位置），不影响其他玩家。
+- `playZoomSound` 先检查包内 `.ogg` 是否存在，路径错误只记日志不抛异常；id 转成 vanilla `Sound` 需要的 `ns:path`（去掉 `sounds/` 与 `.ogg`）。
+- 同步 `run/config` 的 weapon 数据与 `sounds/hud/zoomin.ogg`、`zoomout.ogg`。
+
+**验证**：`./gradlew build`；服务器加载 50 个配件、无解析错误；**未进游戏实测**（重点听 m808can 右键开镜/松开的两个音效是否各响一次）。
+
+---
+
+### 2026-10-21 — 修复车体旋转时炮塔旋转（先车体后炮塔）
+
+**用户反馈**：车体旋转时炮塔旋转有问题，表现为炮塔旋转速度不受车体旋转影响。
+
+**根因**：
+- 服务端原来的 tick 顺序是 `updateTurretState()` → `updateWeapons()` → `runPhysicsAndMove()`。
+- `TURRET_YAW` 是**车体相对角**；炮塔状态先用**旧车体 yaw**算好并同步，之后车体才转。于是这一 tick 的车体 yaw 增量在同步后直接加到炮塔的**世界朝向**上：
+  - 稳定器（`stabilizer:true`）每 tick 只能补到**上一 tick**的车体 yaw，炮塔实际会跟着车体甩一下再被拉回，看起来像“旋转速度不受车体影响/稳定器没生效”；
+  - 非稳定器炮塔的相对目标也用了旧 yaw，世界旋转有一 tick 偏差。
+- 另外 `updateWeapons()` 在车体移动前就按旧 yaw 计算炮管方向。
+
+**修复**：
+- 服务端 tick 改为 **`runPhysicsAndMove()/placeholderTick()` → `updateTurretState()` → `updateWeapons()`**。
+- 稳定器补偿、目标相对角、炮口方向现在都用**本 tick 最终车体 yaw**：
+  - 稳定器炮塔：相对 yaw 立即反向补偿车体增量，**世界朝向保持**；相对旋转速度包含车体反向旋转；
+  - 普通炮塔：世界旋转 = 相对旋转 + 车体旋转，车体转向完整影响炮塔世界速度；
+  - 武器从本 tick 最终炮管位置/方向开火。
+- 只改服务端 tick 顺序，没有改数据/模型/配装。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点：开着稳定器原地快速转向，炮塔世界朝向应保持不动、不再跟着车体甩；关掉稳定器时炮塔世界朝向应随车体转）。
+
+---
+
+### 2026-10-21 — 车体同向旋转参与炮塔瞄准（缩短瞄准时间）
+
+**用户澄清**：不是“补偿/保持世界朝向”的问题；需求是**炮塔向左转、车体也向左转时，瞄准时间要比车体不转更短**。
+
+**实现（稳定器炮塔）**：
+- 每 tick 先算：
+  ```text
+  hullDelta  = wrap(vehicleYaw - lastVehicleYaw)
+  worldError = wrap(wantYaw - wrap(vehicleYaw + state.yaw))
+  ```
+- 当 `manned && stabilized && |hullDelta|>1e-4 && |worldError|>0.01 && sign(hullDelta)==sign(worldError)` 时：
+  - **不做**稳定器的车体 yaw 抵消；
+  - 车体旋转直接叠加到炮塔世界旋转，世界转速 ≈ `yawspeed + 车体yaw角速度`；
+  - 瞄准时间从 `|error|/yawspeed` 降到约 `|error|/(yawspeed+hullRate)`。
+- 其它情况仍然抵消，保持世界朝向：
+  - 已经瞄准（误差≈0）时车体转 → 保持；
+  - 车体朝目标反方向转 → 不让车体把炮塔带偏，仍按 `yawspeed` 追。
+- 非稳定器炮塔不变：本来就是相对车体，世界旋转 = 相对旋转 + 车体旋转。
+- 上一版“先车体后炮塔”的 tick 顺序保留（避免同步后再叠加车体 yaw 的滞后）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点：炮塔向左追目标时同时左转车体，应比车体不转更快到位；已瞄准后转车体应保持世界朝向）。
+
+---
+
+### 2026-10-21 — 应用 `hide hand` / `hide inventory`
+
+**需求（用户）**：应用 `view.first-person offset` 里的 `"hide hand":true`、`"hide inventory":true`。
+
+**实现**：
+- `TurretView` 新增 `hideHand` / `hideInventory`；`PackManager.parseTurretViewKey` 从 `first-person offset`（`view` 顶层也兼容）读取，缺省 false。
+- `hideHand`：订阅 `RenderHandEvent`，本地炮手第一人称时 `event.setCanceled(true)`（主手/副手/手持物都不画）。
+- `hideInventory`：订阅 `RenderGuiLayerEvent.Pre`，取消以下 HUD 图层：
+  - `VanillaGuiLayers.HOTBAR`
+  - `VanillaGuiLayers.EXPERIENCE_BAR`
+  - `VanillaGuiLayers.EXPERIENCE_LEVEL`
+  - `VanillaGuiLayers.SELECTED_ITEM_NAME`
+- 只对**本地炮手 + 第一人称**生效；第三人称、其他玩家、非炮手不变。
+- 不禁用 E 键/物品栏界面；玩家生命/护甲/饥饿/氧气等状态栏不隐藏（只隐藏“物品栏”相关 HUD）。
+- m808can 已带这两个字段；同步到 `run/config`。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点看第一人称炮手位手/快捷栏/经验条消失，退出炮塔或切第三人称恢复）。
+
+---
+
+### 2026-10-21 — 应用 `motorcycle center of gravity`（高重心两轮车压弯）
+
+**需求（用户）**：应用底盘字段 `motorcycle center of gravity`；为 true 时载具的**左右倾斜反过来**。
+
+**实现**：
+- `BaseVehicleData` 新增 `motorcycleCenterOfGravity`；`PackManager` 从 base 解析
+  `"motorcycle center of gravity"`（缺省 false）；`VehicleWheelEntity` 在 resolve 时缓存。
+- `updateVisualTilt` 中：
+  ```text
+  gRoll = gDegPerG * latG * (motorcycleCenterOfGravity ? -1 : 1)
+  ```
+  只反转 **G 力侧倾**（汽车向外侧倾 → 摩托车向弯内压弯）；**地形侧倾 terrainRoll 不变**，仍按左右轮高差走。
+- 车手座椅/相机和 OBB 都读同一个 `visualRoll`，所以整台车（模型、碰撞盒、第一/第三人称锚点）一起反向。
+- m274 底盘已有 `"motorcycle center of gravity": true`；同步到 `run/config`。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；服务器加载 50 个配件、无解析错误；**未进游戏实测**（重点：m274 左右转时车身应朝弯内压，而不是像汽车一样朝外；上下坡的地形侧倾不受影响）。
+
+---
+
+### 2026-10-21 — 修复玩家视角左右倾斜反向
+
+**用户反馈**：玩家视角的左右倾斜似乎反了。
+
+**根因**：
+- 车身模型渲染用 `Axis.ZP.rotationDegrees(+visualRoll)`；
+- 相机 `Camera.setRotation(yaw, xRot, roll)` 内部是 `Quaternionf.rotationYXZ(π - yaw, -xRot, -roll)`，即相机的 **roll 符号是反的**；
+- 原来的相机倾斜常量是正的（`FP_TILT_ROLL = +0.5`、`TP_TILT_ROLL = +0.25`），所以视角横滚与车身**反向**。模型本身没问题。
+
+**修复**：
+- `HaloOmniMotiveClient.FP_TILT_ROLL`: `+0.5` → `-0.5`；
+- `CameraMixin.TP_TILT_ROLL`: `+0.25` → `-0.25`；
+- 现在第一/第三人称都朝**车身倾斜的同一侧**横滚（第一人称取车身一半、第三人称取四分之一），pitch 符号不变。
+- 摩托车压弯时视角也会跟着往弯内倾斜，不再是反向。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点：左右转时车身与地平线应朝同一侧倾斜；第一人称和第三人称都看一下）。
+
+---
+
+### 2026-10-21 — 应用 `terrain adaptation`（轮胎骨骼上下适应地形）
+
+**需求（用户）**：应用轮式槽位的 `"terrain adaptation":0.5`，让轮胎骨骼能上下各 0.5 格浮动以适应地形。
+
+**实现**：
+- `AttachmentDef` / `AttachmentBinding` 新增 `terrainAdaptation`（格）；`PackManager` 从轮式槽位解析，`getWheelTerrainAdaptation` 取已装配轮胎槽位的值。
+- `VehicleWheelEntity.getWheelTerrainLift()`：
+  - 四个轮位向下取地面高 `FL/FR/RL/RR`；
+  - 相对**车身最佳拟合平面**的残差：
+    ```
+    liftFL = (FL - FR - RL + RR) / 4
+    liftFR = (FR - FL - RR + RL) / 4
+    liftRL = (RL - RR - FL + FR) / 4
+    liftRR = (RR - RL - FR + FL) / 4
+    ```
+  - 纯上下坡/侧坡残差为 0（车身 tilt 负责）；只有不平的角会抬/降；钳制 ±`terrain adaptation` 格；
+  - 用 `1 / base.modelScale()` 转模型单位。
+- `VehicleWheelModel` 在每帧设置轮骨旋转后，用 `GeoBone.setPosY(initialY + lift)` 施加升降；初始 Y 从 `getInitialSnapshot().getOffsetY()` 取，不会累积。
+- 履带底盘忽略此值（负重轮保持刚性）；没有 `terrain adaptation` = 0 = 原行为。
+- m12/m274 的 `"terrain adaptation":0.5` 会生效；同步到 `run/config`。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；服务器加载 50 个配件、无解析错误；**未进游戏实测**（重点：单轮压上台阶/不平地面时只有该轮上下浮动，车身不跟着抖；上下坡时四轮仍贴地、不出现二次升降）。
+
+---
+
+### 2026-10-21 — 轮胎地形适配跟随 G 力倾斜 + 平滑过渡
+
+**用户反馈**：G 力倾斜时轮胎上下浮动也要跟上，不要让轮胎过分陷地；轮胎浮动要平滑。
+
+**修正**：
+- 旧实现用“地形最佳拟合平面”的残差，只处理地形扭曲，不知道车身还叠加了 G 力侧倾/俯仰，所以压弯时低侧轮会陷进地面。
+- 新实现 `getWheelTerrainLift()`：
+  - 四个接地点 `groundHeightAt`；
+  - 用 `tiltVehicleLocal(x, 0, z, 1.0)` 取**当前视觉车身平面**（`visualPitch` / `visualRoll`，已经包含地形 + G 力）；
+  - `raw_i = ground_i - bodyPlaneY_i`；减去四轮平均值（公共 ride height/tire radius 抵消）；
+  - `lift_i = raw_i - average`，钳制 ±`terrain adaptation` 格，再按 `1/base.modelScale()` 转模型单位。
+  - 结果：G 力侧倾时低侧轮下沉、高侧轮上抬，轮胎贴地而不是陷进去；纯上下坡仍几乎为 0。
+- 新增 `terrainAdaptationSmooth`（每个轮位一个值）：每渲染帧 `previous + (target - previous) × 0.25`，首帧直接取目标，避免压上台阶时瞬移。
+- `VehicleWheelModel` 的 `setPosY(initialY + lift)` 不变。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点：压弯时低侧轮胎不再陷地；单轮上台阶时上下浮动有短暂过渡而不是硬跳）。
+
+---
+
+### 2026-10-21 — 修正 G 力轮胎地形适配方向
+
+**用户反馈**：G 力的轮胎地形适配反了。
+
+**修正**：
+- 地形部分保持之前验证过的四轮最佳拟合平面残差（纯上下坡为 0，不受影响）。
+- G 力部分单独隔离：
+  ```text
+  terrainLift_i = 地形残差
+  visualLift_i  = 视觉车身平面（地形 + G）残差
+  gLift_i       = visualLift_i - terrainLift_i
+  finalLift_i   = terrainLift_i - gLift_i   // G 分量反向
+  ```
+- 也就是只翻转 G 力补偿，地形适配方向不变；平滑逻辑（每帧 0.25，首帧直接取目标）不变。
+- 没有改数据；`terrain adaptation` 仍由槽位控制。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点：压弯时低侧轮胎不再被反向推入地面，而是回到贴地；单轮上台阶仍平滑）。
+
+---
+
+### 2026-10-21 — 轮胎适配按轴校正：只保留 G 左右正确
+
+**用户反馈**：现在除了 G 力的左右是正的，其他都反了。
+
+**修正**：把地形、G 左右、G 前后拆成三部分独立定符号：
+
+```text
+finalLift_i = -terrainLift_i
+              - (G roll lift_i)      // 左右：保持（用户确认正确）
+              + (G pitch lift_i)     // 前后：翻转
+```
+
+- `terrainLift_i`：四轮最佳拟合平面残差，取负；
+- `G roll lift_i`：`bodyPlaneY(local, 0, gRoll)` 相对四轮平均，保持；
+- `G pitch lift_i`：`bodyPlaneY(local, gPitch, 0)` 相对四轮平均，取反；
+- `gPitch = visualPitch - terrainPitch`、`gRoll = visualRoll - terrainRoll`（已存 `terrainRoll`）；
+- 平滑（0.25/帧，首帧目标）和 ±`terrain adaptation` 钳制不变。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点：压弯 G 左右仍贴地；加速/刹车 G 前后不再反；上下坡/单轮台阶地形方向正确）。
+
+---
+
+### 2026-10-21 — 轮胎适配：G 前后翻回 + 摩托车 G 左右反向
+
+**用户反馈**：现在 G 力的前后反了；另外 `"motorcycle center of gravity":true` 时 G 力左右应该反转。
+
+**修正**：
+```text
+finalLift = -terrainLift
+            + (motorcycle ? +1 : -1) × G_roll_lift
+            - G_pitch_lift
+```
+
+- **地形**：保持取负（上一条已确认正确）；
+- **G 左右**：普通车保持 `-G_roll`；`motorcycleCenterOfGravity` 为 true 时改成 `+G_roll`，因为该底盘的视觉车身本身已经反向压弯；
+- **G 前后**：从 `+G_pitch` 翻回 `-G_pitch`；
+- 钳制、平滑（0.25/帧）不变。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点：普通车加速/刹车轮胎前后方向；摩托车压弯时左右轮胎方向；地形上下坡/单轮台阶方向）。
+
+---
+
+### 2026-10-21 — 轮胎适配：G 左右统一取正
+
+**用户反馈**：一般载具的左右 G 轮胎适配反了，摩托类载具正常。
+
+**修正**：
+- G 左右（roll）不再区分底盘，统一用 **正号**：
+  ```text
+  finalLift = -terrainLift + G_roll_lift - G_pitch_lift
+  ```
+- 普通车从 `-G_roll` 改为 `+G_roll`；`motorcycleCenterOfGravity` 原本就是 `+G_roll`，保持不变。
+- 地形仍取负、G 前后仍取负、钳制和平滑不变。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点：普通车压弯时轮胎左右方向；摩托车应保持现状；G 前后和地形方向不变）。
+
+---
+
+### 2026-10-22 — 开镜缩放 0.5 秒平滑过渡
+
+**需求（用户）**：给缩放添加一个 0.5 秒的平滑过渡。
+
+**实现**：
+- 新增 `gunnerZoomProgress` / `gunnerZoomProgressPrev`，每 client tick 线性推进 `1 / ZOOM_TRANSITION_TICKS`，`ZOOM_TRANSITION_TICKS = 10`（20 tps × 0.5 s）。
+- `smoothZoomProgress` 做 smoothstep（`p²(3-2p)`），缓入缓出；FOV 用 `Mth.lerp(partialTick, prev, progress)` 做每帧插值，20Hz 步进不会显示为台阶。
+- 新增 `zoomFovDivisor(view, partialTick)`：
+  ```text
+  divisor = 1 + (zoomDistance - 1) × smoothstep(progress)
+  ```
+  开镜时 FOV 从 `base` 平滑到 `base / divisor`，关镜时再平滑回 `base`；完全回零后才恢复相机类型（避免第三人称提前跳回）。
+- 鼠标灵敏度也用**同一个有效除数**：
+  ```text
+  factor = 1.778 / divisor
+  ```
+  所以 FOV 和灵敏度同步过渡，不会出现画面还在缩放但鼠标已经变快/变慢。
+- 只在可开镜炮手生效；普通视角、非炮手不变。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点：右键开镜/松开的 0.5 s 缩放是否平滑、灵敏度是否随 FOV 一起过渡、松手后第三人称是否在缩放结束后才恢复）。
+
+---
+
+### 2026-10-22 — `zoom texture` HUD 平滑淡入
+
+**需求（用户）**：zoom HUD 也要平滑淡入。
+
+**实现**：
+- `drawGunnerScreenCover` 不再用 `isGunnerZoomActive()` 在 default/zoom 贴图之间硬切。
+- `default texture` 图层保持不透明；`zoom texture` 图层用与 FOV 相同的 `zoomTransitionSmooth(partialTick)` 作为 alpha：
+  ```text
+  zoomHudAlpha = smoothstep(lerp(prevProgress, progress, partialTick))
+  ```
+  开镜 0.5 秒内 alpha 0→1，关镜 1→0；多层 zoom HUD 仍按索引 0 最上层。
+- 没有 default、只有 zoom 的武器（m41hmg / m68gau / m79roc / xm250grn）从透明淡入；m808can 的 zoom texture 为空，行为不变。
+- HUD alpha 与 FOV 同步，缩放和 HUD 不会一个先一个后。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点：m41hmg 等开镜时 zoom_screen/zoomdark_screen 是否 0.5 秒淡入、关镜是否淡出；m808can 不变）。
+
+---
+
+### 2026-10-22 — 缩放平滑时间 0.5 s → 0.25 s
+
+**需求（用户）**：将平滑时间改为 0.25 秒。
+
+**修改**：
+- `ZOOM_TRANSITION_TICKS`: `10` → `5`（20 tps × 0.25 s）。
+- FOV、鼠标灵敏度、`zoom texture` HUD 淡入/淡出、相机类型恢复全部使用同一个 0.25 s 进度；smoothstep 和帧 partial tick 插值不变。
+- m808can 等没有 `zoom texture` 的武器仍只在开镜时缩放，没有 HUD 淡入。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点：开镜/关镜是否约 0.25 秒完成，HUD 淡入淡出是否同步）。
+
+---
+
+### 2026-10-22 — 武器切换 + 右上角武器 HUD
+
+**需求（用户）**：添加武器切换功能，HUD 放在右上角，与速度表上下对称。
+
+**实现**：
+- **数据**：`weapon[]` 的每一项现在都可选；m808can 的 AP/HE、m79roc 的 rocket/missile 可以直接切换。
+- **按键**：新 KeyMapping **V**（`key.haloomnimotive.switch_weapon`），只对有多把武器的炮手发送 `SwitchWeaponPayload`；服务端 `VehicleWheelEntity.cycleWeapon` 校验座位/槽位后循环切换。
+- **同步**：新增 synced `WEAPON_SELECTION`（CompoundTag：槽位 index -> 武器 index），服务端切换后 HUD 和开火端立即一致；随车保存 NBT。
+- **开火**：`updateWeapons` / `updateWeaponSlot` / `updateTurretState` 的弹道归零 / `getWeaponSlots`（音效）全部改为读取当前选中武器。每个 `(slot, weapon)` 有自己的 `TurretState`，切回来不会重置弹匣/热量（避免刷弹）。
+- **HUD**：本地炮手且该站武器数 >1 时，在**右上角**画面板；x/size 与速度表相同、y 在顶部，和底部速度表上下对称。显示武器列表（当前项高亮）、当前序号/总数和切换键 V；标签由 ammo id 生成（AP / HE / ROCKET / MISSILE）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；服务器加载 50 个配件无错误；**未进游戏实测**（重点：m808can 按 V 在 AP/HE 间切换，HUD 右上角高亮跟随；开火弹道/伤害/音效用选中项；切回来弹匣不重置）。
+
+---
+
+### 2026-10-22 — 武器 HUD 改用武器自带 `hud texture` + 0.3× 下一把预览
+
+**用户要求**：不要自定义文字面板；原位置显示当前武器的 `hud texture`，下一把武器缩到 0.3×、右边对齐贴在上方，当前 HUD 右上角与下一个 HUD 右下角上下紧贴。
+
+**实现**：
+- `WeaponTextureSpec` 新增 `hudTexture`，从 weapon 的 `texture."hud texture"` 解析（旧数据没有该字段 = null，走“无 HUD”）。
+- `drawWeaponHud` 删除文字/列表/按键提示，只画图片：
+  - 当前武器：64×64（`32 * HUD_SCALE`），x 与速度表相同，右边缘 = 速度表右边缘；
+  - 下一把武器：`round(64 × 0.3) = 19`×19，右边缘对齐；
+  - 顶部：下一把在 `y=12`，当前在 `y=12+19`，所以 **当前右上角 = 下一把右下角**（都贴在同一右边缘）；
+  - 纹理按原图（128×128）UV 0..1 缩放到对应尺寸。
+- `hud texture` 缺失时该武器不画 HUD（m79roc 目前没有，m808can 有 AP/HE）。
+- 仍由 V 切换；切换后当前/下一张图自动换。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；服务器加载 50 个配件无错误；**未进游戏实测**（重点：m808can 的 AP/HE 图标切换、右上角两张图右下/右上紧贴、右边缘与速度表对齐）。
+
+---
+
+### 2026-10-22 — 下一把武器 HUD 预览 0.3× → 0.7×
+
+**用户要求**：缩小从 0.3 改为 0.7。
+
+**修改**：
+- `nextSize = round(currentSize × 0.7)`：64 → 45px（原来是 19px）。
+- 几何不变：下一把在顶部 y=12，当前在 y=12+45=57；两图右边缘对齐，当前右上角仍等于下一把右下角。
+- 只改预览大小，武器切换、选中 HUD、服务端同步不变。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点：m808can 右上角下一把图标是否明显变大，仍与当前图标右下/右上紧贴）。
+
+---
+
+### 2026-10-22 — 武器 HUD 适配 128×48 标准分辨率
+
+**用户说明**：HUD 图像分辨率改为 **128×48** 标准。
+
+**修改**：
+- 当前武器不再按 64×64 正方形拉伸，改为读取 `hud texture` 的**原生尺寸**（现在是 128×48）绘制；
+- 下一把武器按当前尺寸的 **0.7×**：128×48 → **90×34**（四舍五入）；
+- 几何保持：右边缘对齐速度表右边缘；下一把在 `y=12`，当前在 `y=12+34=46`；当前右上角 = 下一把右下角；
+- 图片可以不是正方形，HUD 不再假设 1:1。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点：m808can AP/HE 图标是否按 128×48 横向比例显示、不再被拉成方形，下一把 90×34 仍右下/右上紧贴）。
+
+---
+
+### 2026-10-22 — 武器 HUD 整体缩到 0.5
+
+**用户要求**：图太大，两张图都缩小到原来的 0.5。
+
+**修改**：
+- 当前武器：128×48 → **64×24**（原生尺寸 × 0.5）；
+- 下一把武器：90×34 → **45×17**（当前尺寸 × 0.7，即原来两张都减半）；
+- 右边缘仍与速度表对齐；下一把在 `y=12`，当前在 `y=12+17=29`；当前右上角 = 下一把右下角；
+- 不做其它布局/数据改动。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点：m808can 右上角两张图是否各缩一半、仍紧贴且不超出屏幕）。
+
+---
+
+### 2026-10-22 — 主武器 HUD 下方显示装弹 / 备弹
+
+**需求（用户）**：主武器 HUD 下方显示“当前装弹 / 备弹”；备弹 >9999 或创造模式显示 `INF`；弹链供弹只显示备弹。
+
+**实现**：
+- 新增 synced `WEAPON_AMMO`（CompoundTag，slot -> 选中武器的弹匣/备弹/创造/弹链状态）；服务端每 tick 比较后只在变化时同步。
+- 服务端 `updateWeaponAmmoState`：
+  - `magazine` = 弹匣当前发数（弹链为 -1）；
+  - `reserve` = 炮手背包里该武器 `ammo` 物品总数（创造模式不数，显示 INF）；
+  - `creative` = `abilities.instabuild`；`belt` = 非弹匣供弹。
+- HUD 在当前武器图标**下方**右对齐绘制：
+  - 弹匣供弹：`2 / 38`；创造或备弹 >9999：`2 / INF`；
+  - 弹链供弹：只显示 `38` / `INF`，不画“/”；
+  - 颜色 `0xFFB8E8FF`，带阴影。
+- 每把武器独立 `TurretState`，切换后显示对应武器的弹匣/备弹。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；服务器加载 50 个配件无错误；**未进游戏实测**（重点：m808can AP/HE 弹匣 2 发、备弹数量、创造 INF、切枪后数字对应；弹链武器只显示一个数）。
+
+---
+
+### 2026-10-22 — `magazine index`：同井武器切换时清空并重新装填
+
+**需求（用户）**：应用 `"magazine index"`；两种武器 index 相同时，切换武器应该重新装填。
+
+**实现**：
+- `WeaponDef` 新增 `magazineIndex`；`PackManager` 解析 `"magazine index"`，缺省 **-1**（独立弹匣）。
+- `cycleWeapon`：
+  - 若旧/新武器都弹匣供弹、且 `magazineIndex >= 0` 且相同：
+    - 取新武器对应的 `TurretState`（没有就创建）；
+    - `magazine = 0`，`reloadTicks = 新武器.reloadTimeTicks()`，`burstLeft = 0`；
+    - 之后由 `updateReload` 按 `reload time` / `reload amount` 从新武器弹药里逐发装填；
+  - 否则保持现有行为：每把武器独立弹匣，切换保留余弹。
+- m808can AP/HE 都是 `"magazine index": 0`，切换会清空弹匣并开始重新装填；m79roc 没写（-1），火箭/导弹各自保留。
+- HUD 的 `当前装弹 / 备弹` 会显示切换后的 0，装填过程中逐发增加。
+- 同步了 runtime 的 m808can `magazine index`。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；服务器加载 50 个配件、无解析错误；**未进游戏实测**（重点：m808can AP→HE 切换后弹匣变 0 并按 80 tick/发装填；HE→AP 同理；m79 切换不重置）。
+
+---
+
+### 2026-10-22 — 武器 HUD 切换时两张图 0.25 秒交换位置
+
+**需求（用户）**：切换武器时让两个 HUD 图片相互交替位置，时间 0.25 秒。
+
+**实现**：
+- 检测本地炮手的选中武器 index 变化；变化时快照旧布局：
+  - 旧“当前”图：大图在下方；
+  - 旧“下一把”图：小图在上方。
+- 0.25 秒 smoothstep 动画：
+  - 旧“当前”图从当前位（64×24，`y=当前`）移动到下一把位（45×17，`y=12`，上方）；
+  - 旧“下一把”图从下一把位移动到当前位（放大到 64×24，下方）；
+  - 右边缘全程对齐，所以两图位置/大小平滑互换；两把武器时动画结束正好等于新布局，无跳变。
+- 动画期间隐藏弹药文字，结束后按新选中武器重新显示；`magazine index` 重装逻辑、V 切换、服务端同步不变。
+- 只影响 HUD 显示，不改选中/开火数据。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点：m808can 按 V 时 AP/HE 两张图是否 0.25 秒上下交换，结束位置无跳变）。
+
+---
+
+### 2026-10-23 — 应用 `keep view`：槽位配件不覆盖父级相机
+
+**需求（用户）**：应用 `"keep view"`；为 true 时不应用配件的视角位置切换。
+
+**实现**：
+- `AttachmentDef` 新增 `keepView`；`PackManager` 解析槽位的 `"keep view"`（缺省 false）。
+- `buildWeaponMounts`：
+  - 顶层槽位 `keep view: true` → 不采用该配件自己的 `view`；
+  - 子槽位 `keep view: true` → 该子配件的 `view` 不覆盖父级（位置/开镜/稳定器/遮罩都保持父级）；
+  - `muzzle` / `crosshair` 等仍按原规则取配件自己的。
+- m808can 的 `"light weapon"` 子槽已有 `"keep view": false`；改成 true 即可让挂载的副武器沿用主炮瞄具。
+- 顺带修了 m808can 末尾 `"attachments": {...},` 的**尾逗号**（严格 JSON 会解析失败，导致服务器只加载 49 个配件）；现在恢复 **50**。
+- 同步了 runtime 的 m808can。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；服务器加载 **3 底盘 / 50 配件**、无解析错误；**未进游戏实测**（重点：把某个副武器槽的 `keep view` 改 true，相机应保持父级主炮位置；改回 false 应切回副武器 view）。
+
+---
+
+### 2026-10-23 — 层级武器合并 + view / index 继承
+
+**需求（用户）**：不覆盖时继承父级视角数据，操控索引也一样；结构为 底盘 → 重型炮塔(index 0) → m808 炮塔(继承 0) → 轻型炮塔(继承 0)，index 0 应有 3 把武器（m808 的 AP/HE + 轻武器 1 把）。
+
+**实现**：
+- `WeaponMount.weapons` 改为**各层 weapon 数组按层级拼接**；新增 `WeaponEntry`，每把武器携带贡献层解析后的 view/muzzle/crosshair/traverse。
+- `PartAppearance` 保留原始 `view` JSON；`buildWeaponMounts` 沿链深合并：子层 view 覆盖父层同名字段，未写的字段（position/axial/third-person/stabilizer/hide/screen cover…）从父层继承；`keep view` 为 true 时跳过子层 view。
+- 选中哪把武器，相机/开镜/稳定器/镜筒遮罩/准心/muzzle/弹道归零/traverse/音效查找都用该 `WeaponEntry`。
+- 所有后代武器归入**顶层槽位的控制索引**（子层不写 index = 继承父级，index0 结构下三把都在 index0）；weapon 选择/`magazine index`/弹药 HUD 都按合并后的列表工作。
+- 顺带修正 m808can 的 JSON 尾逗号（之前严格解析只加载 49 个配件）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；服务器加载 **3 底盘 / 50 配件**、无解析错误；**未进游戏实测**（重点：m808 index0 按 V 应在 3 把间循环；选轻武器时相机应继承 m808 的 position 但使用自己的 zoom 1.5/遮罩；选回 m808 AP/HE 应回到 m808 的 view）。
+
+**已知限制**：xm250grn 目前没有 `hud texture`，选中轻武器时右上角武器 HUD 不画（补一张 128×48 的 `hud texture` 即可）；HE/missile 仍缺注册弹药物品。
+
+---
+
+### 2026-10-23 — 修复：装 light weapon 顶掉 heavy weapon（两者都消失）
+
+**根因**：设计台的 `designParts()` 用 `app.partType()` 当 parts map 的键。`m808can` 和 `xm250grn` 都在 `attachments/weapon/` 下，`partType` 都是 `"weapon"`，于是先放进去的 m808can 被后选的 xm250 **覆盖**。`PackManager.resolve` 只看到 xm250，而它的 tag `"light weapon"` 找不到父级（m808can 已经不在），最终 heavy 和 light 都被跳过。
+
+**修复**：
+- `DesignDeskScreen.designParts()` 改用**槽位 tag**作键（`"heavy weapon": "m808can"`、`"light weapon": "xm250grn"`），同一 partType 的多把武器不再互相覆盖。
+- `loadBlueprintDesign()` 改为按 **part id** 匹配 tag，因此新蓝图（tag 键）和旧蓝图/车钥匙（partType 键）都能加载。
+- `PackManager.resolve` 本来就支持任意键并在 partType 查不到时按 id 回退，无需改格式版本。
+- 文档更新：新蓝图 `parts` 键为槽位 tag，旧 `{partType: id}` 兼容。
+
+**注意**：修复前已经生成/保存的蓝图或车辆，parts map 里 heavy 已经被覆盖掉，无法从旧数据恢复 heavy；需要重新在设计台生成一次。修复后重新装 light weapon 应保留 heavy，index0 仍为 3 把。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重点：设计台同时装 m808can + xm250，预览/生成后两把都在，index0 显示 3 把）。
+
+---
+
+### 2026-10-23 — 应用槽位 `cover` 强制覆盖配件参数
+
+**需求（用户）**：应用 `"cover"` 覆盖配件参数。
+
+**实现**：
+- `AttachmentDef` 新增 `coverView` / `coverTraverse`；`PackManager` 解析槽位里的 `"cover"`。
+- `cover` 是**最高优先级**层：
+  - 直接 view 字段（`hide hand`、`hide inventory`、`zoom distance`、`canzoom`、`position`、`axial`…）与嵌套 `"view"` 里的 `screen cover` / `sound` / `stabilizer` 深合并到所装配件的有效 view；
+  - `yawspeed`/`pitchspeed`/`yawlimits`/`pitchlimits` 覆盖有效 traverse；
+  - 只覆盖写到的字段，其他继续按父/子继承。
+- `buildWeaponMounts` 在 top 槽和每个子槽应用 cover：子槽 cover 只作用于该槽位配件及其子级；顶层 cover 作用于整站。
+- m808can 的 `"light weapon"` cover（hide hand/inventory、zoom 1.5、m808 screen cover）现在会覆盖轻武器自己的 HUD/开镜参数；m274 的 `"mini turret"` cover（yaw/pitch speed + limits）会覆盖迷你炮塔 traverse。
+- 修了 m808can cover 块里的 JSON 尾逗号（否则整份文件解析失败）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；m808can/m274 JSON 通过解析；服务器数据仍 3 底盘/50 配件；**未进游戏实测**（需要在已运行的客户端重启后测试：切到轻武器应隐藏手/物品栏、用 m808 遮罩、zoom 1.5；m274 迷你炮塔转速/角度应被 cover 限制）。
+
+---
+
+### 2026-10-23 — 炮弹不再被自身/发射载具碰炸
+
+**需求（用户）**：炮弹引信不应该被自己碰炸；炮弹应该穿过发射它的载具与成员。
+
+**根因**：`LargeCaliberBulletEntity` 依赖原版 `Projectile` 的 `leftOwner` 宽限期。炮弹从炮口生成后经常已经离开载具的 vanilla AABB，`leftOwner` 立刻变 true；之后沿车体/炮塔 OBB 飞行时会被 `sweptHit` 判定命中自己的载具，或者引信把炮弹自己/乘员当成目标。
+
+**修复**：
+- 新增 `canHitEntity` 覆写：`target != this && super.canHitEntity(target) && !isFriendly(target)`，**永久**排除炮弹自身、发射载具和载具成员，不再依赖 `leftOwner`。
+- `isFriendly` 增加 `firingVehicleId`（spawn 时记录的发射载具 UUID），即使炮手之后下车也仍然排除该载具及成员；同时保留 owner 的 root vehicle 兜底。
+- `onHitEntity` 开头再加一道 self/friendly 保护，防止任何路径误触发引信。
+- `explosion` 的 `shouldDamageEntity` 继续走同一个 `isFriendly`，所以近距离爆炸不会伤到发射载具/乘员。
+- 车辆 OBB 的 `sweptHit` 查询本来就用 `canHitEntity` 过滤，因此车体 OBB 也会被穿过。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（需要重启客户端；重点：贴脸/沿车体开炮不再自爆，炮弹穿过自己的车和乘员，命中其它载具/方块才引爆）。
+
+---
+
+### 2026-10-23 — 准心热量条使用 `hud/heat/crosshair_heat0..24`
+
+**需求（用户）**：使用 `assets/haloomnimotive/textures/hud/heat` 的贴图，在屏幕准心位置表示武器过热量；0 = 热量 0，24 = 热量 100%。
+
+**实现**：
+- 在固定准心位置（屏幕中心；开镜时跟随 scope marker）叠加 `crosshair_heatN.png`，尺寸 24×24，居中于准心。
+- 帧号 `round(clamp(heatFraction,0..1) * 24)`，0..24；热量来自同步的 `VehicleWheelEntity.turretHeatFraction()`。
+- 所有 25 张帧在 HUD 预加载阶段注册，避免首次出现紫黑缺失贴图。
+- 热量条画在中心点/准心下方（贴图本身是底部条），中心点仍保留在最上层。
+- 移除了 `GunnerCrosshair` 之前用 shader 把投射准心染红的逻辑，避免和热量条重复表达热量。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（需重启客户端；重点：连续开火时热量条 0→24 逐帧填满，冷却时逐帧回落，0% 时无热量条）。
+
+**后续修正（用户反馈）**：保留投射准心的热量变红 tint；现在热量条与准心白→红同时生效。
+
+---
+
+### 2026-10-23 — 过热冷却期间热量条覆盖为红色
+
+**需求（用户）**：当武器被过热冷却时，将过热条颜色覆盖为红色。
+
+**实现**：
+- `VehicleWheelEntity` 新增同步的 `TURRET_OVERHEATED`：从热量到 cap 锁存过热开始为 true，一直保持到热量冷却回 0 才清除。
+- `turretOverheated()` 供客户端 HUD 读取。
+- 准心热量条在绘制完当前帧后，如果 `turretOverheated()`：
+  - 按当前帧宽度覆盖底部 6px 热量条区域为红色（`0xFFFF0000`）；
+  - 冷却过程中帧数下降，红色条同步缩短；
+  - 非过热时仍使用原始蓝/红帧渐变。
+- 准心本身的“白→红”tint 保留；现在过热冷却时准心和热量条都是红色。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（需重启客户端；重点：打满热量后停火，热量条应整段变红并随冷却缩短，冷却到 0 后恢复蓝色）。
+
+**修正（用户反馈）**：过热红色不再用不透明矩形覆盖，而是为 0..24 每帧生成 `crosshair_heatN_red.png`：只把原贴图 alpha>0 的像素改成 `#B02424`，alpha 原样保留；过热冷却期间直接绘制红色帧，普通状态绘制原帧。渲染 alpha 仍为 128/256。
+
+---
+
+### 2026-10-23 — 武器连射加速 `rpm start` / `rpm per shot` / `rpm cooldown`
+
+**需求（用户）**：存在这些字段时，连射初始射速为 `rpm start`，每开一枪增加 `rpm per shot` 直到 `rpm`，并像过热一样每 tick 下降 `rpm cooldown`。
+
+**实现**：
+- `WeaponDef` 新增 `rpmStart`（缺省 -1）、`rpmPerShot`（0）、`rpmCooldown`（0）；`PackManager` 解析。
+- `TurretState` 新增 `spinRpm`：新武器从 `rpm start` 开始；没有这些字段时固定 `rpm`。
+- 每次成功开火：`spinRpm = min(rpm, spinRpm + rpm per shot)`，下一发间隔用 `1200 / spinRpm`。
+- **停火/过热**（不处于连射状态）时每 tick：`spinRpm = max(rpm start, spinRpm - rpm cooldown)`；开火期间不再额外扣，避免 `rpm per shot` 被每 tick 冷却抵消导致无法加速。
+- 所有 `TurretState`（包括未选中/无人炮塔）都会冷却。
+- m41hmg 数据 `rpm 600 / start 300 / per shot 60 / cooldown 20` 已同步到 runtime。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；服务器加载 50 配件无解析错误；**未进游戏实测**（重点：按住连射应从 ~300 rpm 逐发升到 600，松扳机后逐步回落；切走再切回保留当前 spin）。
+
+**修正（用户反馈）**：`spinRpm` 达到 `rpm` 后锁存 `spinMaxed`；只要连射会话还在（扳机按住、automatic 的射击间隔中、rapid 的剩余 burst），`decaySpin` 直接返回，不再扣 `rpm cooldown`。只有松扳机、过热、弹匣/弹链打空、切武器等导致 `firingThisTick=false` 后，才解除锁存并每 tick 回落到 `rpm start`。
+
+---
+
+### 2026-10-23 — `"magazine type": "ammo rack"` 未选中/无人时静默自装填
+
+**需求（用户）**：ammo rack 武器没被选中或无人操控时也应该自己静默装填；切换同种 `magazine index` 时仍应重新装填。
+
+**实现**：
+- `WeaponDef.ammoRack()` 识别 `magazine type: "ammo rack"`（大小写不敏感）。
+- `updateWeapons` 每 tick 先遍历所有 `TurretState`：凡是 ammo rack，无论是否选中、是否有人，都调用 `updateReload`；不再依赖炮手/背包。
+- ammo rack 自装填**不消耗背包弹药**（内部弹匣架），HUD 备弹显示 `INF`；其它弹匣类型仍走炮手背包，无人时暂停。
+- 选中 ammo rack 时跳过 `updateWeaponSlot` 里的重复 reload，避免一 tick 装两次。
+- `cycleWeapon` 的同 `magazine index` 逻辑保持：切换时把新武器状态清空、`reloadTicks = reload time`，下一 tick 由后台自装填开始计时；不同 index 的武器保留后台装好的余弹。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重启客户端后重点：AP/HE 切换仍是空弹匣重装；把 m808 切到轻武器/下车，m808 的 ammo rack 应继续静默装满；HUD 备弹显示 INF）。
+
+---
+
+### 2026-10-23 — 修复引擎声音消失（误加 SynchedEntityData accessor）
+
+**症状（用户）**：引擎声音没有了。
+
+**根因**：上一轮为过热条新增了 `TURRET_OVERHEATED` 的 `SynchedEntityData` accessor。`VehicleWheelEntity` 顶部有明确警告：这个类的同步数据数量已经贴着上限，再加一个会在实体构造时抛 `IllegalStateException`，实体/依赖它的客户端逻辑（包括引擎声音）全部失效。
+
+**修复**：
+- 删除 `TURRET_OVERHEATED` accessor 和 `builder.define`。
+- 把过热锁存状态编码进已有的 `TURRET_HEAT` 符号：
+  - `>=0`：普通热量；
+  - `<0`：过热冷却中，绝对值仍是 0..1 热度。
+- `turretHeatFraction()` 返回 `abs`；`turretOverheated()` 读符号。
+- 没有再新增任何同步字段。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；需要重启客户端。引擎声音应恢复；过热条红色逻辑保持不变。
+
+**真正根因（引擎声音仍无）**：设计台把 `parts` map 改成按**槽位 tag** 存后，`ResolvedVehicle.equippedParts()` 的键也变成 tag；`VehicleWheelEntity` 仍写死 `equippedParts().get("engine")`，找不到引擎 → `engineSound = null`，引擎声音系统直接跳过该车。轮胎音效的 `get("wheel")` 同样失效。
+
+**修复**：引擎/轮胎音效改为遍历 `equippedParts().values()`，按 `partType`（`"engine"` / `"wheel"`）识别，兼容新 tag 键与旧 partType 键。
+
+---
+
+### 2026-10-23 — 单武器载具也显示武器 HUD 图标
+
+**需求（用户）**：所有载具都应该显示武器图标，尽管只有一个武器。
+
+**实现**：
+- `drawWeaponHud` 不再因为 `mount.weapons().size() <= 1` 直接返回；单武器也绘制当前武器的 `hud texture`、弹量和热量 HUD。
+- 单武器时 `hasNext=false`：不画“下一把武器”小图，当前图标直接贴速度表右上角；双/多武器仍保留上方预览和 0.25 秒交换动画。
+- `V` 切换逻辑仍然只对多武器生效。
+
+---
+
+### 2026-10-26 — 车体倾斜参与炮塔俯仰/世界朝向
+
+**需求（用户）**：载具的倾斜对炮塔的俯仰角应该有影响。
+
+**实现**：
+- 炮塔角度仍是**车体局部**的 yaw/pitch；新增世界↔车体局部的倾斜变换：
+  - `worldToChassisLocalDir`：世界目标方向 → 去掉车体 yaw → 反向 pitch/roll；
+  - `chassisLocalToWorldDir`：局部 yaw/pitch → 车体 pitch/roll → 车体 yaw。
+- `updateTurretState` 先把瞄准世界方向转到车体局部得到目标 yaw/pitch，因此上坡/下坡/侧倾时炮塔会改变**局部俯仰/回转**来保持世界瞄准。
+- 稳定器新增俯仰保持：车体俯仰变化时 `state.pitch` 立即加上车体 pitch delta，和原有 yaw 稳定器一致；非稳定器则按 `pitchspeed` 追随补偿目标。
+- `turretAimDir`（服务端开火/弹道）与 `SeatCameraAnchor.turretAimDirection`（客户端准心/投射）都应用车体 pitch/roll，保证炮管视觉、准心和实际弹道一致。
+- 无瞄准包时的枪口 fallback 也补上车体倾斜。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重启客户端后重点：上/下坡时炮塔局部俯仰应变化，准心/弹道仍落在目标；稳定器开关下俯仰补偿速度不同）。
+
+---
+
+### 2026-10-26 — 座位 `yaw min` / `yaw max` 改为相对车头
+
+**问题（用户）**：m12 后排 `"yaw min":90, "yaw max":-90` 没有正确实现。
+
+**根因**：`SeatDef.clampYaw` / `allowsYaw` 把配置的 yaw 当成**世界 yaw** 直接比较。这样后排的“后半圈”是固定世界方向，车一转向就不对了。
+
+**修复**：
+- 文档语义明确为**相对车头**：0 = 正前，180 = 正后。
+- `VehicleWheelEntity.clampRiderYaw` 先算 `relative = wrap(yaw - vehicleYaw)`，用 `SeatDef.clampYaw(relative)` 夹紧，再加回 `vehicleYaw`。
+- 客户端（乘客视角）和服务端 `clampRiderYaws` 都走这条路径，因此座位弧随车体旋转。
+- `90..-90` 现在表示相对车头的**后半圈**，车怎么转都只允许看车尾方向。
+
+---
+
+### 2026-10-26 — 移除 OBB `bone` 后自动推断关节
+
+**需求（用户）**：移除了 obb 字段中的 `bone`，OBB 的旋转应该自动适配。
+
+**实现**：
+- 新增 `inferObbJoint(part)`：
+  - 配件自身有 `weapon` → `"barrel"`（炮塔 yaw + 炮管 pitch）；
+  - 配件自身有子槽 `attachments`（炮塔底座/挂载）→ `"turret"`（炮塔 yaw）；
+  - 静态配件/轮胎 → 无关节，只随车体。
+- 配件自身 OBB、子配件 OBB 都使用自动推断；显式 `bone` 仍然优先。
+- 底盘槽位 OBB 也按该槽位装配的配件自动推断（顶层车体 OBB 固定随车体）。
+- `barrel` 关节的俯仰骨查找增加“直接子骨名包含 barrel”的兜底，修复 `m808_cannon` 的 `axial_barrel` 被漏掉、只降级成 yaw 的问题。
+- 文档同步：`ObbDef`、`m12datasample.md` 的 OBB 关节说明。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重启后可用 F3+B 看炮塔/炮管 OBB 是否随 yaw/pitch 旋转，轮胎 OBB 仍只随车体）。
+
+---
+
+### 2026-10-26 — 修复嵌套子配件（xm250）OBB 锚点
+
+**问题**：m808 上 xm250 的 OBB 位置不对。
+
+**根因**：`addChildObbs` 对子配件用 `boneAnchors(parent, ...)`，而 `boneAnchors` 读的是**底盘模型**的骨。xm250 的绑定骨 `axial_barrel` 实际在**父配件 m808can 的模型**里，底盘模型没有它 → 锚点退化为 0 / 只加了父炮管的根偏移，导致箱子跑到车体原点附近。
+
+**修复**：
+- 新增递归 `partBindingAnchor`：顶层配件读底盘骨；子配件读**父配件模型**里该槽位的绑定骨，并沿父链累加。
+- 新增 `stationAnchor`：子武器的 yaw 绕**顶层炮塔环**旋转（不是绕自己父级的炮管枢轴）。
+- 子配件自己的 barrel pitch 轴心 = 子绑定锚点 + 子模型内部 barrel 骨偏移。
+- `partBoneOffset` 支持任意骨名（如 `axial_barrel`），模型单位按 `model scale` 折算并镜像 x/z。
+- 文档补充嵌套父链锚点说明。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重启后 F3+B：xm250 的小 OBB 应落在 m808can 的 `axial_barrel` 位置，随炮塔 yaw + 炮管 pitch 旋转，而不是车体原点）。
+
+**修正（用户反馈：不要改数值，找错位原因）**：回退了 xm250 OBB 的临时 position 偏移。实际根因是 `findParentKey` 对重复子槽标签“先匹配先赢”：m808 同时装有 `m808can` 和 `mini_turret` 时，两者都提供 `light weapon` 子槽，xm250 可能被挂到顶层的 `mini_turret`，OBB 自然完全在另一个位置。现在改为选择**层级最深**的父级（`attachmentDepth`），即嵌套在 m808can 上的 light weapon，而不是顶层 mini turret；xm250 的 OBB 因此回到 m808can 的 `axial_barrel` 链上。
+
+**进一步修复（用户：axial_barrel 在 OBB 的右后下方，未装 mini）**：上一轮父级歧义不适用。实际剩余原因是**单位换算不一致**：`VehiclePartLayer.renderChild` 把配件模型内部的骨偏移按 **1/16 格/单位** 放到 pose 上，而 OBB 的 `partBoneOffset` / barrel pivot 却用了底盘 `modelScale`（5/68）。xm250 的 `axial_barrel` 越在模型深处，偏差越大。已把**配件自身的骨偏移**统一改为 `/16`（底盘顶层骨仍用 `modelScale`），xm250 的 OBB 应向 `axial_barrel` 的实际渲染位置靠拢（后/下）。数据 position 仍为 `[0,0,0]`。
+
+---
+
+### 2026-10-26 — xm250 OBB 仍错位：锚点换算的三个根因（x 多翻一次 / 用错缩放 / 俯仰轴心错一层）
+
+**问题（用户）**：上一轮把子配件骨偏移改成 `/16` 后，xm250 的 OBB 与 `axial_barrel` 仍不重合。
+
+**根因（逐条复核 GeckoLib 4.8.1 源码 + 渲染链，不靠调数值）**：
+
+1. **x 多翻了一次**。GeckoLib 烘焙模型时把**每个 pivot 与 cube 的 x 取反**
+   （`BakedModelFactory.constructBone` 的 `-pivot.x`、`constructCube` 的 `-(origin.x + size.x)`），
+   画骨时又按 `pivot/16` 平移；实体渲染器再套 `Ry(180 − yaw)`。**两次 x 取反互相抵消**，所以
+   模型 → 车体局部的正确换算是
+   `local = (+pivot.x/16, +pivot.y/16, −pivot.z/16)`（只有 z 带 180° yaw 的负号）。
+   旧代码把 x 又翻了一次（`-x`），凡偏离中线的骨都镜像：轮胎、居中炮塔左右对称所以看不出来，
+   而 `axial_barrel` 在 x = −14.246 单位处 → 箱子落到炮管另一侧，偏 1.78 格。这也是用户看到
+   “骨在箱的右边”的原因（本地 +x = 车体左侧）。
+2. **底盘骨锚点用了 `modelScale`**。1 模型单位 = **1/16 格**（GeckoLib 的平移就是 `/16`），
+   `modelScale`(5/68) 是轮位/物理的调参系数，与渲染无关。两条独立证据：
+   · 配件 geo 是按底盘 geo 原位建模的（m808_turret 的几何在根骨下方 3.2 单位，正好搭在车体环上），
+     只有 `/16` 才贴齐；用 5/68 会整体抬高 0.43 格且与车体产生缝。
+   · 包里自写的车体 OBB（m808 `[3,2.5,8]`、m12 `[3,2.5,5]`）只有按 `/16` 才与画出来的车壳吻合
+     （m808 车壳 /16 实测 3.33×2.38×8.72）。
+3. **骨位置不该累加父链**。GeckoLib 的 pivot 是**模型空间绝对坐标**，静止时每根骨都是
+   `T(P)·R·T(−P)`，父链平移互相抵消 → 骨在静止时的位置**就是它自己的 pivot**。旧代码累加父链，
+   会把 m808 的 `wheelL0`（父 `wheelsL`/`TrackL`）算到车外 6 格。
+4. **俯仰轴心取错了一层**。`VehiclePartLayer.renderChild` 的 pitch 只加**一次**，加在
+   “炮塔 → 第一层子配件”这一步的骨上（平移到该骨后 `Rx`），整棵子树都绕它转。所以 m808can 绕
+   **自己**的绑定骨（m808_turret 的 `barrel`），而 xm250 绕**父配件 m808can 的**绑定骨，不是绕自己
+   模型里的 `axial_barrel`。旧代码让 xm250 绕自己的 `axial_barrel` 转 → 俯仰时箱子不动、标记骨抬起
+   （仰角 −10° 时差 0.35 格）。
+
+**实现**：
+- 新增 `PackManager.modelUnitsToLocal(x, y, z)`：`(x/16, y/16, −z/16)`，注释写清两次 x 取反的来历。
+- `boneAnchors` / `partBoneOffset` / `resolvePartObb` / `addTopLevelObbs` / `addChildObbs` 全部改走它。
+- `parseBonePivots` 只返回**自身** pivot，删除 `accumulatePivot`。
+- 新增 `pitchAncestorKey`：取“炮塔下第一层”的绑定骨作为子配件 OBB 的俯仰轴心（第一层取自己）。
+- 文档同步：`m12datasample.md` 的 OBB 坐标系段（`+x = 左`、`/16`、不累加、俯仰轴心层级、新算例）。
+
+**数值核对**（临时脚本 `build/obbframe-check.py`，已删）：用 GeckoLib 的烘焙+PoseStack 链独立复算
+`axial_barrel` 标记的**渲染位置**，与新 OBB 在 yaw/pitch = (0,0)、(0,−10)、(30,0)、(30,−5)、
+(−60,12)、(180,0) 六组下**逐位相等（误差 0.0000）**。
+
+- 新锚点 = (−0.8904, 3.5098, −0.5652)；上一版 = (+0.8904, 3.9441, −1.0161)；
+  差 = (−1.7807, −0.4343, +0.4508) —— 与用户“骨在箱的右/下”的描述吻合。
+- 数据 `position` 仍是 `[0,0,0]`，一个数值都没改。
+
+**预期副作用（同向修正）**：所有骨锚定 OBB 一起归位——轮胎 OBB 从外扩 17.6% 处回到轮毂，
+炮塔 OBB 降 0.43 格、前移 0.45 格。`SeatCameraAnchor.mountLocal`（炮手相机原点）仍用 `modelScale`，
+那是 `view` 数据调参用的另一套约定，**未改动**，避免挪动已调好的视角。
+
+**验证**：`./gradlew build`；**未进游戏实测**（重启后 F3+B：xm250 的小框应贴在 `axial_barrel`
+标记上，并随炮塔 yaw 与炮管 pitch 一起动）。
+
+---
+
+### 2026-10-26 — 实现槽位 `cover.attachments`（给所装配件额外开子槽）
+
+**问题（用户）**：m808 的 `"extra seats"` 槽位里写了
+`"cover": { "attachments": { "light weapon": { "bone": "turret2_weapon", "keep view": true, "cover": {...} } } }`，
+想让装座位架时额外露出一个轻武器槽（绑到**底盘骨** `turret2_weapon`，即迷你炮塔的武器骨），但「似乎没实现」。
+
+**根因**：`cover` 之前只解析 `view` 字段和 traverse 字段（`parseCoverView` / `parseTurretTraverse`），
+`cover.attachments` **整段被忽略**；而子槽标签只能来自配件自己的 `attachments`，`extra_seats`
+配件本身没有任何子槽 → 那个 `light weapon` 永远没有父级，`resolve` 直接判为「no parent slot」。
+
+**实现**：
+- `AttachmentDef` 新增分量 `coverAttachments`（`cover.attachments` 的解析结果，永不 null）。
+  `parseAttachmentCatalog` 里用**同一个解析器**递归解析它，所以槽位与配件的子槽写法绝不会分叉。
+- 新增 `PackManager.childCatalog(part, base)`：配件**实际生效**的子槽目录 =
+  配件自己的 `attachments` + 它的**底盘槽位** `cover.attachments`（同名标签由 cover **覆盖**）。
+  只在**底盘槽位**生效（子槽里写 cover.attachments 不注入）。
+- 所有判断子槽的地方改走 `childCatalog`：`findParentKey` / `attachmentDepth` / `defForKey` /
+  `buildWeaponMounts` / `inferObbJoint`，设计台（`DesignDeskScreen`）的两处也改用它，
+  所以「extra seats」行下面会真的出现「light weapon」子行。
+- **底盘骨回落**：`partBoneOffset` 改为可返回 `null`（父配件模型里没有该骨），
+  `partBindingAnchor` 此时再到**底盘模型**里找同一骨名（新增 `chassisBoneAnchor`），
+  命中则作为**绝对锚点**（与顶层配件一致）。所以 `turret2_weapon`（在 m808.geo.json 里，
+  不在座位架模型里）能正确解析：锚点 = (−0.5918, 2.2189, 1.5258)，
+  yaw 绕本站挂点骨 `turret2`、pitch 绕 `turret2_weapon`。
+- **同名子标签的优先级**（`findParentKey`）：cover 注入的槽位**压过**配件自写的子槽
+  （底盘作者明确指定了这个标签在本车上的落点，否则 cover 就是死数据）；同类之间仍取**层级最深**的
+  那一个。m808 的实测含义：装了「extra seats」时，唯一那把 `light weapon` 落在
+  `turret2_weapon`（迷你炮塔位），而不是 m808can 的 `axial_barrel`（同轴位）；不装座位架就回到同轴位。
+- `keep view` / `cover` 的 traverse 本来就由 `buildWeaponMounts` 逐层合并，子槽这条天然生效
+  （yawspeed/pitchspeed 180、yawlimits ±120、pitchlimits −15..60 会覆盖武器自带值）。
+
+**文档**：`docs/attachmentsdatasample.md` 的 `cover` 段补 `attachments` 键、底盘骨回落规则、优先级。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重启后：设计台「extra seats」
+下面应出现「light weapon」子行；装上后按 V 应能选中那把轻武器，准心/开火使用站位的 traverse，
+F3+B 看小框应落在迷你炮塔的武器骨上，且随 yaw/pitch 摆动）。
+
+**补充（同一轮）：同 `index` 的多条武器站合并**
+- `cover.attachments` 注入的武器挂在一个**独立的底盘槽位**上（m808 的 "extra seats"），
+  而它和后炮塔都写 `index: 0`。原来的 `buildWeaponMounts` 是「一个顶层槽位一条站」，
+  于是同一 index 会有两条站：`weaponMountForSlot` 只返回第一条（V/HUD 只看到主炮的 AP/HE），
+  但 `updateWeapons` 会遍历**所有**站并各自响应同一个扳机 → 轻武器会跟着主炮一起开火。
+- 现在 `buildWeaponMounts` 按 `slotIndex` 合并：`WeaponMount` 新增 `mountKeys`（这条站要瞄准的
+  全部部件键，第一个仍是 `mountKey`），武器/条目按顺序拼接，`mount`/相机/traverse 取第一条；
+  每把武器仍带着自己那层的 `WeaponEntry`（view/muzzle/crosshair/traverse），
+  所以 V 切到轻武器时，转速/限位/瞄具都用 `extra seats` 那条 cover 里写的值。
+- `VehicleWheelEntity.getWeaponMountForKey` 改用 `mount.isMountKey(key)`，
+  渲染层仍能对每个挂载部件施加俯仰/回转并嵌套它的子级。
+- 效果：m808 装了座位架时，index 0 的武器列表 = AP / HE / 轻武器（共 3 把），与
+  `docs/GUIDE.md` 里写的聚合语义一致；不装座位架就回到 2 把。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未进游戏实测**（重启后：V 应在 AP/HE/轻武器间循环；
+切到轻武器时回转/俯仰限位变成 ±120 / −15..60、转速 180；扳机只打当前那一把）。
+
+**修正（同日）：`cover.attachments` 还必须能「压过」同名底盘槽位**
+- 用户的 m808 数据里**同时**有：一级槽位 `"light weapon"`（`bone: turret2`, `index: 1`）和
+  `"extra seats"` 的 `cover.attachments.light weapon`（`bone: turret2_weapon`）。
+  只做「注入到所装配件的子槽」的话，xm250 这个标签先被**一级槽位**吃掉（`topKeys` 判定在任何
+  子级匹配之前），cover 依旧不生效——服务端临时调试解析确认：当时 xm250 的 OBB 落在 `turret2`
+  锚点 `(-0.5859, 2.2031, 1.1016)`，且作为独立站 `index=1` 存在。
+- 现规则：被 cover 点名的标签，在覆盖它的那个槽位**有装配件时**会被**遮蔽（shadow）**——
+  不再按一级槽位分类，改挂到覆盖槽位下，用 cover 里那份定义。覆盖槽位一空出来，
+  标签立刻回到一级槽位。这样同一把武器可以有「两个备选落点」，由装配关系决定用哪个。
+- `defForKey` 相应改为**先查父配件的（生效）子目录、再退回底盘槽位**，
+  否则子级会拿到一级槽位那份（bone = turret2）而不是 cover 那份（bone = turret2_weapon）。
+
+**服务端实测（临时调试解析，日志摘录；调试代码已删）**：
+装入 heavy turret=m808_turret / heavy weapon=m808can / extra seats=extra_seats / light weapon=xm250grn 后：
+```
+equipped: [heavy turret, heavy weapon, extra seats, light weapon]
+obb  c=(0.0000, 1.2500, -1.0000) s=(3.0, 2.5, 8.0)   (底盘壳)
+obb  c=(0.0000, 2.9609, -2.5547) s=(2.0, 1.5, 3.0)   turretPivot=(0, 2.4609, -2.5547)      (m808_turret 箱)
+obb  c=(0.0000, 3.7031,  0.9219) s=(1.0, 1.0, 6.5)   turretPivot=(0,2.4609,-2.5547) barrelPivot=(0,3.7031,-2.5781)  (m808can 箱)
+obb  c=(-1.0000, 2.0000, 1.0000) s=(1.0, 1.0, 1.0)   turretPivot=(-0.5859, 2.2031, 1.1016)  (extra seats 槽位箱)
+obb  c=(-0.5918, 2.2189, 1.5258) s=(0.5, 0.25, 0.5)  turretPivot=(-0.5859,2.2031,1.1016) barrelPivot=(-0.5918,2.2189,1.5258)  (xm250 → turret2_weapon ✓)
+station index=0 mountKeys=[heavy turret, extra seats] weapons=[m808can, m808can, xm250grn]
+  entry m808can   traverse=yaw 40/pitch 20, yaw[-180,180], elev[-15,60]
+  entry m808can   traverse=yaw 40/pitch 20, yaw[-180,180], elev[-15,60]
+  entry xm250grn  traverse=yaw 180/pitch 180, yaw[-120,120], elev[-15,60]   ← cover 生效 ✓
+```
+即：xm250 的箱子落在 `turret2_weapon`（yaw 绕 `turret2`、pitch 绕 `turret2_weapon`），
+武器并入 index 0 一条站（AP / HE / 轻武器共 3 把），轻武器自带 cover 的转速与限位。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 启动日志 `Content packs loaded: 3 bases,
+50 attachment files` 无解析错误；上述解析结果来自服务端临时调试日志（**未进游戏实测**：
+重启客户端后看设计台「extra seats」下的「light weapon」行、V 循环 3 把、以及 F3+B 框的位置）。
+
+---
+
+### 2026-10-26 — 槽位/配件 `use tag`（同一配件标签可填多个槽位）
+
+**需求（用户）**：新增 `use tag`——它存在时，配件使用的 tag 由原本的改成它给的值。
+
+**数据现状**：m808 的 `"extra seats"` 用 `cover.attachments` 开的是一级 `light weapon`（`bone: turret2`,
+`index: 1`）**同名的**槽位，导致两者互相遮蔽、只能装一把。用户于是把座位架那个槽改名成
+`"light weapon1"` 并写 `"use tag": "light weapon"`——槽位名独立、但接受 `light weapon` 配件。
+
+**实现（两个方向都支持，匹配规则统一为 `槽位.useTag == 配件.tag`）**：
+- `AttachmentDef` 新增 `useTag` 分量：槽位**接受的配件标签**，缺省 = 槽位自己的名字（catalog 键）；
+  `accepts(partTag)` 只比这个值，不比槽位名。`parseAttachmentCatalog` 读槽位里的 `"use tag"`。
+- 配件侧：`parseAttachmentFile` 读配件里的 `"use tag"` 覆盖其 `tag`（用户描述的字面语义）。
+- 匹配改成分层判定（`findParentKey` 打分）：
+  1. **设计键 == 槽位名**（蓝图按槽位名存 `parts`，这是作者的显式落点，最高）；
+  2. 底盘 `cover.attachments` 开出来的槽位 压过 配件自写的子槽；
+  3. 否则层级最深者（沿用旧规则，避免挂错站导致 OBB 落点错）。
+- `resolve` 的一级/子级分类也按「键名优先」：键是底盘槽位名且接受该配件 → 一级；键是某个已装部件的
+  子槽名且接受该配件 → 子级；否则退回旧的「按配件 tag 判断」。
+- `defForKey` / `attachmentDepth` / `isCoverInjected` / `buildWeaponMounts` 的槽位定义查询全部走
+  `acceptingSlot(目录, 配件tag, 键名)`；`chassisSlotFor(key, app, base)` 统一「按键名、再按 tag」。
+- 设计台：行名是**槽位名**，可选配件按该槽位的 `useTag` 查（新增 `acceptedTag(rowTag)`），
+  `selectedPart` 改为按 id 查（避免 `useTag` ↔ `attachmentDef` 互相递归）。
+
+**服务端实测（临时调试解析，日志摘录；调试代码已删）**，三套设计对比：
+```
+A: {heavy turret, heavy weapon, extra seats, light weapon1=xm250grn}
+   part key='light weapon1' tag='light weapon'
+   xm250 OBB c=(-0.5918, 2.2189, 1.5258) turretPivot=turret2 barrelPivot=turret2_weapon   ← 座位架上的武器骨
+   station index=0 mountKeys=[heavy turret, extra seats] weapons=[m808can, m808can, xm250grn]
+B: {heavy turret, heavy weapon, light weapon=xm250grn}   （不装座位架）
+   xm250 OBB c=(-0.5859, 2.2031, 1.1016) turretPivot=turret2 barrelPivot=null
+   station index=0 weapons=[m808can, m808can]; station index=1 mountKeys=[light weapon] weapons=[xm250grn]
+C: 两者都装
+   xm250 出现两次：座位架那个在 turret2_weapon（并入 index 0，共 3 把），
+   一级槽那个在 turret2（独立 index 1，1 把）
+```
+即同一个 `light weapon` 配件标签可以**同时**填两个槽位，各自有独立的 bone/index。
+
+**注意**：B 的箱子落在底盘 `turret2`（一级槽位自己写的 bone）——想让它也在武器骨上，把该槽位的
+`bone` 改成 `turret2_weapon`；另外 m808 只有 `turret index: 0` 的座位，index 1 的站目前无人可操作
+（这是数据侧的槽位号选择，不是新限制）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 包加载无错；解析结果来自服务端临时调试日志。
+
+---
+
+### 2026-10-26 — 武器站改为「一个挂载一条站」+ 各站独立瞄准（修 light weapon1 被主炮拖着转）
+
+**问题（用户）**：`light weapon1`（座位架上的轻武器）必须和主炮那条 `light weapon` **完全独立**——
+不联动主炮炮塔，有自己的 OBB / 声音 / 模型。上一轮我把同 `index` 的多个挂载**合并成一条站**，
+结果选中轻武器时主炮也被它的 ±120° / 180°/s 拖着转（反过来也一样），这正好是"联动"。
+
+**修正**：
+1. **撤掉按 `index` 合并**：`buildWeaponMounts` 恢复「一个顶层挂载 = 一条站」。`index` 就是"谁操作"，
+   不同挂载必须给不同 `index`（撞了就 warn 一次：两条站抢同一个炮手）。
+2. **每个站独立瞄准**。车辆只有一份同步的炮塔角（`TURRET_YAW`/`BARREL_PITCH`/`TURRET_FIRING`/
+   `TURRET_HEAT`），它只描述**当前被驱动的那条站**。为此：
+   - 服务端在 `updateTurretState` 末尾把"驱动中的站号"发布到**已有的** `WEAPON_SELECTION`
+     CompoundTag（保留键 `"aim"`）——本类**不允许**再加 `SynchedEntityData` 访问器。
+   - 客户端按站缓存角度（`stationAimCache`）：被驱动的站用插值后的同步值，其它站用自己上次
+     被驱动时的角度（从未驱动 = 0 = 中立）。
+   - 新增 `getTurretYaw(int stationIndex, float partial)` / `getBarrelPitch(...)` / `isTurretFiring(int)`，
+     渲染层（`VehiclePartLayer`，含 `renderChild`）和 F3+B 都改用它。
+3. **OBB 也按站取角**：`ResolvedObb` 新增 `stationIndex`（-1 = 无关节）；`addTopLevelObbs` 用槽位自己的
+   `index`，`addChildObbs` 用**最顶层祖先**的槽位号（新增 `stationSlotIndex`）。
+   `buildObbs`（服务端用 `turretAims`，客户端用缓存）与 F3+B 渲染都按 `def.stationIndex()` 取角。
+4. **模型也能落在底盘骨上**：`AttachmentBinding` 新增 `chassisBoneOffset`——当子槽的骨不在父配件模型里、
+   而是底盘骨（`cover.attachments` 的 `turret2_weapon`）时，resolve 会把「父挂点 → 该骨」的车体局部
+   偏移塞进 binding，`VehiclePartLayer.renderChild` 用它平移（车体局部 → 烘焙帧按 x/z 取反、y 不变，
+   与既有的 pivot 平移同一条规则）。于是给它配模型的配件也能画在正确位置。
+5. 声音/热量/装填/选择本来就是按站号（`turretStates`、`WEAPON_SELECTION`、`WEAPON_AMMO`）分开的，
+   撤掉合并后天然独立（各站各自的 `traverse`、`view`、`sound`）。
+
+**服务端实测（临时调试解析，日志摘录；调试代码已删）**：
+```
+design: heavy turret=m808_turret, heavy weapon=m808can, extra seats=extra_seats,
+        light weapon1=xm250grn, light weapon=xm250grn（后者落到 m808can 的同轴槽）
+station index=0 mountKeys=[heavy turret] weapons=[m808can, m808can, xm250grn]   ← 主炮站（含同轴）
+station index=1 mountKeys=[extra seats]  weapons=[xm250grn]                     ← 座位架站，独立
+obb ... station=0 turretPivot=(0,2.4609,-2.5547) barrelPivot=(0,3.7031,-2.5781)  （同轴那把）
+obb ... station=1 turretPivot=(-0.5859,2.2031,1.1016) barrelPivot=(-0.5918,2.2189,1.5258)（turret2 → turret2_weapon）
+chassis-offset binding 'light weapon1' = (-0.0059, 0.0158, 0.4242)              ← 渲染用底盘骨偏移
+```
+没有 "two mounts share slot index" 告警 → 两条站各占 index 0 / 1。
+
+**仍然限制（既有设计，非本次引入）**：同一时刻只有**一个炮手的站**被驱动（`updateTurretState` 里
+"one gunner drives the synced turret visual for now (multiple turrets later)"）。所以：
+驾驶员 + 迷你炮塔炮手**同时**在车上时，只有先遍历到的那条站会被瞄准；单人在某个站上操作时，
+该站完全正常。要支持两门同时各自瞄准，需要把 `updateTurretState` 改成逐站循环 + 把每站的
+yaw/pitch/firing/heat 一起塞进 CompoundTag（同样不新增访问器），属于下一轮工作。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 启动无错（`Content packs loaded: 3 bases,
+50 attachment files`）。**未进游戏实测**。
+
+---
+
+### 2026-10-26 — 多炮塔同时各自瞄准（解除"只有一条站被驱动"的限制）
+
+**需求（用户）**：让两门同时各瞄各的（m808 主炮 + 座位架上的 light weapon1）。
+
+**原状态**：`updateTurretState` 里写死 `break; // one gunner drives the synced turret visual for now
+(multiple turrets later)` —— 只把**第一个被 manned 的站**的 yaw/pitch/firing/heat 写进四个同步访问器，
+其它站渲染时只能借这几个值（所以第二门炮要么不动，要么跟着第一门转）。
+
+**实现**：
+1. **服务端逐站更新**：`updateTurretState` 遍历 `v.weaponMounts()`，每条站各自：
+   找自己的炮手（座位 `turret index` == 站号）→ 取该玩家最近一次 `GunnerAimPayload`
+   （含固定中心目标的弹道归零）→ 用**这条站自己的** `traverse` / `stabilizer` / 俯仰限位
+   在自己的 `TurretAim`（`turretAims[slot]`）上做 slew；没人时按自己的转速回中位。
+2. **按站发布**：结果写进**已有的** `WEAPON_SELECTION` CompoundTag（本类不许再加访问器）：
+   `y<slot>` / `p<slot>`（度）、`f<slot>`（开火中）、`h<slot>`（带符号热量，负 = 过热闩锁）、
+   `AIM_SLOT_KEY`（"primary" 站号 = 第一个被 manned 的，否则第一条）。整包只在内容变化时才 `set`。
+3. **客户端逐站插值**：`updateVisualState` 里为每条站维护 `stationAimPrev/Cur`（首帧直接落位，不做 0→角度
+   的插值）；访问器改为按站：`getTurretYaw(int, partial)`、`getBarrelPitch(int, partial)`、
+   `isTurretFiring(int)`、`turretHeatFraction(int)`、`turretOverheated(int)`。
+4. **消费方按站取**：`SeatCameraAnchor`（第一/第三人称机位、枪口点、`turretAimDirection`）、
+   `GunnerCrosshair`（投影准心方向 + 准心随热量变红）、`HaloOmniMotiveClient` 的热量条 HUD 全部
+   改用**本地炮手自己那条站**；F3+B 与碰撞箱早已按 `ResolvedObb.stationIndex()` 取角。
+5. **删掉旧机制**：`lastTurretSlot`、客户端 `curTurretYaw/prevTurretYaw` 镜像、`stationAimCache`。
+   四个单值访问器（`TURRET_YAW`/`BARREL_PITCH`/`TURRET_FIRING`/`TURRET_HEAT`）保留，仅承载
+   "primary 站"的值给旧调用点兜底。
+
+**效果**：驾驶员（index 0）和迷你炮塔炮手（index 1）可以**同时**各自瞄准/开火，各自的热量、转速、
+限位、稳像、机位、准心互不影响；只有一个人时，另一条站按自己的速度回中位。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常启动
+（`Content packs loaded: 3 bases, 50 attachment files`，无异常）。**未进游戏实测**。
+
+---
+
+### 2026-10-26 — 开炮音效按武器站独立
+
+**问题（用户）**：开炮声音也要独立（主炮与座位架上的 light weapon1 各响各的）。
+
+**根因**：客户端的开炮音是靠一个**全车累计**计数 `WEAPON_FIRED` 驱动的，而且 `playWeaponFire` 拿到差值后
+会**遍历车上所有武器槽**、每个都按各自的 `sound` 播一次：
+
+```java
+for (WeaponSlot slot : vehicle.getWeaponSlots()) { ... playOne(sound.folder(), ...); }
+```
+
+所以任何一门开火，**车上每门炮的声音都会响**（位置还用各自的枪口算），两门节奏不同时更是乱套；
+差值也只有全车一个，无法回答"是哪个站打的"。
+
+**修复**：
+- 服务端 `fireWeapon` 在原有全车计数之外，再给**本武器的站号**记一个计数：
+  `WEAPON_SELECTION` tag 里的 `n<slot>`（Long）自增。tag 每 tick 只发一次，所以连射也是每 tick 一个包。
+- 新增 `VehicleWheelEntity.getStationFiredEvents(int stationIndex)`。
+- 客户端 `VehicleSoundManager`：`State` 里改为**按站**记"上次看到的值"（`Map<Integer, Long> lastFired`），
+  每 tick 逐站求差（首帧直接对齐当前值，不会把进视野前打的子弹重播一遍）；
+  `playWeaponFire(vehicle, mount, shots)` 只用**该站当前选中武器**的 `sound`，并用
+  `SeatCameraAnchor.muzzleWorld(vehicle, mount.slotIndex(), ...)`（已按站取瞄准角）落在**该站自己的炮口**。
+- 命中/击杀音（`hit`/`super_hit`/`kill`）本来就随弹丸带自己的 `WeaponSoundSpec` 走
+  `WeaponImpactSoundPayload`，天然按武器区分，未改。
+
+**效果**：主炮开火只有主炮的炮声、在它的炮口；light weapon1 开火只有它自己的炮声、在 `turret2_weapon`
+的炮口。两门同时开火 = 两种音色同时响，互不冒名。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常启动（`Content packs loaded: 3 bases,
+50 attachment files`，无异常）。**未进游戏实测**。
+
+---
+
+### 2026-10-26 — 弹甲对抗（ap/av + 入射角 + 部件结构伤害）
+
+**需求（用户）**：细化弹甲对抗。50mm = 1AV，10 伤害 = 1AP；ap>av 200%、ap=av 170%、
+ap<av 时 `max(0, 5-(av-ap)×10)%`（差半个 AV 就打不穿）；单次命中某个 OBB 最多吃掉自身 `av×10`
+点伤害，溢出算到本体；入射角 0-25°→×1.0..0.9、25-60°→0.9..0.8、60-80°→0.8..0.7、≥80° 跳弹；
+部件生命清零 → 损坏（50% 生命、0AV、失去功能），再清零 → 断裂（移除该配件及其子级）。
+
+**新增数据字段**：
+- 配件 `"armor"`（毫米，默认 0）——`PartAppearance.armor`。
+- 底盘 `"armor"`（毫米，默认 0，裸车体）——`BaseVehicleData.armor`。
+- 两者都由 `PackManager` 解析；既有数据不写 = 0，行为与以前一样（见下面的"注意"）。
+
+**新增 `pack/model/ArmorMath`**（唯一的公式来源）：`av(mm)`、`ap(damage)`、`penetrationMultiplier`
+（200/170/clamp%）、`angleMultiplier`（分段线性，含 band floor 0.9/0.8/0.7）、`ricochet`（≥80°）、
+`impactAngle(法线, 飞行方向)`（0 = 垂直命中）。
+
+**OBB 携带身份与装甲**：`ResolvedObb` 新增 `partKey`（null = 裸车体）与 `armorMm`（名义装甲，
+损伤后按 0 处理），`PackManager` 在每条构造路径上用 `.part(key, app.armor())` 打上；
+底盘 OBB 用 `.part(null, base.armor())`。`OrientedBox.faceNormal(point)` 给出命中面的**外法线**，
+用来算入射角与跳弹。
+
+**命中流程**（新增 `VehicleWheelEntity.hitObb(...)`，返回 `ObbImpact`）：
+1. 法线 + 飞行方向 → 入射角；≥80° 直接**跳弹**（无伤害、不引爆）。
+2. `ap = 伤害/10`、`av = 装甲/50`（损坏的部件 = 0）→ 穿透倍率 × 角度倍率 = 缩放伤害。
+3. 命中盒最多吃掉 `av×10`：`toPart = min(缩放伤害, av×10)`，`toHull = 缩放伤害 - toPart`；
+   未装甲（av=0）的盒吃掉 0，整发都进本体。
+4. 部件 HP（来自配件的 `health`）扣 `toPart`：>0 记录；首次清零 → `damaged=true`、HP = 50%、
+   AV 归 0、**失去功能**；第二次清零 → `destroyPart(key)`：从 `parts` 里移除该配件**和它整棵子树**，
+   `setParts` 同步 → 正常 resolve 路径重建载具（最大 HP 也随之下降并夹住当前 HP）。
+5. 溢出部分 `toHull` 走原有 `hurt`（保留可靠度减伤与死亡判定）。
+
+**部件状态持久化**：NBT `part damage` = `{partKey: {hp, damaged}}`（不进同步 tag，只有服务端模拟损伤）。
+
+**"失去功能"的落点**：
+- 武器站：`isStationDamaged(mount)`（挂载件或贡献武器的层已损坏）→ 不能开火
+  （`updateWeaponSlot` 直接跳过）、炮塔也不跟随瞄准（`updateTurretState` 按"无人"处理，按自己的转速回中位）。
+- 引擎：已损坏 → `isEngineRunning()` 为 false（不出力、不出引擎声）。
+- ⚠️ 轮胎/履带的抓地力暂未接入（损坏的轮子仍然有牵引力），后续可按同一开关扩展。
+
+**弹丸侧**（`LargeCaliberBulletEntity`）：OBB 命中改为携带**箱体索引**的 `ObbHit`（`EntityHitResult` 子类），
+`onHitEntity` 对载具改走 `hitObb`（不再整车 `hurt`）；跳弹则按法线反射速度（保留 60%、沿法线外推
+0.05 格防重复命中）、不造成伤害也不引爆，撒一撮火星。未命中的旧分支（非 OBB 的实体命中）保持原样。
+
+**注意（重要）**：现有 m808 数据一个 `armor` 都没写 → 所有 av=0 → 任何命中都是 ap>av → **200% 伤害**，
+而且 av×10 = 0 表示配件永远不吃结构伤害。要让新系统真正生效，必须在底盘和配件上填 `"armor"`。
+（不写时的行为 = 只有"200%"这一条生效；如果希望 av=0 走 x1.0，改 `ArmorMath.penetrationMultiplier`
+的第一行即可。）
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常启动。**未进游戏实测**——建议先给
+m808can/m808_turret 填 50~200 的 armor、给 m808 底盘填 100 左右，再用 AP/HE 分别打正面/侧面验证
+倍率、跳弹（大角度擦射）与"两次清零断件"。
+
+**补充（同日）：损坏部件的材质变暗 50%**
+- 客户端也要知道"哪些部件已损坏"，但本类不能新增同步访问器 → 把损坏集合放进已有的
+  `WEAPON_SELECTION` tag 的 `"dmg"` 复合标签（`{partKey: true}`），在 `updateTurretState` 里每 tick
+  由服务端状态重建；因为整包是"内容变了才 set"，所以损坏/修复只会发一次。
+- `isPartDamaged(key)` 现在两端都可用：服务端读本地 `partDamage`，其它端读同步集合。
+- `VehiclePartLayer.renderBaked(...)` 增加 `damaged`：损坏部件在绘制前
+  `RenderSystem.setShaderColor(0.5, 0.5, 0.5, 1)`，绘制后（finally）必定还原成白色，
+  保证不会把整帧染暗。`renderPart`（挂载件）与 `renderChild`（子配件）两条路径都传
+  `animatable.isPartDamaged(<partKey>)`，所以炮塔、炮管、轮胎等**自带模型**的部件损坏后整体变暗 50%。
+- 只能染"配件自己的模型"：由**底盘模型骨**显示的外观（`appearance cover`，如 turret2_base）属于
+  车体模型，不随单个部件变暗。
+
+**修正（同日）：`health` 语义拆分 / 取消可靠度减伤 / 乘员连带伤害**
+- **配件 `health` 只做自己的结构生命值**，不再加进载具的 HP 池（`PackManager.resolve` 里删掉了
+  `health += app.health()`）；载具 HP = **底盘** 的 `health`（`BaseVehicleData.health`）。
+  于是打掉/打断配件不会改变车体还剩多少血，配件的 `health` 就是它自己的耐久（装甲模型扣的那份）。
+- **删除可靠度的车体减伤**：`hurt` 里原来按伤害类型给 `reliability * typeMult * 0.5` 的减免
+  （爆炸 x0.2 / 近战 x0.8 / 远程 x1）整段移除，车体伤害按装甲/入射角公式全额结算。
+- **可靠度改为保护乘员**：核心（车体 HP）每次受到伤害时，车上**每个乘客**额外受到
+  `核心伤害 × clamp(1 - reliability, 0, 1) × 50%`（新增 `hurtCrew`，用同一个 DamageSource，
+  所以击杀归属仍指向开火者）。可靠度为负时按 0 夹紧 → 乘员最多吃 50%。
+  只作用于"攻击造成的核心伤害"（`hurt` 路径）；撞墙/坠落等走 `setHealth` 的物理伤害不牵连乘员。
+- 设计台仍然显示"可靠性 %"与"生命值"（后者现在就是底盘 HP）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常启动（`3 bases, 50 attachment files`）。
+**未进游戏实测**——填 armor 后打一发 AP：车体按公式掉血、驾驶员掉 `(100%-可靠度)*50%` 的那份、
+被打坏的配件变暗且不加/减车体总血量。
+
+**修正（同日）：入射角倍率档位下调**
+按用户新数值，`ArmorMath.angleMultiplier` 的分段改为（法线夹角，线性插值、无跳变）：
+0–25° → 1.00..0.90、25–60° → 0.90..0.60、60–80° → 0.60..0.30、≥80° 仍然跳弹（0 伤害 + 弹开）。
+即：擦射角度的惩罚明显加重（60° 由原来 0.75 降到 0.56，79° 由 0.71 降到 0.30 附近）。
+文档 `docs/m12datasample.md` 的 armor 段同步。
+
+**修正（同日）：`armor` 原来是**六面对象**，解析器只吃数字 → 整块被忽略**
+用户的 m808 数据写的是对象形式：
+```json
+"armor": { "front":16, "rear":10, "left":10, "right":10, "top":10, "bottom":10 }
+```
+而上一版解析是 `finiteOr(o, "armor", 0)`（只认数字）→ 对象被当成 0 → **装甲完全没生效**，所以"没看到"。
+
+- 新增 `pack/model/ArmorSet`：六面 AV + `Face{FRONT,REAR,LEFT,RIGHT,TOP,BOTTOM}`；
+  `ArmorSet.parse(JsonElement)` 同时接受**数字**（六面同值）与**对象**（按面，缺省面 = 0）。
+- `PartAppearance.armor` / `BaseVehicleData.armor` / `ResolvedObb.armor` 全部改成 `ArmorSet`。
+- 命中判定取**被击中的那个面**：新增 `OrientedBox.localFace(point)`（按 box 自身的三个局部轴算出
+  哪个面最饱和 + 正负号，映射到 front/rear/left/right/top/bottom；局部 +x = 车体左侧、+z = 车头）。
+  `hitObb` 用它取 `armor.av(face)` 去算 ap/av 倍率与 `av*10` 的吸收上限。
+- **单位**：数据里的数值**直接就是 AV**（本次实现按这个理解；`ArmorMath.MM_PER_AV = 50` 只用于
+  "按毫米写"的换算说明）。理由：m808 数据是 2/3/6/10/16 这种量级，若当毫米（=0.04~0.32 AV）
+  任何弹丸都会 ap>av 恒 200%，装甲形同不存在。
+- 服务端实测解析（临时调试，已删）：
+  `m808 armor[F16 R10 L10 R10 T10 B10] health200`、`m808can [3×6] health20`、
+  `m808_turret [F10 R6×5] health50`、`track_std [2×6] health40`、`xm250grn [0] health10`。
+
+**修正（同日）：溢出伤害不再转移到车体；爆炸伤害不穿透**
+- **溢出不再进核心**：`hitObb` 不再把超过 `av×10` 的部分打到车体；装甲盘能吃多少吃多少，剩下的被挡下（丢弃）。
+  于是车体 HP 只会被**命中车体 OBB**（底盘 "obb"，`partKey == null`）的弹丸削减，零件被打穿也不会顺带削核心。
+  未被装甲的盒（该面 av=0）挡不住任何东西，会整发吃满（且通常一发就损坏）。
+  伤害落点收敛到一个函数 `applyArmorDamage`：命中零件 → 扣该零件 HP（0 一次损坏 / 第二次断裂），
+  命中车体盒 → 扣车体 HP（并触发乘员连带伤害）。
+- **爆炸不穿透**：爆炸不再走 ap/av 与入射角，也不跳弹；而是发射进**离爆心最近的装甲盒**，
+  按该面 `av×10` 上限结算（车体盒同样受限），多余部分同样丢弃。实现为
+  `VehicleWheelEntity.applyBlast(center, amount, source)`；`LargeCaliberBulletEntity.detonate` 的
+  爆炸计算器把载具改成调用它并返回 0，避免原版再打一次。
+  另外 `hurt()` 里对**任何来源**的爆炸伤害（原版 TNT/苦力怕等）也转发到 `applyBlast`
+  （`applyingBlast` 布尔防递归），所以任何爆炸都不能绕过装甲。
+- `ObbImpact.toPart / toHull` 语义明确为"实际落到零件 / 落到车体"的数值，二者之和可能小于 `damage`
+  （差额就是被装甲挡掉的部分）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常启动（`3 bases, 50 attachment files`）。
+**未进游戏实测**——重点看：AP 打炮塔只掉炮塔 HP、不再顺带削车体；HE 炸坦克按爆心最近的装甲面结算；
+原版 TNT 同样被装甲限伤。
+
+**修正（同日）：核心盒（裸车体）用独立的穿透曲线 100/70**
+- `ArmorMath.corePenetrationMultiplier(ap, av)`：ap>av → **100%**、ap=av → **70%**、
+  ap<av → 与配件相同的 `max(0, 5-(av-ap)×10)%`。
+- `hitObb` 按命中盒的身份选择曲线：`def.partKey() == null`（底盘 "obb" = 车体/核心）走 core 曲线，
+  配件盒继续走 200/170 曲线。入射角倍率、`av×10` 上限、跳弹、以及"溢出不进核心"三条对两者一致。
+- 爆炸（`applyBlast`）依旧不吃任何穿透倍率。
+- 文档 `docs/m12datasample.md` 的 armor 段同步标注两条曲线。
+
+**修正（同日）：AP 单位改为 5 伤害 = 1AP**
+`ArmorMath.DAMAGE_PER_AP` 由 10 改成 **5**（`ap = 伤害 / 5`）；AV 仍是 50mm = 1AV。apt 曲线与
+`av×10` 单发上限、角度倍率、跳弹、溢出规则全部不变，只是同伤害的 ap 翻倍。
+文档 `docs/attachmentsdatasample.md` / `docs/m12datasample.md` 里的 `ap(=伤害/5)` 已同步。
+
+**修正（同日）：配件盒穿透曲线改为 130/100**
+`ArmorMath.penetrationMultiplier`（配件 OBB 用）改成：ap>av → **130%**、ap=av → **100%**、
+ap<av → 仍是 `max(0, 5-(av-ap)×10)%`。核心盒保持 100/70，爆炸仍不吃穿透倍率，入射角/上限/跳弹/溢出规则不变。
+两份数据文档与 ArmorMath 头注释同步。
+
+**新增（同日）：坠落 / 碰撞伤害随时间恢复（1 点 / 5 tick）**
+- 只针对**物理伤害**：`applyCollisionDamage`（撞墙）与落地伤害改为走新的 `damageRecoverably(amount)`
+  ——立刻扣血，同时把这份量记进 `repairPool`。
+- `updateRepair()` 每 tick（服务端，`tick()` 里 `super.tick()` 之后）回 `REPAIR_HP_PER_TICK = 0.2`
+  点血，也就是 **1 点 / 5 tick**；受 `repairPool` 与 `maxHealth` 双重夹紧，累计器 `repairAccum`
+  保证不丢小数。回满时清空池子（如果 HP 被别的途径补满，池子也会清掉，避免以后"凭空回血"）。
+- **攻击伤害不会自愈**：`hurt()`（弹丸/爆炸/近战）只扣血，不进池子；`hitObb` 的装甲伤害同理。
+- 持久化：NBT `repair pool`（读档后接着回，不会白掉也不会白送）。
+- 文档 `docs/m12datasample.md` 的 "health" 段已注明"坠落/撞墙可恢复、战斗伤害不恢复"。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常启动（`3 bases, 50 attachment files`）。
+**未进游戏实测**——建议：撞墙掉 10 点 → 约 50 tick（2.5 秒）回到满；被炮打掉 10 点 → 一直不回。
+
+**调整（同日）：坠落/碰撞自愈速率改为 1 点 / 20 tick**
+`REPAIR_HP_PER_TICK` 由 0.2 改成 **0.05**（= 1 HP/秒）。逻辑不变：只回坠落/撞墙的伤害，
+受池子与 max HP 双重夹紧，攻击伤害仍不自愈。文档同步。
+
+### 2026-10-27 — 设计台 GUI 重做：720×405 自适应页签式菜单
+
+**需求（用户）**：按 720×405 参考坐标重做设计台——`smooth_dark_bg.png` 拉伸铺满作底，其余元素不拉伸；`(0,123)` 放 `white_line_bg.png`，`(58,89)` 放 `design_station_text.png`；`(58,127)` 起一排 7px 高、间距 18px 的无背景文字页签（底盘/引擎/轮胎…）；`(58,147)` 起 5×3 的 118×66 卡片（4px 间距），选中卡换 `designh5_btnsec.png`，卡片不写字、悬停光标显示名称；可生成时页签末尾追加“生成设计”，该页下方只留一个“载具细节”卡片，点击生成设计。
+**用户确认**：3D 模型与数值摘要**都移除**；页签 = 底盘 + 当前底盘的配件槽位（含子槽），网格不显示“无”卡、点已选中的卡取消选择；页签文字亮灰、当前页白色带阴影、不要下划线。
+
+**改动（`DesignDeskScreen` 重写）**：
+- 固定 720×405 设计坐标；`uiScale() = min(width/720, height/405)` 等比缩放、居中；**只有 `smooth_dark_bg.png` 按窗口全尺寸拉伸**。
+- 顶部绘制白条 + 标题；页签用 `font.lineHeight` 缩放把行高定为 9px（默认字体 1:1），按文字宽度 + 18px 前进；页签内容为底盘 + `tags`（沿用 `rebuildTags` 的树形展开），生成条件满足时追加“生成设计”。中文标签正好放得下；若本地化/自定义标签更长，才按“先压缩间距、再压缩文字”的顺序兜底，保证“生成设计”不会被挤出屏幕。整块画布用 scissor 裁到 720×405，非 16:9 窗口不会把溢出内容画到渐变条上。
+- 5×3 网格用 `designh5_btn.png` / `designh5_btnsec.png`；底盘页列 `bases`、配件页列 `acceptedTag` 对应的 `partsForTag`、生成页单卡；所有按钮用统一的 `Clickable` 记录做设计坐标命中测试，悬停 `renderTooltip` 显示名称。
+- 删除 3D 视口渲染与鼠标拖拽/滚轮、`physicsTypes` 类型翻页、摘要/极速/0-100 计算及 `cachedResolved`；保留 `isTagRed` 判定并把错误页签标红（生成条件仍由 `noRed` + 空白蓝图/创造模式决定）。
+- 所有 `blit` 前后手动 `RenderSystem.enableBlend()/defaultBlendFunc()`：`GuiGraphics.blit` 走裸 `position_tex` shader，不自带混合状态（vanilla 的 `renderMenuBackgroundTexture` 也是这么做的）；否则渐变会画成不透明黑、白条/标题/卡片会丢失透明度。
+- 语言文件新增 `haloomnimotive.design.vehicle_details`（载具细节 / Vehicle Details）。
+
+**调整（同日）**：用户反馈“翻页标签的字可以再大 2px”——页签行高由 7px 改为 **9px**（`TAB_TEXT_H = 9`，默认字体 1:1，不再缩放），按钮命中高度同步 9px；文字仍从 `(58,127)` 顶部开始，18px 间距不变。中文基础页（14 个页签）总宽 639px，仍在 720 画布内；出现子槽（如“主武器”）时按既有兜底略微压缩间距。
+
+**验证**：`./gradlew.bat build` BUILD SUCCESSFUL。**未进游戏实测**——重点看：不同 GUI 尺寸下等比缩放与白条/标题位置、页签 9px 文字可读性与选中色、5×3 卡片间距、点已选卡取消选择、生成页单卡与 Tooltip；特别确认三张半透明 GUI 贴图（渐变/白条/卡片）的透明度正常。
+
+### 2026-10-27 — 设计台底盘卡片显示 icon
+
+**需求（用户）**：在对应按钮上显示 `icon`（目前只给 3 个底盘做了）。
+**现状**：`BaseVehicleData.icon` 早已解析（`data/base/<id>.json` 的 `"icon"`），但设计台从未使用；m12/m274/m808 的图标是 `default_vehicle:textures/hud/<id>.png`，均为 **118×66、透明背景**。
+**改动**：`drawChassisCards` 在 `designh5_btn(.sec)` 之上 1:1 叠画 `base.icon()`（118×66）；图标自身透明，选中卡的黄角/边框仍能从透明像素透出；`icon == null` 时只画卡片。配件卡/生成页卡没有图标字段，保持空白。
+**文档**：`GUIDE.md` §5.2/§7.2 与 `m12datasample.md` 补 `icon` 的约定（118×66、透明背景、m12/m274/m808 的实际路径）。
+**验证**：`./gradlew.bat build` BUILD SUCCESSFUL。**未进游戏实测**——重点看三张底盘卡的白色/灰色车影、选中卡黄角是否仍清晰；若以后给非 118×66 的图标，需要改成等比适配而不是 1:1 拉伸。
+
+### 2026-10-27 — 设计台右上角“已选改装”图标条
+
+**需求（用户）**：已选择的改装 icon 缩小到 18px 高，放在右上角 y=38，向左排列、右侧对齐 `(662,38)`。
+**改动**：
+- 新增右上角已选图标条（`drawSelectedIcons`）：收集当前底盘 icon + 各已选配件的 icon（按槽位顺序），每个等比缩到 **18px 高**、间距 **4px**，顶部 **y=38**、整体右边缘 **x=662**，行向左生长；超过画布左缘时由 scissor 裁掉。
+- 图标尺寸不再写死：`iconSize()` 通过 `ResourceManager` + `NativeImage` 读取一次实际宽高并缓存，所以卡片与右上角都能保持宽高比（卡片最大 118×66、不放大；右上角固定 18px 高）。
+- 为配件补齐可选 `"icon"`：`PartAppearance` 新增 `icon` 字段，`PackManager.parseAttachmentFile` 读取，配件卡与右上角条共用；当前 3 个底盘有 icon，配件 JSON 还没有，所以右上角现在通常只显示当前底盘一个，给配件写 `"icon"` 就会自动加入。
+- `drawCardIcon` 改为等比适配并居中（118×66 的图标仍 1:1），缺失/损坏图标直接跳过，不显示 missing texture。
+**文档**：`GUIDE.md` §7.2、`m12datasample.md`、`attachmentsdatasample.md` 补右上角条与配件 `"icon"` 的约定。
+**验证**：`./gradlew.bat build` BUILD SUCCESSFUL。**未进游戏实测**——重点看当前底盘 18px 图标是否落在 (630..662, 38..56)、多图标时是否从右向左排列、以及带透明边距的图标是否仍露出选中卡黄角。
+
+**修正（同日）**：用户反馈“右上角图标没有被缩放导致显示不全”。根因是用了 `GuiGraphics.blit` 的 **9 参重载**：它的 `width/height` 同时被当作**目标尺寸和 UV 跨度**，于是把 118×66 的 icon 画到 32×18 时只采样了纹理左上角 32×18 的一块（看起来像没缩放/被裁切）。改为 **11 参重载**，`uWidth/vHeight` 明确传**纹理原始宽高**、目标尺寸只负责缩放；`drawCardIcon` 的等比适配分支同样修正（118×66 的 1:1 不受影响）。`gradlew build` BUILD SUCCESSFUL，待进游戏确认右上角能看到完整车影。
+
+### 2026-10-27 — 生成设计卡悬停显示车辆详细
+
+**需求（用户）**：鼠标移到生成设计的大按钮上时，光标处显示车辆详细（极速、重量、0-100 等），而不是“载具细节”。
+**改动**：
+- 恢复旧设计台的车辆摘要计算：`resolveCurrent()` + `summaryLines()` / `buildSummaryLines()` / `timeToSpeedKmh()` / `partDisplayName()`，并把 `cachedResolved` / `cachedSummary` 纳入 `markDataDirty()`。
+- `Clickable.tooltip` 从单行 `Component` 改为 `List<Component>`：页签/底盘卡/配件卡用 `List.of(名称)`，生成设计卡用 `summaryLines()`；悬停统一走 `gg.renderTooltip(font, lines, Optional.empty(), mouseX, mouseY)`，所以生成卡会显示 9 行——底盘 / 引擎 / 极速 / 0-100 / 重量 / 可靠性 / 生命值 / 跨越高度 / 爬坡极限。
+- 数值来源仍是共享的 `Powertrain` / `GradePhysics`，与旧设计台一致，换配件会随缓存失效重新计算；生成卡只在“可生成”时出现，因此不会出现缺必选件的半成品摘要。
+- 删除已不再使用的 `haloomnimotive.design.vehicle_details` 语言键。
+**文档**：`GUIDE.md` §7.2 改为“生成设计卡悬停显示车辆详细”。
+**验证**：`./gradlew.bat build` BUILD SUCCESSFUL。**未进游戏实测**——重点看 tooltip 是否完整显示 9 行且不超出屏幕、换引擎/轮胎/变速箱后极速/0-100/重量等数字是否跟着变。
+
+**补充（同日）**：用户要求生成设计的大按钮也显示载具底盘图标——`drawGenerateCard` 现在在普通卡片背景上调用 `drawCardIcon(selectedBase().icon(), ...)`，与底盘页卡片共用 118×66 等比适配与“无 icon = 纯卡片”逻辑；悬停仍是车辆详细摘要，点击仍是生成设计。文档 §7.2 同步。
+
+**补充②（同日）**：用户要求鼠标移到右上角小图标时显示对应配件名称——新增 `SelectedIcon(icon, name)` 与不可点击的 `HoverArea`，`drawSelectedIcons` 在画每个图标时登记 `(x,y,w,18)` 与名称（底盘用 `haloomnimotive.base.<id>`，配件用 `PartAppearance.displayName()`）；`render` 在没有任何按钮 tooltip 时按设计坐标命中并显示单行名称。图标本身仍不可点击。文档 §7.2 同步。
+
+**补充③（同日）**：用户要求点击生成后自动关闭 GUI——`generateBlueprint()` 在 `PacketDistributor.sendToServer(...)` 之后调用 `this.onClose()`。服务端随后把设计写到手持蓝图，物品更新在界面关闭后到达；客户端无法同步得知服务端是否接受，因此按“点击即完成交互”处理。文档 §7.2 同步。`gradlew build` BUILD SUCCESSFUL。
+
+### 2026-10-27 — 设计台配件按 id 排序
+
+**需求（用户）**：配件的排列顺序应该按照 id 名称排列。
+**改动**：`PackManager.partsForTag` 在返回前 `result.sort(Comparator.comparing(PartAppearance::id))`，所有用该列表的地方（设计台配件卡、蓝图匹配、`selectedParts`）都改为按 **id 字典序**；底盘页、页签顺序、右上角已选图标条不受影响。`import java.util.Comparator;` 补充。
+**说明**：这是严格字符串字典序，所以 `v12` 会排在 `v6` 前、`trans_12sp` 会排在 `trans_4sp` 前；如果要“数字段按数值比较”的自然排序（v6 → v8 → v12），需要另外写比较器。
+**验证**：`./gradlew.bat build` BUILD SUCCESSFUL。**未进游戏实测**——重点看引擎/变速箱页的卡片顺序是否变成确定性的 id 顺序。
+
+### 2026-10-27 — 本地化补全：六语言键集统一
+
+**需求（用户）**：核对本地化文件，修复不统一的地方，保证阿拉伯文、中文、英文、法文、俄文、西班牙文。
+**主语言**：新增 `ar_sa.json` / `fr_fr.json` / `ru_ru.json` / `es_es.json`；六套主文件统一为 **95 个键**，`zh_cn` 补齐 7 个 `configuration.*` 键；补 `haloomnimotive.tag.heavy weapon`（m808 炮塔的 heavy weapon 子槽）、`haloomnimotive.tag.light weapon1`（m808 座位架的第二个轻武器槽，显示为“轻武器 1”）与 `haloomnimotive.physics.vehicle_track`（履带式）。逐键校验 `%s` / `%1$s` / `%2$s` 占位符一致。
+**配件名**：`lang/part/*.json` 由 49 个补到 **51 个**，补 `m808_turret`（M808 Turret）与 `m808can`（M808 Cannon）；每个文件统一写 `en_us / zh_cn / ar_sa / fr_fr / ru_ru / es_es` 六种语言。修正中文不统一：`carengine_l4/l6/v12` 统一为“汽油引擎”、`mini_turret`→“微型炮塔”、`vertical_turret`→“垂直炮塔”、`truck_trans`→“卡车变速箱”、`extra_seats`→“额外座位”。
+**说明**：`truck_trans.json` 这个语言文件对应不到现有配件（旧卡车变速箱残留），先保留未删；`m808_turret` 的 `icon` 指向 `textures/hud/wheel.png`，疑似占位，本次未改。另外核对 50 个配件的 `icon` 路径全部存在。
+**验证**：95 keys × 6 主文件、51 part 文件 × 6 语言，key/placeholder/JSON 校验通过；`gradlew build` BUILD SUCCESSFUL。**未进游戏实测**——重点看中文/英文/阿拉伯文/法文/俄文/西班牙文下设计台页签、卡片 Tooltip、车床和创造标签的换行与截断。

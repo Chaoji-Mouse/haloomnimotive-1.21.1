@@ -21,7 +21,9 @@ import org.joml.Matrix4f;
 import org.joml.Quaternionf;
 import org.joml.Vector4f;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 // The rounds' glow, drawn on SCREEN.
 //
@@ -62,7 +64,7 @@ public final class BulletGlowLayer {
         boolean any = false;
         for (LargeCaliberBulletEntity round : rounds) {
             ResourceLocation flash = round.getLookFlashTexture();
-            if (flash == null) {
+            if (flash == null || !textureAvailable(flash)) {
                 continue;
             }
             // Interpolated position, so the bloom tracks the round smoothly between ticks.
@@ -126,6 +128,25 @@ public final class BulletGlowLayer {
         BlockHitResult hit = mc.level.clip(new ClipContext(from, end,
                 ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, mc.player));
         return hit.getType() != HitResult.Type.MISS;
+    }
+
+    // Client-side fallback for a pack typo: no glow rather than the missing-texture tile. The server never
+    // performs this check (see LargeCaliberBulletEntity.spawn).
+    private static final Set<ResourceLocation> MISSING_LOGGED = new HashSet<>();
+
+    private static boolean textureAvailable(ResourceLocation texture) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.getResourceManager() == null) {
+            return true;
+        }
+        if (mc.getResourceManager().getResource(texture).isPresent()) {
+            return true;
+        }
+        if (MISSING_LOGGED.add(texture)) {
+            com.cmhh.haloomnimotive.HaloOmniMotive.LOGGER.warn(
+                    "Weapon flash texture {} is not in the resource pack - no round glow", texture);
+        }
+        return false;
     }
 
     // Only rounds near the player are considered; the list is rebuilt each frame anyway.

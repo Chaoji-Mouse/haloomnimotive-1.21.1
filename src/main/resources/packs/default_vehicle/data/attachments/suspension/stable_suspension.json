@@ -1,6 +1,7 @@
 {
   "id": "stable_suspension",
   "tag": "suspension",
+  "icon":"default_vehicle:textures/hud/stable.png",
   "mass": 250,
   "health": 0,
   "reliability": 0.05,

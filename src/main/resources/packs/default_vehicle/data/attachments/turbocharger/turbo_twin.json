@@ -1,6 +1,7 @@
 {
   "id": "turbo_twin",
   "tag": "turbocharger",
+  "icon":"default_vehicle:textures/hud/tub_tt.png",
   "mass": 55,
   "health": 5,
   "reliability": -0.1,

@@ -7,6 +7,7 @@ import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
 
 import net.minecraft.resources.ResourceLocation;
 import software.bernie.geckolib.animation.AnimationState;
+import software.bernie.geckolib.animation.state.BoneSnapshot;
 import software.bernie.geckolib.cache.GeckoLibCache;
 import software.bernie.geckolib.cache.object.BakedGeoModel;
 import software.bernie.geckolib.cache.object.GeoBone;
@@ -58,33 +59,62 @@ public class VehicleWheelModel extends GeoModel<VehicleWheelEntity> {
         }
         float spinRad = animatable.getWheelAngle(animationState.getPartialTick());                       // radians
         float steerRad = (float) Math.toRadians(animatable.getSteerAngle(animationState.getPartialTick())); // degrees -> radians
-        Map<String, String> wheelBones = animatable.getWheelBones();
+        // A tracked chassis has a differential: the two sides roll at different speeds, so each side's
+        // "left wheel"/"right wheel" bone group gets its own angle. A wheeled chassis keeps one angle.
+        boolean track = animatable.isTrackPhysics();
+        float spinLeft = track ? animatable.getTrackWheelAngle(true, animationState.getPartialTick()) : spinRad;
+        float spinRight = track ? animatable.getTrackWheelAngle(false, animationState.getPartialTick()) : spinRad;
+        Map<String, List<String>> wheelBones = animatable.getWheelBones();
+        Map<String, Float> wheelLifts = animatable.getWheelTerrainLift();
         if (wheelBones != null) {
             // Signs: spin and steer were observed reversed in-game, so spin is negated; the front
             // steer sign matches the in-game-verified direction, rear steering goes the opposite way.
-            this.setWheelRotation(wheelBones.get("left front steering wheel"), -spinRad, -steerRad);
-            this.setWheelRotation(wheelBones.get("right front steering wheel"), -spinRad, -steerRad);
-            this.setWheelRotation(wheelBones.get("left rear steering wheel"), -spinRad, steerRad);
-            this.setWheelRotation(wheelBones.get("right rear steering wheel"), -spinRad, steerRad);
-            this.setWheelRotation(wheelBones.get("left wheel"), -spinRad, 0.0f);
-            this.setWheelRotation(wheelBones.get("right wheel"), -spinRad, 0.0f);
+            // The fourth argument is the per-slot vertical terrain-adaptation lift in model units.
+            this.setWheelRotations(wheelBones.get("left front steering wheel"), -spinLeft, -steerRad,
+                    wheelLifts.getOrDefault("left front steering wheel", 0.0f));
+            this.setWheelRotations(wheelBones.get("right front steering wheel"), -spinRight, -steerRad,
+                    wheelLifts.getOrDefault("right front steering wheel", 0.0f));
+            this.setWheelRotations(wheelBones.get("left rear steering wheel"), -spinLeft, steerRad,
+                    wheelLifts.getOrDefault("left rear steering wheel", 0.0f));
+            this.setWheelRotations(wheelBones.get("right rear steering wheel"), -spinRight, steerRad,
+                    wheelLifts.getOrDefault("right rear steering wheel", 0.0f));
+            this.setWheelRotations(wheelBones.get("left wheel"), -spinLeft, 0.0f,
+                    wheelLifts.getOrDefault("left wheel", 0.0f));
+            this.setWheelRotations(wheelBones.get("right wheel"), -spinRight, 0.0f,
+                    wheelLifts.getOrDefault("right wheel", 0.0f));
         } else {
             // Fallback (no wheel binding on the chassis): the four m12 wheel bones, front pair steers.
-            this.setWheelRotation("wheelR0Turn", -spinRad, -steerRad);
-            this.setWheelRotation("wheelL0Turn", -spinRad, -steerRad);
-            this.setWheelRotation("wheelR1", -spinRad, steerRad);
-            this.setWheelRotation("wheelL1", -spinRad, steerRad);
+            this.setWheelRotation("wheelR0Turn", -spinRad, -steerRad, 0.0f);
+            this.setWheelRotation("wheelL0Turn", -spinRad, -steerRad, 0.0f);
+            this.setWheelRotation("wheelR1", -spinRad, steerRad, 0.0f);
+            this.setWheelRotation("wheelL1", -spinRad, steerRad, 0.0f);
         }
     }
 
-    // Rotate one wheel bone: spin around X (axle) + steering around Y. Radians (GeckoLib convention).
-    private void setWheelRotation(String boneName, float spinRad, float steerRad) {
+    // Apply one spin/steer pair + terrain lift to every bone bound in a wheel slot. A tyre binds exactly
+    // one bone; a TRACK binds its whole road-wheel set per side (the m808 names 11 bones per track).
+    private void setWheelRotations(List<String> boneNames, float spinRad, float steerRad, float liftUnits) {
+        if (boneNames == null) {
+            return;
+        }
+        for (String boneName : boneNames) {
+            this.setWheelRotation(boneName, spinRad, steerRad, liftUnits);
+        }
+    }
+
+    // Rotate one wheel bone: spin around X (axle) + steering around Y, then offset it vertically for
+    // terrain adaptation. Radians/model units (GeckoLib convention); `liftUnits` is model units, already
+    // converted from the pack's blocks by VehicleWheelEntity.
+    private void setWheelRotation(String boneName, float spinRad, float steerRad, float liftUnits) {
         if (boneName == null || boneName.isEmpty()) {
             return;
         }
         this.getBone(boneName).ifPresent(bone -> {
             bone.setRotX(spinRad);
             bone.setRotY(steerRad);
+            BoneSnapshot rest = bone.getInitialSnapshot();
+            float restY = rest != null ? rest.getOffsetY() : bone.getPosY();
+            bone.setPosY(restY + liftUnits);
         });
     }
 
@@ -121,9 +151,8 @@ public class VehicleWheelModel extends GeoModel<VehicleWheelEntity> {
             if (baked == null) {
                 return;
             }
-            // Walk the whole bone tree (the bones are nested via `parent`, with a single `root` on top), and
-            // let each bone decide - see applyAppearanceToBone for the four-case rule and why a verdict has
-            // to carry down the subtree.
+            // Walk the whole bone tree top-down (the bones are nested via `parent`, with a single `root` on
+            // top); see applyAppearanceToBone for how explicit names and visible ancestors combine.
             for (GeoBone bone : baked.topLevelBones()) {
                 applyAppearanceToBone(bone, defaultAppearance, boundBones, hiddenBones, false);
             }
@@ -133,45 +162,37 @@ public class VehicleWheelModel extends GeoModel<VehicleWheelEntity> {
         }
     }
 
-    // Walk the bone tree and decide, per bone, whether it is drawn. The verdict, in this order:
+    // Walk the bone tree TOP-DOWN and decide, per bone, whether it is drawn.
     //
-    //   1. `appearance hide` hides the bone (and its subtree), even inside a shown subtree - the data says
-    //      so explicitly, so it outranks everything else;
-    // Visibility is decided BOTTOM-UP: a bone's children are resolved before the bone itself, because whether
-    // a bone must stay in the walk depends on whether anything under it still needs drawing.
+    // A bone is visible when it is explicitly named (chassis `default appearance`, a part's binding bone
+    // or `appearance cover`) OR when it is a descendant of a visible bone. That second half is what lets a
+    // named mount bone (`wheel`, `turret`, `base`) show the unnamed geometry bones below it.
     //
-    // Why bottom-up: GeckoLib's renderRecursively does
-    //     if (bone.isHidden()) return;          // takes the WHOLE subtree with it
-    //     draw bone.getCubes();
-    //     if (bone.isHidingChildren()) return;  // truncates only the descent, own cubes stay
-    //     for (child : bone.getChildBones()) renderRecursively(child, ...);
-    // so a bone judged hidden by its own name alone would blank everything below it. Every chassis bone hangs
-    // off `root`, and `root` is named by nothing and carries no cubes of its own - judging bones top-down by
-    // their own name therefore hides `root` and the entire vehicle vanishes.
+    // The previous implementation resolved children FIRST and treated "has cubes" as a reason to show a
+    // bone. On m274 this made every cube-bearing bone permanently visible: the tire bones under `wheel`
+    // and the `turret` / `lancher_base` geometry could never be hidden when their slot was empty, because
+    // their cubes overrode the "not named" verdict. Traversal is now top-down, so only explicitly named
+    // roots (or subtrees of named roots) render.
     //
-    // The two flags are therefore written explicitly and independently:
-    //     visible(bone)   = parentVisible && !hide && (named || hasCubes || anyChildVisible)
-    //     childrenHidden  = !(visible || anyChildVisible)
-    // `root` is unnamed and cube-less but HAS a visible subtree, so it stays visible without drawing geometry
-    // and the walk passes through - which is exactly what the `childrenHidden` half is for. A bone matched by
-    // `appearance hide` hides its own cubes as well as its subtree (`hide` beats `cover` and the default list),
-    // so hiding `glass` is exact.
-    private boolean applyAppearanceToBone(GeoBone bone, List<String> defaultAppearance, Set<String> boundBones,
-                                          List<String> hiddenBones, boolean parentVisible) {
-        boolean anyChildVisible = false;
-        for (GeoBone child : bone.getChildBones()) {
-            if (applyAppearanceToBone(child, defaultAppearance, boundBones, hiddenBones, true)) {
-                anyChildVisible = true;
-            }
-        }
+    // GeckoLib's `setHidden` also sets `childrenHidden`, so the two flags are written explicitly:
+    //   - `hide` (`appearance hide`) closes the whole subtree;
+    //   - otherwise children stay traversable; each child makes its own visibility decision.
+    // This keeps the unnamed `root` bone (no cubes, not named) traversable while hiding its own geometry.
+    private void applyAppearanceToBone(GeoBone bone, List<String> defaultAppearance, Set<String> boundBones,
+                                       List<String> hiddenBones, boolean parentVisible) {
         boolean hide = hiddenBones.contains(bone.getName());
         boolean named = defaultAppearance == null
                 || defaultAppearance.contains(bone.getName()) || boundBones.contains(bone.getName());
-        boolean visible = parentVisible && !hide && (named || !bone.getCubes().isEmpty() || anyChildVisible);
+        boolean visible = !hide && (parentVisible || named);
         bone.setHidden(!visible);
-        // Children were already given their own verdicts above, so never let this bone's flag cascade into them.
-        bone.setChildrenHidden(!(visible || anyChildVisible));
-        return visible;
+        if (hide) {
+            bone.setChildrenHidden(true);
+            return; // descendants of an explicit hide are hidden with it
+        }
+        bone.setChildrenHidden(false);
+        for (GeoBone child : bone.getChildBones()) {
+            applyAppearanceToBone(child, defaultAppearance, boundBones, hiddenBones, visible);
+        }
     }
 
     // Public entry for the design desk preview (which renders via defaultRender and so doesn't get

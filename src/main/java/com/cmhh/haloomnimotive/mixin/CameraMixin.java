@@ -7,6 +7,9 @@ import net.minecraft.client.Camera;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
 import org.spongepowered.asm.mixin.Mixin;
@@ -29,9 +32,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class CameraMixin {
 
     // Tilt signs - keep in sync with HaloOmniMotiveClient.FP_TILT_PITCH / FP_TILT_ROLL (nose up / lean
-    // bank directions). Flip if a direction feels inverted in-game.
+    // bank directions). Camera.setRotation applies the roll as Quaternionf.rotationYXZ(..., -roll), so the
+    // roll sign is NEGATIVE for the view to bank WITH the model's Z(+visualRoll). Flip only after checking
+    // against the rendered body, not the other way round.
     private static final float TP_TILT_PITCH = -0.25f;
-    private static final float TP_TILT_ROLL = 0.25f;
+    private static final float TP_TILT_ROLL = -0.25f;
 
     @Shadow
     private float yRot;
@@ -47,9 +52,6 @@ public abstract class CameraMixin {
 
     @Shadow
     protected abstract void setPosition(double x, double y, double z);
-
-    @Shadow
-    protected abstract void move(float zoom, float dy, float dx);
 
     @Inject(method = "setup", at = @At("TAIL"))
     private void haloomnimotive$advancedThirdPerson(BlockGetter level, Entity entity,
@@ -76,13 +78,27 @@ public abstract class CameraMixin {
             }
         }
         // Tilt with the vehicle (keep the base yaw from MC's own view handling): banking/pitching the
-        // view with the chassis makes corners and hills felt, like the first-person tilt.
-        float pitch = this.xRot + TP_TILT_PITCH * vehicle.getPitch(partialTick);
-        float tiltRoll = this.roll + TP_TILT_ROLL * vehicle.getRoll(partialTick);
+        // view with the chassis makes corners and hills felt, like the first-person tilt. A stabilised
+        // turret view opts out: the sight stays level in world space.
+        boolean stabilized = SeatCameraAnchor.isStabilized(vehicle, entity);
+        float pitch = stabilized ? this.xRot : this.xRot + TP_TILT_PITCH * vehicle.getPitch(partialTick);
+        float tiltRoll = stabilized ? this.roll : this.roll + TP_TILT_ROLL * vehicle.getRoll(partialTick);
         this.setRotation(this.yRot, pitch, tiltRoll);
         // Put the anchor at the "eye start" (the rotation center) and retreat `distance` along the now
-        // tilted view, so the camera orbits the anchor at the configured distance.
-        this.setPosition(anchor.x, anchor.y, anchor.z);
-        this.move((float) -distance, 0.0F, 0.0F);
+        // tilted view, so the camera orbits the anchor at the configured distance. Use a block raycast to
+        // pull the camera in front of terrain/walls: the old move(-distance) ignored collision and let the
+        // chase camera sit inside blocks.
+        double yawRad = Math.toRadians(this.yRot);
+        double pitchRad = Math.toRadians(this.xRot);
+        Vec3 look = new Vec3(-Math.sin(yawRad) * Math.cos(pitchRad), -Math.sin(pitchRad),
+                Math.cos(yawRad) * Math.cos(pitchRad));
+        Vec3 target = anchor.add(look.scale(-distance));
+        BlockHitResult hit = level.clip(new ClipContext(anchor, target,
+                ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, entity));
+        if (hit.getType() != HitResult.Type.MISS) {
+            // Leave a small skin of separation so the camera's near plane does not clip into the surface.
+            target = hit.getLocation().add(look.scale(0.25));
+        }
+        this.setPosition(target.x, target.y, target.z);
     }
 }

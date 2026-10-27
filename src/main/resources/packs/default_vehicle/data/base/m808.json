@@ -1,0 +1,204 @@
+{
+  "id": "m808",
+  "model": "default_vehicle:geo/m808.geo.json",
+  "texture": "default_vehicle:textures/entity/m808.png",
+  "animation": "default_vehicle:animations/m808.animation.json",
+  "icon": "default_vehicle:textures/hud/m808.png",
+  "mass":60000,
+  "health":200,
+  "reliability":0.7,
+  "physics": "vehicle_track",
+  "dual-flow transmission": true,
+  "tank size": 2000,
+  "engine efficiency":1,
+  "breaking efficiency":50,
+  "visual wheel radius": 0.45,
+  "track locators": [[-3, 0, 4], [3, 0, 4], [-3, 0, -4], [3, 0, -4]],
+  "armor":{
+    "front": 16,
+    "rear": 10,
+    "left": 10,
+    "right": 10,
+    "top": 10,
+    "bottom": 10
+  },
+  "sound": {
+    "fall":  "default_vehicle:sounds/appearance/fall",
+    "crash": "default_vehicle:sounds/appearance/crash",
+    "hurt":  "default_vehicle:sounds/appearance/hit"
+  },
+  "obb":[
+    {"position":[0,1.25,-1],"size":[3.0,2.5,8.0]}
+  ],
+  "hitbox":[
+    {"height":2,"size":3.5}
+  ],
+  "attachments": {
+    "track":{
+      "bone":{
+        "left wheel":["wheelL0","wheelL1","wheelL2","wheelL3","wheelL4","wheelL5","wheelL6","wheelL7","wheelL8","wheelL9","wheelL10"],
+        "right wheel":["wheelR0","wheelR1","wheelR2","wheelR3","wheelR4","wheelR5","wheelR6","wheelR7","wheelR8","wheelR9","wheelR10"]
+      },
+      "appearance cover":"track",
+      "visibility":false,
+      "number":4,
+      "obb":[
+        {"position":[2.5,0.5,2],"size":[2,1,4],"av":1,"health":20}, 
+        {"position":[3,0.5,-2.5],"size":[2,1,4],"av":1,"health":20},
+        {"position":[-2.5,0.5,2],"size":[2,1,4],"av":1,"health":20},
+        {"position":[-3,0.5,-2.5],"size":[2,1,4],"av":1,"health":20}
+      ]
+    },
+    "heavy turret":{
+      "bone":"turret",
+      "visibility":true,
+      "nonessential":true,
+      "index":0
+    },
+    "extra seats":{
+      "bone":"turret2",
+      "appearance cover":"turret2_base",
+      "visibility":false,
+      "nonessential":true,
+      "obb":[
+        {"position":[-1,2,1],"size":[1,1,1]}
+      ],
+      "index":1,
+      "cover":{
+        "attachments":{
+          "light weapon1":{
+            "use tag":"light weapon",
+            "visibility":true,
+            "bone":"turret2_weapon",
+            "keep view":true,
+            "nonessential":true,
+            "cover":{
+                "yawspeed":180,
+                "pitchspeed":180,
+                "yawlimits":[-120,120],
+                "pitchlimits":[-15,60],
+                "first-person offset":{
+                  "view":{
+                    "canzoom":true,
+                    "zoom distance":1.5,
+                    "screen cover":{
+                      "default texture":"",
+                      "zoom texture":["default_vehicle:textures/hud/zoom_screen.png","default_vehicle:textures/hud/zoomdark_screen.png"],
+                      "stretch":true,
+                      "zoom stretch":true
+                    }
+                  }
+                }
+            }
+          }
+        }
+      }
+    },
+    "heavy engine":{
+      "visibility":false
+    },
+    "heavy transmission":{
+      "visibility":false
+    },
+    "turbocharger":{
+      "visibility":false,
+      "nonessential":true
+    },
+    "extra fuel tank":{
+      "visibility":false,
+      "nonessential":true,
+      "obb":[
+        {"position":[0,1.5,-3],"size":[2,1,1]}
+      ]
+    },
+    "extra armor":{
+      "bone":"dressboard",
+      "appearance cover":["dressboard", "decal"],
+      "visibility":false,
+      "nonessential":true,
+      "obb":[
+        {"position":[0,2,-2],"size":[3,2.5,5]}
+      ]
+    }
+  },
+  "default appearance":[
+    "base",
+    "hanger"
+  ],
+  "recipe":[
+    "minecraft:iron_block 3",
+    "minecraft:leather 4",
+    "minecraft:redstone 18"
+  ],
+  "passenger":[
+    {
+      "position":[0.5, 1.0, -0.25],
+      "is driver":true,
+      "advanced first-person":true,
+      "advanced first-person offset":{
+        "position":[0.5, 3.0, -0.25]
+      },
+      "advanced third-person":true,
+      "advanced third-person offset":{
+        "anchor":[0, 2, 0],
+        "distance":6
+      },
+      "turret index":0
+    },
+    {
+      "position":[-0.7, 1.5, 1],
+      "advanced third-person":true,
+      "advanced third-person offset":{
+        "anchor":[-0.7, 3, 1],
+        "distance":1
+      },
+      "turret index":1
+    }
+  ],
+  "light_bloom":[
+    {
+      "bone":["light1","light2","light3","light4","light5","light6"],
+      "size":1.5,
+      "texture":"default_vehicle:textures/bloom/white_bloom.png",
+      "pitch angle range":90,
+      "yaw angle range":90,
+      "line direction":0,
+      "line pitch":0,
+      "distance":64,
+      "condition":{
+        "driving":true,
+        "breaking":true,
+        "reversing":true,
+        "turning left":true,
+        "turning right":true
+      }
+    },
+    {
+      "bone":["light7","light8","light9"],
+      "size":1.5,
+      "texture":"default_vehicle:textures/bloom/red_bloom.png",
+      "pitch angle range":90,
+      "yaw angle range":90,
+      "line direction":180,
+      "line pitch":0,
+      "distance":64,
+      "condition":{
+        "breaking":true
+      }
+    },
+    {
+      "bone":["light10","light11"],
+      "size":1.5,
+      "texture":"default_vehicle:textures/bloom/white_bloom.png",
+      "pitch angle range":90,
+      "yaw angle range":90,
+      "line direction":180,
+      "line pitch":0,
+      "distance":64,
+      "condition":{
+        "reversing":true
+      }
+    }
+  ]
+  
+}

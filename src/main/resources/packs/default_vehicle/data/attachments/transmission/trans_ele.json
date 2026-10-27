@@ -1,6 +1,7 @@
 {
   "id": "trans_ele",
   "tag": "transmission",
+  "icon":"default_vehicle:textures/hud/trans.png",
   "mass": 150,
   "health": 5,
   "reliability": -0.1,

@@ -25,7 +25,6 @@ import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.EntityDataSerializers;
 import javax.annotation.Nullable;
 
-import net.minecraft.client.Minecraft;
 import net.minecraft.resources.ResourceLocation;
 import com.cmhh.haloomnimotive.pack.model.WeaponTextureSpec;
 import net.minecraft.world.phys.BlockHitResult;
@@ -35,6 +34,7 @@ import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 
 // Ammunition projectile for the S1-4 turret system (haloomnimotive:large_caliber_bullet). The turret
 // code spawns it from the barrel via LargeCaliberBulletEntity.shoot(...). Flight follows the pack's
@@ -54,13 +54,21 @@ public class LargeCaliberBulletEntity extends Projectile {
     private static final double WATER_DRAG = 0.9;          // per-tick velocity retention while submerged
     private static final double GRAVITY = 9.81;            // m/s^2 (bullets drop; vehicle physics uses the same)
     private static final double DT = 1.0 / 20.0;           // seconds per tick
-
+    // A RICOCHET (grazing hit, see ArmorMath.RICOCHET_ANGLE) keeps this fraction of its speed after the
+    // bounce, and is nudged this far back out along the plate normal so it cannot re-hit the same box.
+    private static final double RICOCHET_SPEED_KEEP = 0.6;
+    private static final double RICOCHET_OFFSET = 0.05;
     private float damage = DEFAULT_DAMAGE;                 // point-blank / no-falloff damage
     private double decayStart;                             // metres flown before damage starts falling off (0 = none)
     private double rangeM;                                 // metres flown before the round vanishes (0 = unlimited)
     private double distanceFlown;                          // metres travelled from the muzzle
     private int maxLifeTicks = DEFAULT_LIFE_TICKS;
     private ExplosionDef explosion = ExplosionDef.NONE;    // optional impact blast (pack `explosion` object)
+    // The vehicle the round was fired from, snapshotted at spawn. Used IN ADDITION to the owner's current
+    // root vehicle so the round keeps passing through that vehicle and its crew even after the gunner
+    // dismounts (owner.getRootVehicle() would then be the player, not the vehicle).
+    @Nullable
+    private UUID firingVehicleId;
     // The firing weapon's `sound` block, carried by the round so the impact can be scored against the RIGHT
     // gun's audio (see onHitEntity + ImpactSoundDispatcher). EMPTY for a round with no weapon behind it (the
     // /haloomi fire debug command), which is exactly the "this shot has no authored impact audio" case.
@@ -219,6 +227,8 @@ public class LargeCaliberBulletEntity extends Projectile {
             WeaponSoundSpec weaponSound, WeaponTextureSpec weaponTexture, boolean smokeTrail) {
         LargeCaliberBulletEntity bullet = new LargeCaliberBulletEntity(HaloOmniMotive.LARGE_CALIBER_BULLET_ENTITY.get(), level);
         bullet.setOwner(owner);
+        Entity firingRoot = owner == null ? null : owner.getRootVehicle();
+        bullet.firingVehicleId = firingRoot == null ? null : firingRoot.getUUID();
         bullet.setPos(muzzle.x, muzzle.y, muzzle.z);
         // Already a complete velocity: the direction/scaling is done by the callers (see shoot / shootVelocity).
         bullet.setDeltaMovement(velocity);
@@ -227,40 +237,18 @@ public class LargeCaliberBulletEntity extends Projectile {
         bullet.setMaxLifeTicks(lifeTicks);
         bullet.setExplosion(explosion);
         bullet.setWeaponSound(weaponSound);
-        // The round's look comes from the same weapon entry (see WeaponTextureSpec). Only a texture that is
-        // actually present in the resource pack is synced: a named-but-missing file would otherwise render as
-        // the missing-texture tile, so it falls back to the built-in round instead.
-        if (weaponTexture != null && weaponTexture.entityTexture() != null
-                && !textureExists(weaponTexture.entityTexture())) {
-            HaloOmniMotive.LOGGER.warn("Weapon `texture`: {} is not in the resource pack - using the built-in round",
-                    weaponTexture.entityTexture());
-            weaponTexture = weaponTexture.withoutEntityTexture();
-        }
+        // The round's look comes from the same weapon entry (see WeaponTextureSpec). The server deliberately
+        // does NOT check whether the texture exists: it has no client resource manager, and touching
+        // net.minecraft.client.Minecraft from common code crashes a dedicated server. The client renderer
+        // validates the resource and falls back to the built-in round instead.
         if (weaponTexture != null) {
             bullet.setLook(weaponTexture.entityTexture(), weaponTexture.textureSize(), smokeTrail);
-            // The glow only applies when the flash texture is actually present, for the same reason as above.
             if (weaponTexture.flashTexture() != null) {
-                if (textureExists(weaponTexture.flashTexture())) {
-                    bullet.setGlow(weaponTexture.flashTexture(), weaponTexture.flashSize());
-                } else {
-                    HaloOmniMotive.LOGGER.warn("Weapon `texture`: {} is not in the resource pack - no round glow",
-                            weaponTexture.flashTexture());
-                }
+                bullet.setGlow(weaponTexture.flashTexture(), weaponTexture.flashSize());
             }
         }
         level.addFreshEntity(bullet);
         return bullet;
-    }
-
-    // Whether a round texture is actually present, so a typo in a pack shows the built-in round instead of the
-    // purple/black missing-texture tile. Checked once per shot (spawning already walks the level).
-    private static boolean textureExists(ResourceLocation rl) {
-        try {
-            return Minecraft.getInstance() == null
-                    || Minecraft.getInstance().getResourceManager().getResource(rl).isPresent();
-        } catch (Exception e) {
-            return false;
-        }
     }
 
     // The `smoke trail` puffs. Puffs are laid out ALONG the distance the round covered this tick rather than
@@ -425,6 +413,19 @@ public class LargeCaliberBulletEntity extends Projectile {
     // nearest hittable entity via the vanilla entity search (excludes the owner's vehicle/riders through
     // canHitEntity), and the vehicle OBB hulls (VehicleWheelEntity.obbs) as the precise damage surface.
     // Block wins ties so rounds never pass through walls to hit something behind them.
+    //
+    // A vehicle OBB hit is an ObbHit (an EntityHitResult carrying the box index), because the armour
+    // model needs to know WHICH plate was struck: its `armor` sets the penetration multiplier and the
+    // amount the box can soak (see VehicleWheelEntity.hitObb).
+    private static final class ObbHit extends EntityHitResult {
+        private final int obbIndex;
+
+        private ObbHit(Entity entity, Vec3 location, int obbIndex) {
+            super(entity, location);
+            this.obbIndex = obbIndex;
+        }
+    }
+
     private HitResult sweptHit(Vec3 from, Vec3 to) {
         BlockHitResult block = this.level().clip(new ClipContext(from, to,
                 ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, this));
@@ -434,14 +435,15 @@ public class LargeCaliberBulletEntity extends Projectile {
 
         // Vehicle OBB hits: a straight ray vs every nearby vehicle's authored hulls. The search is
         // wider than the vanilla-box one so hulls that stick out beyond a vehicle's vanilla box are
-        // still found (a tank nose ahead of its box, for example).
+        // still found (a tank nose ahead of its box, for example). The hit carries WHICH box it was, so
+        // onHitEntity can run the armour model against that exact part.
         List<EntityHitResult> obbHits = new ArrayList<>();
         AABB wide = box.inflate(3.0);
         for (Entity e : this.level().getEntities(this, wide,
                 e -> e instanceof VehicleWheelEntity v && v.hasObbs() && this.canHitEntity(e))) {
-            Vec3 hit = ((VehicleWheelEntity) e).obbRayClip(from, to);
-            if (hit != null) {
-                obbHits.add(new EntityHitResult(e, hit));
+            VehicleWheelEntity.ObbClip clip = ((VehicleWheelEntity) e).obbRayClipIndexed(from, to);
+            if (clip != null) {
+                obbHits.add(new ObbHit(e, clip.point(), clip.index()));
             }
         }
         // A vanilla hit ON a vehicle with obbs is refined to the exact hull point; when the ray misses
@@ -508,6 +510,14 @@ public class LargeCaliberBulletEntity extends Projectile {
 
             @Override
             public float getEntityDamageAmount(Explosion explosion, Entity entity) {
+                // A VEHICLE takes the blast through its armour boxes (see VehicleWheelEntity.applyBlast):
+                // an explosion is not a kinetic penetrator, so it gets no ap-vs-av bonus and no
+                // impact-angle scaling, and whatever a plate cannot pass is NOT carried over to the hull.
+                // Applied here, so vanilla must not also hurt the vehicle - hence 0.
+                if (entity instanceof VehicleWheelEntity vehicle) {
+                    vehicle.applyBlast(at, def.damage(), source);
+                    return 0.0f;
+                }
                 return def.damage(); // flat: no distance falloff inside the blast
             }
 
@@ -524,10 +534,26 @@ public class LargeCaliberBulletEntity extends Projectile {
                 ParticleTypes.EXPLOSION, ParticleTypes.EXPLOSION_EMITTER, SoundEvents.GENERIC_EXPLODE);
     }
 
-    // Who the blast must not touch: the gunner who fired it and everyone sharing their root vehicle.
-    // Mirrors canHitEntity's owner safety (Projectile spares the owner's vehicle while the round is
-    // still aboard), so a point-blank round cannot blow up the car and crew that fired it.
+    // The round must NEVER collide with itself, the gunner who fired it, or anything sharing the FIRING
+    // VEHICLE - not just while "leftOwner" is still false. Vanilla's owner grace period ends once the
+    // round leaves the vehicle's vanilla box, which lets a round fired along the hull hit its own carrier.
+    @Override
+    protected boolean canHitEntity(Entity target) {
+        return target != this && super.canHitEntity(target) && !isFriendly(target);
+    }
+
+    // Who the round/blast must not touch: itself, the firing vehicle (snapshotted at spawn), the gunner,
+    // and every member of the firing vehicle. The snapshot keeps this true even after the gunner steps out.
     private boolean isFriendly(Entity entity) {
+        if (entity == this) {
+            return true;
+        }
+        if (this.firingVehicleId != null) {
+            Entity root = entity.getRootVehicle();
+            if (entity.getUUID().equals(this.firingVehicleId) || root.getUUID().equals(this.firingVehicleId)) {
+                return true;
+            }
+        }
         Entity owner = this.getOwner();
         if (owner == null) {
             return false;
@@ -537,12 +563,30 @@ public class LargeCaliberBulletEntity extends Projectile {
 
     @Override
     protected void onHitEntity(EntityHitResult result) {
-        super.onHitEntity(result);
         Entity target = result.getEntity();
+        if (target == this || isFriendly(target)) {
+            return; // never fuse on ourselves or on the vehicle/crew that fired this round
+        }
+        super.onHitEntity(result);
         if (!this.level().isClientSide) {
             float hitDamage = this.effectiveDamage(); // distance falloff applied at the impact point
             boolean connected = false;
-            if (hitDamage > 0.0f) {
+            // A VEHICLE hit goes through the armour model: the struck box's `armor` says how much of the
+            // damage gets through (ap vs av, plus the impact-angle band), the box soaks at most av*10 and
+            // the overflow lands on the hull. A grazing hit (>= 80 degrees from the face normal) RICOCHETS:
+            // the round glances off with no damage and no blast.
+            if (result instanceof ObbHit obbHit && target instanceof VehicleWheelEntity vehicle) {
+                DamageSource source = this.damageSources().source(
+                        HaloOmniMotive.LARGE_CALIBER_BULLET_DAMAGE, this, this.getOwner());
+                VehicleWheelEntity.ObbImpact impact = vehicle.hitObb(obbHit.obbIndex, result.getLocation(),
+                        this.getDeltaMovement(), hitDamage, source);
+                if (impact.ricochet()) {
+                    this.ricochetOff(impact, result.getLocation());
+                    return; // keep flying: no damage, no detonation
+                }
+                hitDamage = impact.damage();
+                connected = hitDamage > 0.0f;
+            } else if (hitDamage > 0.0f) {
                 // Direct = the round itself, causing = the shooter (gunner) - so kill credit and the
                 // "was shot by" death message point at the player, and VehicleWheelEntity.hurt's
                 // reliability damage reduction sees a Projectile direct entity.
@@ -570,6 +614,22 @@ public class LargeCaliberBulletEntity extends Projectile {
                     8, 0.2, 0.2, 0.2, 0.15);
         }
         this.discard();
+    }
+
+    // A grazing hit (see ArmorMath.RICOCHET_ANGLE): bounce the round off the plate instead of fusing. It
+    // keeps flying with a reflected, slowed velocity, is nudged just off the surface so it cannot re-hit
+    // the same box next tick, deals no damage and does NOT detonate. Server-only, like the damage.
+    private void ricochetOff(VehicleWheelEntity.ObbImpact impact, Vec3 point) {
+        Vec3 normal = impact.normal();
+        if (!this.level().isClientSide) {
+            Vec3 v = this.getDeltaMovement();
+            Vec3 reflected = v.subtract(normal.scale(2.0 * v.dot(normal))).scale(RICOCHET_SPEED_KEEP);
+            this.setDeltaMovement(reflected);
+            this.setPos(point.x + normal.x * RICOCHET_OFFSET, point.y + normal.y * RICOCHET_OFFSET,
+                    point.z + normal.z * RICOCHET_OFFSET);
+            ((ServerLevel) this.level()).sendParticles(ParticleTypes.CRIT,
+                    point.x, point.y, point.z, 6, 0.15, 0.15, 0.15, 0.05);
+        }
     }
 
     @Override

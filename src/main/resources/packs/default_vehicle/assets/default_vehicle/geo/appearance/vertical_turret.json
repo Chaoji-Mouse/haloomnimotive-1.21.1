@@ -1,0 +1,82 @@
+{
+	"format_version": "1.12.0",
+	"minecraft:geometry": [
+		{
+			"description": {
+				"identifier": "geometry.unknown",
+				"texture_width": 128,
+				"texture_height": 128,
+				"visible_bounds_width": 8,
+				"visible_bounds_height": 3.5,
+				"visible_bounds_offset": [0, 1.25, 0]
+			},
+			"bones": [
+				{
+					"name": "turret",
+					"pivot": [0, 1.79203, 0],
+					"cubes": [
+						{
+							"origin": [-5, 0, -1],
+							"size": [16, 2, 16],
+							"pivot": [10, 0, 0],
+							"rotation": [0, -45, 0],
+							"uv": {
+								"north": {"uv": [57, 22], "uv_size": [16, 2]},
+								"east": {"uv": [59, 24], "uv_size": [16, 2]},
+								"south": {"uv": [59, 26], "uv_size": [16, 2]},
+								"west": {"uv": [59, 28], "uv_size": [16, 2]},
+								"up": {"uv": [0, 0], "uv_size": [16, 16]},
+								"down": {"uv": [0, 32], "uv_size": [16, -16]}
+							}
+						},
+						{
+							"origin": [-3, -4, 0],
+							"size": [6, 24, 6],
+							"pivot": [2, -3, 1],
+							"rotation": [45, 0, 0],
+							"uv": {
+								"north": {"uv": [16, 0], "uv_size": [6, 24]},
+								"east": {"uv": [22, 0], "uv_size": [6, 24]},
+								"south": {"uv": [16, 24], "uv_size": [6, 24]},
+								"west": {"uv": [22, 24], "uv_size": [6, 24]},
+								"up": {"uv": [53, 24], "uv_size": [6, 6]},
+								"down": {"uv": [59, 6], "uv_size": [6, -6]}
+							}
+						},
+						{
+							"origin": [-1, 15, -14],
+							"size": [2, 7, 2],
+							"pivot": [0, 16, -13],
+							"rotation": [45, 0, 0],
+							"uv": {
+								"north": {"uv": [72, 74], "uv_size": [2, 7]},
+								"east": {"uv": [12, 75], "uv_size": [2, 7]},
+								"south": {"uv": [74, 75], "uv_size": [2, 7]},
+								"west": {"uv": [30, 76], "uv_size": [2, 7]},
+								"up": {"uv": [38, 57], "uv_size": [2, 2]},
+								"down": {"uv": [80, 84], "uv_size": [2, -2]}
+							}
+						},
+						{
+							"origin": [-4, 18, -18],
+							"size": [8, 4, 4],
+							"uv": {
+								"north": {"uv": [38, 59], "uv_size": [8, 4]},
+								"east": {"uv": [74, 71], "uv_size": [4, 4]},
+								"south": {"uv": [59, 38], "uv_size": [8, 4]},
+								"west": {"uv": [4, 75], "uv_size": [4, 4]},
+								"up": {"uv": [59, 42], "uv_size": [8, 4]},
+								"down": {"uv": [61, 58], "uv_size": [8, -4]}
+							}
+						}
+					]
+				},
+				{
+					"name": "barrel",
+					"parent": "turret",
+					"pivot": [0, 20, -16]
+				}
+			]
+		}
+	]
+}

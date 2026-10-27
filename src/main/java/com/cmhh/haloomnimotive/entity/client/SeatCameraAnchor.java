@@ -6,6 +6,7 @@ import com.cmhh.haloomnimotive.pack.model.PartAppearance;
 import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
 import com.cmhh.haloomnimotive.pack.model.SeatDef;
 import com.cmhh.haloomnimotive.pack.model.TurretView;
+import com.cmhh.haloomnimotive.pack.model.WeaponMount;
 
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
@@ -52,8 +53,8 @@ public final class SeatCameraAnchor {
         if (mount == null) {
             return null;
         }
-        float yaw = vehicle.getTurretYaw(partialTick);
-        float pitch = vehicle.getBarrelPitch(partialTick);
+        float yaw = vehicle.getTurretYaw(seat.turretIndex(), partialTick);
+        float pitch = vehicle.getBarrelPitch(seat.turretIndex(), partialTick);
         return toWorld(vehicle, mount.add(turretLocalPoint(view, yaw, pitch)));
     }
 
@@ -94,7 +95,7 @@ public final class SeatCameraAnchor {
         if (mount == null) {
             return null;
         }
-        Vec3 anchor = rotY(view.thirdPersonAnchor(), YAW_SIGN * vehicle.getTurretYaw(partialTick));
+        Vec3 anchor = rotY(view.thirdPersonAnchor(), YAW_SIGN * vehicle.getTurretYaw(seat.turretIndex(), partialTick));
         // The third-person anchor is recomputed every RENDER frame, so interpolate the vehicle pose
         // with the frame partial tick - otherwise a moving vehicle steps the anchor once per tick and
         // the camera visibly shudders (the first-person anchor moves the avatar per-tick instead and
@@ -112,30 +113,46 @@ public final class SeatCameraAnchor {
         return view == null ? -1.0 : view.thirdPersonDistance();
     }
 
+    // True when the turret the rider mans declares a stabilised sight (`view.stabilizer`). The camera
+    // code uses this to skip the chassis tilt / driver speed-follow effects, and the server uses the same
+    // field to cancel hull yaw before slewing the turret.
+    public static boolean isStabilized(VehicleWheelEntity vehicle, Entity rider) {
+        SeatDef seat = vehicle.seatDefOf(rider);
+        if (seat == null || seat.turretIndex() < 0) {
+            return false;
+        }
+        TurretView view = turretView(vehicle, seat.turretIndex());
+        return view != null && view.stabilizer();
+    }
+
     // --- helpers ---
 
-    // The equipped weapon part bound to the given turret slot (turretIndex), or null.
-    // Public for the gunner crosshair (it needs the part's crosshair/muzzle/weapon, not just its view).
-    public static PartAppearance weaponPartFor(VehicleWheelEntity vehicle, int slotIndex) {
+    // The resolved weapon station for a turret slot (chassis slot + mount + weapon), or null.
+    // This is the single lookup the runtime should use for EFFECTIVE view/muzzle/crosshair data:
+    // each field is already merged child-first by PackManager.resolve.
+    public static WeaponMount weaponMountFor(VehicleWheelEntity vehicle, int slotIndex) {
         ResolvedVehicle resolved = vehicle.getResolvedVehicle();
-        if (resolved == null) {
+        return resolved == null ? null : resolved.weaponMountForSlot(slotIndex);
+    }
+
+    // The part whose gun-facing data a turret slot should use (the child weapon when present, else the
+    // mount itself for legacy parts). Public for consumers that only need the part (e.g. its model).
+    public static PartAppearance weaponPartFor(VehicleWheelEntity vehicle, int slotIndex) {
+        WeaponMount mount = weaponMountFor(vehicle, slotIndex);
+        if (mount == null || mount.weapons().isEmpty()) {
             return null;
         }
-        for (PartAppearance part : resolved.equippedParts().values()) {
-            if (part.tag() == null || part.weapons().isEmpty()) {
-                continue;
-            }
-            AttachmentDef def = resolved.base().attachments().get(part.tag());
-            if (def != null && def.index() == slotIndex) {
-                return part;
-            }
-        }
-        return null;
+        int selected = vehicle.selectedWeaponIndex(slotIndex, mount.weapons().size());
+        return mount.entry(selected).part();
     }
 
     private static TurretView turretView(VehicleWheelEntity vehicle, int slotIndex) {
-        PartAppearance part = weaponPartFor(vehicle, slotIndex);
-        return part == null ? null : part.view();
+        WeaponMount mount = weaponMountFor(vehicle, slotIndex);
+        if (mount == null || mount.weapons().isEmpty()) {
+            return mount == null ? null : mount.view();
+        }
+        int selected = vehicle.selectedWeaponIndex(slotIndex, mount.weapons().size());
+        return mount.entry(selected).view();
     }
 
     // World muzzle (barrel-tip) point for a weapon slot, computed in the TURRET's own frame: the chassis
@@ -151,23 +168,26 @@ public final class SeatCameraAnchor {
         if (mount == null) {
             return null;
         }
-        float yaw = vehicle.getTurretYaw(partialTick);
-        float pitch = vehicle.getBarrelPitch(partialTick);
+        float yaw = vehicle.getTurretYaw(slotIndex, partialTick);
+        float pitch = vehicle.getBarrelPitch(slotIndex, partialTick);
         Vec3 local = mount.add(turretLocalPoint(muzzleRig, yaw, pitch));
         return toWorldInterp(vehicle, local, partialTick);
     }
 
     // The turret's ACTUAL world aim direction - where the barrel points right now - built from the synced
-    // turret yaw (degrees relative to the chassis, so the world yaw is the vehicle's yaw plus it) and the
-    // synced barrel pitch (MC xRot). This trails the gunner's request by the part's traverse speed and
-    // stops at its arc/elevation limits, and it is what the rounds follow (VehicleWheelEntity fires at the
-    // point this ray hits) and what the projected crosshair predicts.
-    public static Vec3 turretAimDirection(VehicleWheelEntity vehicle, float partialTick) {
-        float yaw = Mth.rotLerp(partialTick, vehicle.yRotO, vehicle.getYRot()) + vehicle.getTurretYaw(partialTick);
-        float pitch = vehicle.getBarrelPitch(partialTick);
-        double y = Math.toRadians(yaw);
+    // turret yaw (degrees relative to the chassis) and barrel pitch, then transformed through the chassis's
+    // rendered pitch/roll. The hull tilt must be included: the turret is mounted on the hull, so the same
+    // chassis-local pitch points up/down a slope in world space. This is what rounds follow and what the
+    // projected crosshair predicts.
+    public static Vec3 turretAimDirection(VehicleWheelEntity vehicle, int slotIndex, float partialTick) {
+        float turretYaw = vehicle.getTurretYaw(slotIndex, partialTick);
+        float pitch = vehicle.getBarrelPitch(slotIndex, partialTick);
+        double y = Math.toRadians(turretYaw);
         double p = Math.toRadians(pitch);
-        return new Vec3(-Math.sin(y) * Math.cos(p), -Math.sin(p), Math.cos(y) * Math.cos(p));
+        Vec3 local = new Vec3(-Math.sin(y) * Math.cos(p), -Math.sin(p), Math.cos(y) * Math.cos(p));
+        Vec3 tilted = vehicle.tiltVehicleLocal(local, partialTick);
+        float worldYaw = Mth.rotLerp(partialTick, vehicle.yRotO, vehicle.getYRot());
+        return tilted.yRot(-worldYaw * (float) (Math.PI / 180.0));
     }
 
     // The chassis mount bone pivot (the turret's origin in vehicle-local blocks) for a weapon slot.
@@ -178,7 +198,8 @@ public final class SeatCameraAnchor {
 
     private static Vec3 mountLocal(VehicleWheelEntity vehicle, int slotIndex) {
         ResolvedVehicle resolved = vehicle.getResolvedVehicle();
-        PartAppearance part = weaponPartFor(vehicle, slotIndex);
+        WeaponMount mount = resolved == null ? null : resolved.weaponMountForSlot(slotIndex);
+        PartAppearance part = mount == null ? null : mount.mount();
         if (resolved == null || part == null || part.tag() == null) {
             return null;
         }
@@ -186,7 +207,9 @@ public final class SeatCameraAnchor {
         if (def == null || def.bone() == null) {
             return null;
         }
-        String key = vehicle.getModelLocation() + "/" + def.bone();
+        double modelScale = resolved.base().modelScale() > 0.0
+                ? resolved.base().modelScale() : UNIT_SCALE;
+        String key = vehicle.getModelLocation() + "/" + def.bone() + "/" + modelScale;
         Vec3 cached = MOUNT_PIVOT_CACHE.get(key);
         if (cached != null) {
             return cached;
@@ -195,14 +218,14 @@ public final class SeatCameraAnchor {
         if (base == null) {
             return null;
         }
-        GeoBone mount = findInBaked(base, def.bone());
-        if (mount == null) {
+        GeoBone mountBone = findInBaked(base, def.bone());
+        if (mountBone == null) {
             return null;
         }
         // The renderer draws the model rotated by (180 - yaw) while seat/vehicle-local coordinates use
         // -yaw, so model X/Z are sign-flipped in the vehicle frame (only the y axis matches). Without
         // the flip the mount (and the whole turret camera rig) would sit ~2x the pivot offset forward.
-        Vec3 pivot = new Vec3(-mount.getPivotX(), mount.getPivotY(), -mount.getPivotZ()).scale(UNIT_SCALE);
+        Vec3 pivot = new Vec3(-mountBone.getPivotX(), mountBone.getPivotY(), -mountBone.getPivotZ()).scale(modelScale);
         MOUNT_PIVOT_CACHE.put(key, pivot);
         return pivot;
     }
@@ -243,9 +266,11 @@ public final class SeatCameraAnchor {
         return new Vec3(v.x, v.y * c - v.z * s, v.y * s + v.z * c);
     }
 
-    // Vehicle-local -> world: rotate by the vehicle yaw (existing seat-offset convention) + position.
+    // Vehicle-local -> world: apply the chassis's visual pitch/roll FIRST (the rig is rigidly attached
+    // to the body), then the vehicle yaw + position (existing seat-offset convention).
     private static Vec3 toWorld(VehicleWheelEntity vehicle, Vec3 local) {
-        Vec3 rotated = local.yRot((float) Math.toRadians(-vehicle.getYRot()));
+        Vec3 tilted = vehicle.tiltVehicleLocal(local, 1.0f);
+        Vec3 rotated = tilted.yRot((float) Math.toRadians(-vehicle.getYRot()));
         return rotated.add(vehicle.getX(), vehicle.getY(), vehicle.getZ());
     }
 
@@ -257,7 +282,8 @@ public final class SeatCameraAnchor {
         double py = Mth.lerp(partialTick, vehicle.yo, vehicle.getY());
         double pz = Mth.lerp(partialTick, vehicle.zo, vehicle.getZ());
         float yaw = Mth.rotLerp(partialTick, vehicle.yRotO, vehicle.getYRot());
-        Vec3 rotated = local.yRot((float) Math.toRadians(-yaw));
+        Vec3 rotated = vehicle.tiltVehicleLocal(local, partialTick)
+                .yRot((float) Math.toRadians(-yaw));
         return rotated.add(px, py, pz);
     }
 }

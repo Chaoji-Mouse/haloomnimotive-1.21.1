@@ -1,6 +1,7 @@
 {
   "id": "heavy_rear_bumper",
   "tag": "rear bumper",
+  "icon":"default_vehicle:textures/hud/stable.png",
   "mass": 30,
   "health": 50,
   "reliability": 0.15,

@@ -1,8 +1,10 @@
 package com.cmhh.haloomnimotive.pack.model;
 
 import com.cmhh.haloomnimotive.pack.PackManager;
+import com.google.gson.JsonObject;
 
 import java.util.List;
+import java.util.Map;
 
 import javax.annotation.Nullable;
 
@@ -41,12 +43,22 @@ public record PartAppearance(
         @Nullable ResourceLocation model,
         @Nullable ResourceLocation texture,
         @Nullable ResourceLocation animation,
+        // Optional design-desk icon: shown on this part's card and, when selected, in the desk's
+        // top-right "selected modifications" strip. 118x66 transparent images work best for cards;
+        // the strip scales whatever it gets to 18px high. Null = no icon.
+        @Nullable ResourceLocation icon,
         List<String> bones,
         List<String> mirrorBones,
         @Nullable String tag,
         double mass,
         double health,
         double reliability,
+        // `armor`: this part's protection PER FACE, in AV (1 AV = 50 mm, see ArmorSet / ArmorMath). It
+        // sets both the damage multiplier for hits on the matching face of this part's OBBs (ap vs av)
+        // and the maximum a single hit may take out of the part (`av * 10`); the overflow goes to the
+        // hull. A missing block (or all-zero faces) = unarmoured: the part absorbs nothing, so hits on it
+        // go straight to the hull. Never null.
+        ArmorSet armor,
         // The `sound` block: this engine's audio (loop folder + master gain + per-layer rev knots). Null
         // when the part authors no audio - then it simply makes no engine noise. See EngineSoundSpec and
         // docs/engine-sound.md.
@@ -91,11 +103,20 @@ public record PartAppearance(
         // against any forced-induction part). Distinct from the CHASSIS catalog's `incompatible`, which
         // is a rule about a SLOT rather than about a part. Empty = declares nothing.
         List<String> incompatible,
+        // The CHILD attachment catalog this part offers while mounted: tag -> slot definition (e.g. a
+        // turret mount's "medium weapon" slot, bound to a bone in this part's own model). Never null;
+        // empty = this part is a leaf. PackManager.resolve walks this tree child-first, so a weapon
+        // mounted here contributes its own data (weapons/view/muzzle/traverse) and inherits whatever
+        // it leaves unset from the mount/chassis layers (see WeaponMount).
+        Map<String, AttachmentDef> attachments,
         // This PART's own OBBs (entity collision + damage detection, see ObbDef). HIGHEST priority:
         // when non-empty they replace the slot-level OBBs the chassis catalog declared for this tag
         // (e.g. a turret's own hull beats the chassis's generic turret box). Empty = fall back to the
         // slot's obbs, or to nothing.
-        List<ObbDef> obbs) {
+        List<ObbDef> obbs,
+        // Raw `view` object, kept so a child part can inherit the parent's view FIELD BY FIELD (position
+        // from the mount, zoom/cover from the child, ...). Null = this part authored no view.
+        @Nullable JsonObject viewJson) {
 
     // Localized display name: resolved from the pack's per-part localization file
     // (<pack>/assets/<ns>/lang/part/<id>.json, {langCode: name}) for the current game language.

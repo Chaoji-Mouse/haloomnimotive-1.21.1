@@ -5,15 +5,20 @@ import java.util.Map;
 
 import javax.annotation.Nullable;
 
-// The resolved render binding for one EQUIPPED attachment on a specific chassis: which base-model
-// bones the part model renders on, which of those mirror, the wheel 6-bone steering map (for wheel
-// parts), and the visibility/cover/hide flags. Built in PackManager.resolve from the chassis's
-// AttachmentDef (falling back to the part's own bones when the chassis catalog has no bone for the
-// part's tag).
+import net.minecraft.world.phys.Vec3;
+
+// The resolved render binding for one EQUIPPED attachment on a specific chassis: which bones the part
+// model renders on, which of those mirror, the wheel 6-slot steering map (for wheel parts; each slot is
+// a list because a TRACK binds many bones per side), and the visibility/cover/hide flags. Built in
+// PackManager.resolve from the owning catalog's AttachmentDef.
+//
+// A hierarchy binding (parentKey != null) is a CHILD part: its `bones` name bones in the PARENT
+// PART's model, not in the base model, and the render layer draws it nested under that parent part
+// (a turret's weapon on the turret model's "barrel" bone). Top-level bindings keep parentKey == null.
 public record AttachmentBinding(
         List<String> bones,
         List<String> mirrorBones,
-        @Nullable Map<String, String> wheelBones,
+        @Nullable Map<String, List<String>> wheelBones,
         boolean visibility,
         // Base-model bones this slot shows as part of the base model (the cover/stub the part bolts onto).
         // Never null; empty = covers nothing. A covered bone is shown WITH ITS WHOLE SUBTREE - see the
@@ -21,5 +26,16 @@ public record AttachmentBinding(
         List<String> appearanceCover,
         // Base-model bones this slot HIDES while the part is mounted (and their descendants). Never null;
         // empty = hides nothing. Outranks appearanceCover and the chassis `default appearance`.
-        List<String> appearanceHide) {
+        List<String> appearanceHide,
+        // Key of the parent part in ResolvedVehicle.equippedParts, or null for a chassis-level part.
+        @Nullable String parentKey,
+        // Wheel slots: blocks each wheel bone may travel up/down for terrain adaptation (0 = rigid).
+        double terrainAdaptation,
+        // CHILD parts only: vehicle-local offset from the parent part's mount point (its own binding
+        // pivot, where the render layer already is when it draws children) to the bone this child binds.
+        // Normally null, because the bone lives in the parent part's own model and the render layer reads
+        // its pivot there. It is set when the parent model has NO such bone and the slot names a CHASSIS
+        // bone instead (a `cover.attachments` slot like the m808's `turret2_weapon`), so a part with a
+        // model still lands on the right bone.
+        @Nullable Vec3 chassisBoneOffset) {
 }

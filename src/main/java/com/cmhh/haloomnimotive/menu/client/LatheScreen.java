@@ -40,6 +40,14 @@ public class LatheScreen extends AbstractContainerScreen<LatheMenu> {
     private static final int INFO_X0 = 6, INFO_Y0 = 6, INFO_X1 = 131, INFO_Y1 = 79;
     private static final int BTN_X0 = 135, BTN_Y0 = 66, BTN_X1 = 166, BTN_Y1 = 80;
 
+    // The blueprint is the only input that changes the info panel/materials. Rebuilding it every frame
+    // used to run PackManager.resolve() (including the Powertrain power-peak scan) at 60+ FPS, which was
+    // both a frame-time problem and a log flood (resolve() used to log at INFO).
+    private ItemStack cachedBlueprint = ItemStack.EMPTY;
+    private List<Component> cachedInfoLines = List.of();
+    private List<Material> cachedMaterials = List.of();
+    private int cachedMatsStart;
+
     public LatheScreen(LatheMenu menu, Inventory playerInventory, Component title) {
         super(menu, playerInventory, title);
         this.imageWidth = BG_W;
@@ -48,6 +56,7 @@ public class LatheScreen extends AbstractContainerScreen<LatheMenu> {
 
     @Override
     protected void renderBg(GuiGraphics gg, float partialTick, int mouseX, int mouseY) {
+        refreshDesignCache();
         gg.blit(BACKGROUND, this.leftPos, this.topPos, 0, 0, BG_W, BG_H, BG_W, BG_H);
         drawInfo(gg);
         drawButton(gg);
@@ -60,8 +69,15 @@ public class LatheScreen extends AbstractContainerScreen<LatheMenu> {
 
     // --- Info area: the blueprint's design (auto-wrapped) ---
 
-    private void drawInfo(GuiGraphics gg) {
+    private void refreshDesignCache() {
         ItemStack blueprint = this.menu.getBlueprintStack();
+        if (ItemStack.matches(blueprint, this.cachedBlueprint)) {
+            return;
+        }
+        this.cachedBlueprint = blueprint.copy();
+        this.cachedInfoLines = List.of();
+        this.cachedMaterials = List.of();
+        this.cachedMatsStart = 0;
         if (!BlueprintItem.isWritten(blueprint)) {
             return;
         }
@@ -74,22 +90,26 @@ public class LatheScreen extends AbstractContainerScreen<LatheMenu> {
                 : Component.literal(BlueprintItem.getVehicleId(blueprint));
         lines.addAll(wrap(Component.translatable("haloomnimotive.lathe.chassis").getString() + " " + chassis.getString(), maxWidth));
 
+        String separator = Component.translatable("haloomnimotive.list_separator").getString();
         StringBuilder mods = new StringBuilder(Component.translatable("haloomnimotive.lathe.mods").getString()).append(" ");
         boolean first = true;
         for (Map.Entry<String, String> e : BlueprintItem.getParts(blueprint).entrySet()) {
             if (!first) {
-                mods.append(", "); // English comma between items
+                mods.append(separator);
             }
             first = false;
             mods.append(partName(e.getKey(), e.getValue()).getString());
         }
         lines.addAll(wrap(mods.toString(), maxWidth));
 
-        StringBuilder mats = new StringBuilder(Component.translatable("haloomnimotive.lathe.materials").getString()).append("：");
+        this.cachedMaterials = PackManager.designMaterials(BlueprintItem.getVehicleId(blueprint),
+                BlueprintItem.getParts(blueprint));
+        StringBuilder mats = new StringBuilder(Component.translatable("haloomnimotive.lathe.materials").getString())
+                .append(Component.translatable("haloomnimotive.colon").getString());
         first = true;
-        for (Material m : PackManager.designMaterials(BlueprintItem.getVehicleId(blueprint), BlueprintItem.getParts(blueprint))) {
+        for (Material m : this.cachedMaterials) {
             if (!first) {
-                mats.append(", "); // English comma between items
+                mats.append(separator);
             }
             first = false;
             mats.append(new ItemStack(m.item()).getHoverName().getString()).append("×").append(m.count());
@@ -97,20 +117,26 @@ public class LatheScreen extends AbstractContainerScreen<LatheMenu> {
         lines.addAll(wrap(mats.toString(), maxWidth));
         // Materials section starts at the first line that begins with the materials label.
         String matsLabel = Component.translatable("haloomnimotive.lathe.materials").getString();
-        int matsStart = 0;
+        this.cachedMatsStart = 0;
         for (int i = 0; i < lines.size(); i++) {
             if (lines.get(i).getString().startsWith(matsLabel)) {
-                matsStart = i;
+                this.cachedMatsStart = i;
                 break;
             }
         }
+        this.cachedInfoLines = List.copyOf(lines);
+    }
 
+    private void drawInfo(GuiGraphics gg) {
+        if (this.cachedInfoLines.isEmpty()) {
+            return;
+        }
         // Draw the wrapped lines, clipped to the info area. Materials lines are yellow.
         gg.enableScissor(this.leftPos + INFO_X0, this.topPos + INFO_Y0, this.leftPos + INFO_X1, this.topPos + INFO_Y1);
         int y = this.topPos + INFO_Y0 + 2;
-        for (int i = 0; i < lines.size(); i++) {
-            int color = i >= matsStart ? 0xFFFFFF55 : 0xFFFFFFFF;
-            gg.drawString(this.font, lines.get(i), this.leftPos + INFO_X0 + 2, y, color);
+        for (int i = 0; i < this.cachedInfoLines.size(); i++) {
+            int color = i >= this.cachedMatsStart ? 0xFFFFFF55 : 0xFFFFFFFF;
+            gg.drawString(this.font, this.cachedInfoLines.get(i), this.leftPos + INFO_X0 + 2, y, color);
             y += 9;
         }
         gg.disableScissor();
@@ -141,33 +167,45 @@ public class LatheScreen extends AbstractContainerScreen<LatheMenu> {
 
     // --- Create button ---
 
-    private boolean createEnabled() {
+    // Why the create button is unavailable, or null when it can be pressed. This distinguishes the three
+    // real reasons instead of always saying "insufficient materials".
+    private Component createHint() {
+        refreshDesignCache();
         Player player = Minecraft.getInstance().player;
         if (player == null) {
-            return false;
+            return Component.translatable("haloomnimotive.lathe.need_player");
         }
         ItemStack blueprint = this.menu.getBlueprintStack();
         ItemStack key = this.menu.getCarkeyStack();
-        if (!BlueprintItem.isWritten(blueprint)
-                || !key.is(HaloOmniMotive.CAR_KEY.get()) || CarKeyItem.isBound(key)) {
-            return false;
+        if (!BlueprintItem.isWritten(blueprint)) {
+            return Component.translatable("haloomnimotive.lathe.need_blueprint");
+        }
+        if (!key.is(HaloOmniMotive.CAR_KEY.get()) || CarKeyItem.isBound(key)) {
+            return Component.translatable("haloomnimotive.lathe.need_key");
         }
         if (player.getAbilities().instabuild) {
-            return true; // creative mode: materials are not required/consumed
+            return null; // creative mode: materials are not required/consumed
         }
-        Map<String, String> parts = BlueprintItem.getParts(blueprint);
-        for (Material m : PackManager.designMaterials(BlueprintItem.getVehicleId(blueprint), parts)) {
+        for (Material m : this.cachedMaterials) {
             int have = 0;
-            for (ItemStack s : player.getInventory().items) {
+            // Count the whole inventory (main + offhand + armour), exactly like the server-side
+            // CreateVehiclePayload check; counting only main-inventory slots made the client reject a
+            // design whose materials were in the offhand.
+            for (int i = 0; i < player.getInventory().getContainerSize(); i++) {
+                ItemStack s = player.getInventory().getItem(i);
                 if (s.is(m.item())) {
                     have += s.getCount();
                 }
             }
             if (have < m.count()) {
-                return false;
+                return Component.translatable("haloomnimotive.lathe.need_materials");
             }
         }
-        return true;
+        return null;
+    }
+
+    private boolean createEnabled() {
+        return createHint() == null;
     }
 
     private void drawButton(GuiGraphics gg) {
@@ -198,8 +236,11 @@ public class LatheScreen extends AbstractContainerScreen<LatheMenu> {
         // Tooltip when hovering the disabled create button (missing a valid blueprint/key or materials).
         boolean hovering = mouseX >= this.leftPos + BTN_X0 && mouseX < this.leftPos + BTN_X1
                 && mouseY >= this.topPos + BTN_Y0 && mouseY < this.topPos + BTN_Y1;
-        if (hovering && !createEnabled()) {
-            gg.renderTooltip(this.font, Component.translatable("haloomnimotive.lathe.need_materials"), mouseX, mouseY);
+        if (hovering) {
+            Component hint = createHint();
+            if (hint != null) {
+                gg.renderTooltip(this.font, hint, mouseX, mouseY);
+            }
         }
     }
 

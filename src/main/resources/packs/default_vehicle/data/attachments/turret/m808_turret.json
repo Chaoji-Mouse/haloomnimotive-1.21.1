@@ -1,0 +1,39 @@
+{
+  "id": "m808_turret",
+  "tag": "heavy turret",
+  "model": "default_vehicle:geo/appearance/m808_turret.json",
+  "texture": "default_vehicle:textures/appearance/m808.png",
+  "animation": "default_vehicle:animations/m808_turret.animation.json",
+  "icon":"default_vehicle:textures/hud/wheel.png",
+  "mass": 15000,
+  "health": 50,
+  "reliability": -0.05,
+  "yawspeed":40,
+  "pitchspeed":20,
+  "yawlimits":[-180,180],
+  "pitchlimits":[-15,60],
+  "armor":{
+    "front": 10,
+    "rear": 6,
+    "left": 6,
+    "right": 6,
+    "top": 6,
+    "bottom": 6
+  },
+  "obb":[
+    {"position":[0,0.5,0],"size":[2,1.5,3]}
+  ],
+  "attachments":{
+    "heavy weapon":{
+      "bone":"barrel",
+      "visibility":true,
+      "nonessential":true
+    }
+  },
+  "recipe":[
+    "minecraft:iron_ingot 27",
+    "minecraft:slime_ball 6",
+    "minecraft:leather 1",
+    "minecraft:redstone 32"
+  ]
+}

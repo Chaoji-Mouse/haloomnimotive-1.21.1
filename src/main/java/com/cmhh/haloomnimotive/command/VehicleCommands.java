@@ -32,6 +32,9 @@ public final class VehicleCommands {
     public static void register(RegisterCommandsEvent event) {
         event.getDispatcher().register(
                 Commands.literal("haloomi")
+                        // Debug/test commands: keep them OP-only. Without this, the literal's default
+                        // requirement is "everyone", so any survival player could spawn a free vehicle.
+                        .requires(source -> source.hasPermission(2))
                         .then(Commands.literal("test")
                                 .executes(ctx -> spawnTest(ctx, "carengine_v8", "", ""))
                                 .then(Commands.argument("engine", StringArgumentType.word())
@@ -43,6 +46,25 @@ public final class VehicleCommands {
                                                         StringArgumentType.getString(ctx, "transmission"), ""))
                                                 .then(Commands.argument("turbo", StringArgumentType.word())
                                                         .executes(ctx -> spawnTest(ctx,
+                                                                StringArgumentType.getString(ctx, "engine"),
+                                                                StringArgumentType.getString(ctx, "transmission"),
+                                                                StringArgumentType.getString(ctx, "turbo")))))))
+                        // /haloomi track [engine] [transmission] [turbo] - spawn the m808 tracked test rig
+                        // (vehicle_track physics: differential steering + dual-flow transmission). The
+                        // m808's track is a placeholder, so this equips the shipped `track_std` plus the
+                        // heavy gearbox and the heavy diesel V12 by default - the stock car gearboxes are
+                        // far too tall for a 65 t hull (see docs/grade.md §5.1).
+                        .then(Commands.literal("track")
+                                .executes(ctx -> spawnTrack(ctx, "heavy_dieselengine_v12", "trans_heavy", ""))
+                                .then(Commands.argument("engine", StringArgumentType.word())
+                                        .executes(ctx -> spawnTrack(ctx,
+                                                StringArgumentType.getString(ctx, "engine"), "trans_heavy", ""))
+                                        .then(Commands.argument("transmission", StringArgumentType.word())
+                                                .executes(ctx -> spawnTrack(ctx,
+                                                        StringArgumentType.getString(ctx, "engine"),
+                                                        StringArgumentType.getString(ctx, "transmission"), ""))
+                                                .then(Commands.argument("turbo", StringArgumentType.word())
+                                                        .executes(ctx -> spawnTrack(ctx,
                                                                 StringArgumentType.getString(ctx, "engine"),
                                                                 StringArgumentType.getString(ctx, "transmission"),
                                                                 StringArgumentType.getString(ctx, "turbo")))))))
@@ -74,7 +96,8 @@ public final class VehicleCommands {
         parts.put("engine", engine);
         parts.put("suspension", "balanced_suspension");
         parts.put("other", "balanced_electronic_devices");
-        parts.put("turret", "m41hmg");
+        parts.put("turret", "vertical_turret");
+        parts.put("weapon", "m41hmg");
         if (!transmission.isEmpty()) {
             parts.put("transmission", transmission);
         }
@@ -91,6 +114,36 @@ public final class VehicleCommands {
         vehicle.moveTo(pos.x, pos.y, pos.z, player.getYRot(), 0.0f);
         player.serverLevel().addFreshEntity(vehicle);
         player.sendSystemMessage(Component.literal("Spawned m12 vehicle_wheel [engine=" + engine
+                + ", transmission=" + (transmission.isEmpty() ? "none" : transmission)
+                + ", turbo=" + (turbo.isEmpty() ? "none" : turbo) + "]"));
+        return 1;
+    }
+
+    // Spawn the m808 tracked test rig. Only the tags the chassis actually offers are equipped: the
+    // placeholder `track` slot, a car engine (the m808 slot is "car engine") and a stock `transmission`.
+    // An empty transmission is allowed for the no-drivetrain fallback.
+    private static int spawnTrack(CommandContext<CommandSourceStack> ctx, String engine, String transmission,
+            String turbo) throws CommandSyntaxException {
+        ServerPlayer player = ctx.getSource().getPlayerOrException();
+        VehicleWheelEntity vehicle = new VehicleWheelEntity(
+                HaloOmniMotive.VEHICLE_WHEEL.get(), player.serverLevel());
+        vehicle.setVehicleId("m808");
+        Map<String, String> parts = new LinkedHashMap<>();
+        parts.put("track", "track_std");
+        parts.put("engine", engine);
+        if (!transmission.isEmpty()) {
+            parts.put("transmission", transmission);
+        }
+        if (!turbo.isEmpty()) {
+            parts.put("turbocharger", turbo);
+        }
+        vehicle.setParts(parts);
+        Vec3 pos = player.position()
+                .add(player.getLookAngle().scale(6.0)) // a Scorpion is long: spawn it further ahead
+                .add(0.0, 0.5, 0.0);
+        vehicle.moveTo(pos.x, pos.y, pos.z, player.getYRot(), 0.0f);
+        player.serverLevel().addFreshEntity(vehicle);
+        player.sendSystemMessage(Component.literal("Spawned m808 vehicle_track [engine=" + engine
                 + ", transmission=" + (transmission.isEmpty() ? "none" : transmission)
                 + ", turbo=" + (turbo.isEmpty() ? "none" : turbo) + "]"));
         return 1;

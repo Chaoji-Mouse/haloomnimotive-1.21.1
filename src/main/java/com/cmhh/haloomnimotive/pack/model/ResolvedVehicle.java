@@ -59,5 +59,20 @@ public record ResolvedVehicle(
         List<String> hiddenBones,
         // The chassis's one-shot audio (fall / crash / hurt / skid / brake). Never null; EMPTY means those
         // events are silent (see ChassisSoundSpec). The client's vehicle sound system plays from this.
-        ChassisSoundSpec sound) {
+        ChassisSoundSpec sound,
+        // Resolved weapon stations, chassis -> mount -> weapon (see WeaponMount). Never null: a vehicle
+        // with no gun simply has an empty list. Every weapon-facing runtime consumer (firing, traverse,
+        // gunner camera, projected crosshair, heat HUD) reads this instead of re-deriving the hierarchy
+        // from equippedParts/tags itself.
+        List<WeaponMount> weaponMounts) {
+
+    @Nullable
+    public WeaponMount weaponMountForSlot(int slotIndex) {
+        for (WeaponMount mount : this.weaponMounts) {
+            if (mount.slotIndex() == slotIndex) {
+                return mount;
+            }
+        }
+        return null;
+    }
 }

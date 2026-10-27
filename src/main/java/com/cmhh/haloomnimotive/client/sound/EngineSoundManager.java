@@ -1,10 +1,13 @@
 package com.cmhh.haloomnimotive.client.sound;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import com.cmhh.haloomnimotive.HaloOmniMotive;
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
@@ -88,6 +91,18 @@ public final class EngineSoundManager {
     private static final float GAIN_RISE_PER_TICK = 0.05F;
     private static final float GAIN_FALL_PER_TICK = 0.10F;
 
+    // --- Concurrent engine budget -------------------------------------------------------------------
+    // Every engine voice is a separate looping OpenAL source. A V8 resolves ~20 voices and a V12 ~52, so
+    // an unbounded set of nearby vehicles exhausts the sound engine's channels and silences other effects.
+    // Keep only the nearest vehicles that fit in a total voice budget; farther/extra engines are stopped.
+    // This is deliberately a coarse budget: packs are free to ship dense layer sets, but the client only
+    // pays for a bounded number of them at once.
+    private static final double MAX_ENGINE_DISTANCE = 40.0;
+    private static final int MAX_ACTIVE_ENGINE_VOICES = 80;
+
+    private record EngineCandidate(int id, VehicleWheelEntity vehicle, double distance) {
+    }
+
     // Easing of the engine speed the MIX reads.
     //
     // The sound must NOT follow raw RPM: a gear change moves it in a single tick (an upshift at the shift
@@ -148,7 +163,7 @@ public final class EngineSoundManager {
     // One-off diagnostics for the engine audio. Logs, once per vehicle per mount, what the pack actually
     // resolved to and which events fired - enough to tell "the file was not found" from "the mix is wrong"
     // without guessing. Turn off once the audio is behaving.
-    private static final boolean DEBUG_ENGINE_SOUND = true;
+    private static final boolean DEBUG_ENGINE_SOUND = false;
     private static final Map<Integer, Boolean> DIAGNOSED = new HashMap<>();
 
     // Gain of the ignition one-shot played when a player takes the driver's seat. A start-up is a prominent,
@@ -289,30 +304,59 @@ public final class EngineSoundManager {
             lastSoundManager = sound;
         }
 
-        // Every candidate vehicle: alive, drivetrain resolvable, engine authors a sound directory. Distance
-        // is handled by the fade below rather than by this filter, so a vehicle driving out of earshot fades
-        // instead of being cut off at the radius.
-        Map<Integer, VehicleWheelEntity> candidates = new HashMap<>();
+        // Every candidate vehicle: alive, drivetrain resolvable, engine authors a sound directory. Then
+        // select the nearest few that fit the voice budget; an unbounded set of engine mixes would exhaust
+        // OpenAL channels (and CPU) long before the fade distance matters.
+        List<EngineCandidate> candidates = new ArrayList<>();
         for (Entity entity : level.entitiesForRendering()) {
             if (entity instanceof VehicleWheelEntity vehicle
                     && vehicle.hasDrivetrain()
                     && vehicle.getEngineSound() != null) {
-                candidates.put(vehicle.getId(), vehicle);
+                double distance = distanceToCamera(vehicle);
+                if (distance <= MAX_ENGINE_DISTANCE) {
+                    candidates.add(new EngineCandidate(vehicle.getId(), vehicle, distance));
+                }
+            }
+        }
+        candidates.sort(Comparator.comparingDouble(EngineCandidate::distance));
+
+        Set<Integer> selected = new HashSet<>();
+        int usedVoices = 0;
+        for (EngineCandidate candidate : candidates) {
+            Active existing = ACTIVE.get(candidate.id());
+            EngineSoundSpec resolved = existing != null ? existing.spec
+                    : resolve(candidate.vehicle().getEngineSound());
+            int voices = resolved.layers().size();
+            if (voices <= 0) {
+                continue;
+            }
+            // Always keep the nearest engine; for the rest, stop once the budget would be exceeded.
+            if (!selected.isEmpty() && usedVoices + voices > MAX_ACTIVE_ENGINE_VOICES) {
+                continue;
+            }
+            selected.add(candidate.id());
+            usedVoices += voices;
+            if (usedVoices >= MAX_ACTIVE_ENGINE_VOICES) {
+                break;
             }
         }
 
-        // Retire vehicles that vanished or lost their engine outright.
+        // Retire vehicles that vanished, lost their engine, or fell outside the budget/radius. A budget
+        // eviction is immediate: the alternative (leaving a full mix running to fade it out) is exactly the
+        // channel exhaustion this budget exists to prevent.
         Iterator<Map.Entry<Integer, Active>> it = ACTIVE.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<Integer, Active> entry = it.next();
-            if (!candidates.containsKey(entry.getKey())) {
+            if (!selected.contains(entry.getKey())) {
                 stop(entry.getValue());
                 it.remove();
             }
         }
 
-        for (Map.Entry<Integer, VehicleWheelEntity> entry : candidates.entrySet()) {
-            updateVehicle(sound, entry.getKey(), entry.getValue());
+        for (EngineCandidate candidate : candidates) {
+            if (selected.contains(candidate.id())) {
+                updateVehicle(sound, candidate.id(), candidate.vehicle());
+            }
         }
     }
 

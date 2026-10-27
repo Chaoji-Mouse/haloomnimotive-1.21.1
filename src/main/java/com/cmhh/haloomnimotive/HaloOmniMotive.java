@@ -22,7 +22,10 @@ import com.cmhh.haloomnimotive.network.DismountVehiclePayload;
 import com.cmhh.haloomnimotive.network.GenerateBlueprintPayload;
 import com.cmhh.haloomnimotive.network.GunnerAimPayload;
 import com.cmhh.haloomnimotive.network.SwitchSeatPayload;
+import com.cmhh.haloomnimotive.network.SwitchWeaponPayload;
 import com.cmhh.haloomnimotive.network.VehicleBrakeStatePayload;
+import com.cmhh.haloomnimotive.network.VehicleImpactEventPayload;
+import com.cmhh.haloomnimotive.network.VehicleMotionStatePayload;
 import com.cmhh.haloomnimotive.network.VehicleFirePayload;
 import com.cmhh.haloomnimotive.network.WeaponImpactSoundPayload;
 import com.cmhh.haloomnimotive.pack.PackManager;
@@ -217,47 +220,62 @@ public class HaloOmniMotive {
     }
 
     // Register custom payloads: hold-J to dismount, design desk generates a written blueprint.
+    // Version 2 added VehicleMotionStatePayload / VehicleImpactEventPayload; bumping the registrar makes
+    // an old client fail the handshake instead of silently missing the new remote-state stream.
     private static void registerPayloads(RegisterPayloadHandlersEvent event) {
-        event.registrar("1").playToServer(
+        event.registrar("2").playToServer(
                 DismountVehiclePayload.TYPE,
                 DismountVehiclePayload.STREAM_CODEC,
                 DismountVehiclePayload::handle);
-        event.registrar("1").playToServer(
+        event.registrar("2").playToServer(
                 GenerateBlueprintPayload.TYPE,
                 GenerateBlueprintPayload.STREAM_CODEC,
                 GenerateBlueprintPayload::handle);
-        event.registrar("1").playToServer(
+        event.registrar("2").playToServer(
                 CreateVehiclePayload.TYPE,
                 CreateVehiclePayload.STREAM_CODEC,
                 CreateVehiclePayload::handle);
-        event.registrar("1").playToServer(
+        event.registrar("2").playToServer(
                 SwitchSeatPayload.TYPE,
                 SwitchSeatPayload.STREAM_CODEC,
                 SwitchSeatPayload::handle);
-        event.registrar("1").playToServer(
+        event.registrar("2").playToServer(
+                SwitchWeaponPayload.TYPE,
+                SwitchWeaponPayload.STREAM_CODEC,
+                SwitchWeaponPayload::handle);
+        event.registrar("2").playToServer(
                 VehicleFirePayload.TYPE,
                 VehicleFirePayload.STREAM_CODEC,
                 VehicleFirePayload::handle);
-        event.registrar("1").playToServer(
+        event.registrar("2").playToServer(
                 GunnerAimPayload.TYPE,
                 GunnerAimPayload.STREAM_CODEC,
                 GunnerAimPayload::handle);
-        event.registrar("1").playToClient(
+        event.registrar("2").playToClient(
                 DesignDeskHintPayload.TYPE,
                 DesignDeskHintPayload.STREAM_CODEC,
                 DesignDeskHintPayload::handle);
         // The one sound event the client cannot recompute: a weapon impact's damage and kill are
         // server-authoritative, so the crew's hit / super_hit / kill one-shot is pushed from the server
         // (see WeaponImpactSoundPayload).
-        event.registrar("1").playToClient(
+        event.registrar("2").playToClient(
                 WeaponImpactSoundPayload.TYPE,
                 WeaponImpactSoundPayload.STREAM_CODEC,
                 WeaponImpactSoundPayload::handle);
         // Brake-light state for the `light_bloom` condition (S pedal, reverse brake, or handbrake).
-        event.registrar("1").playToClient(
+        event.registrar("2").playToClient(
                 VehicleBrakeStatePayload.TYPE,
                 VehicleBrakeStatePayload.STREAM_CODEC,
                 VehicleBrakeStatePayload::handle);
+        // Motion state / one-shot events that only a remote observer needs (it does not run physics).
+        event.registrar("2").playToClient(
+                VehicleMotionStatePayload.TYPE,
+                VehicleMotionStatePayload.STREAM_CODEC,
+                VehicleMotionStatePayload::handle);
+        event.registrar("2").playToClient(
+                VehicleImpactEventPayload.TYPE,
+                VehicleImpactEventPayload.STREAM_CODEC,
+                VehicleImpactEventPayload::handle);
     }
 
     private void commonSetup(FMLCommonSetupEvent event) {
@@ -272,7 +290,7 @@ public class HaloOmniMotive {
     // You can use SubscribeEvent and let the Event Bus discover methods to call
     @SubscribeEvent
     public void onServerStarting(ServerStartingEvent event) {
-        // Do something when the server starts
-        LOGGER.info("HELLO from server starting");
+        // Load/validate content packs eagerly so data errors show up at startup instead of on first use.
+        PackManager.init();
     }
 }

@@ -273,7 +273,7 @@ private double applyGrade(double forward, double gradeAccel) {
 可爬 ⟺ mu·cos(θ) ≥ sin(θ) ⟺ tan(θ) ≤ mu                                …(4)
 ```
 
-质量又一次消掉了 —— **能不能爬上去只取决于 `tan(θ) ≤ mu`**，与车重、与发动机都无关（发动机只决定爬多快）。
+质量又一次消掉了 —— **单看抓地，能不能咬住地面只取决于 `tan(θ) ≤ mu`**，与车重无关。但**实际爬不爬得上去**还要看传动链能不能提供把车推上坡的力（发动机、齿比、质量、`engine efficiency`），见 §5.1。
 
 ```
 climbableGradeDeg(mu) = atan(mu)
@@ -290,6 +290,64 @@ climbableGradeDeg(mu) = atan(mu)
 **这就是"轮胎配件真的影响爬坡"的原因**，而不只是影响甩尾：`mu` 同时管着**抓地上限**（能不能爬）、**滚阻**（爬得多费劲）和**甩尾阈值**。三个效果来自同一个数据字段。
 
 > 这个函数在代码里只用于**工具/测试与文档**，物理本身不需要它——它是 (2) 式的**自然推论**，不是额外写的一条规则。
+
+### 5.1 动力上限：抓得住 ≠ 爬得上
+
+§5 只回答"轮胎能不能咬住地面"。要把车推上坡，**轮上推力**还必须压过重力沿坡的分量：
+
+```
+a_drive ≥ g·tan(θ) + g·Crr/cos(θ)          （水平加速度口径）
+⟹ tan(θ) ≤ a_drive / g − Crr               （≈ 小角度，滚阻项很小）
+
+a_drive = 峰值扭矩 × 1 挡齿比 × engine efficiency / (轮胎半径 × 质量)     （不计涡轮增压：低速爬坡尚未起压）
+```
+
+所以实际爬坡极限是**两个上限取小**：
+
+```
+maxClimbGradeDeg = min( atan(mu),  atan(a_drive / g − Crr) )
+```
+
+- 大马力 + 高抓地 → 先到的是**抓地极限** `atan(mu)`；
+- 小马力 / 低 `engine efficiency` / 重车 → 先到的是**动力极限**，轮胎再好也爬不上去（`engine efficiency` 正是在这里进入爬坡，而不只是"爬多快"）；
+- 设计台的"爬坡极限"显示的正是这个 min：`Powertrain.maxDriveAccel(mass)`（峰值扭矩、1 挡、含效率）→ `GradePhysics.maxClimbGradeDeg(mu, driveAccel, mass)`。
+- 物理不需要额外的"爬坡门槛"：`updateLongitudinal` 的推力扣掉坡度阻力后，车会自然停在动力极限处；抓地极限仍由 `applyTractionLimit` 负责（§6）。动量冲短坡不在这个静态上限内。
+
+`tools/ClimbProbe.java`（用真实 `Powertrain` + `GradePhysics`）实测。`a_start` 是怠速扭矩（从静止起步），`a_peak` 是峰值扭矩（行驶中/设计台），质量含底盘 + 4 条越野胎 + 引擎 + 变速箱：
+
+| 组合 | `a_start` | `a_peak` | 抓地腿 | 行驶极限 | 起步极限 | 极速 |
+| --- | --- | --- | --- | --- | --- | --- |
+| m12 + V8 + `trans_6sp`（η 1） | 8.33 | 9.97 m/s² | 38.7° | **38.7°**（抓地先到） | 38.7° | 184.8 km/h |
+| m12 + L4 + `trans_6sp`（η 1） | 4.14 | 5.11 m/s² | 38.7° | **26.7°**（动力先到） | 22.0° | 153.1 km/h |
+| m12 + V8 + `trans_6sp`（η 0.7） | 5.83 | 6.98 m/s² | 38.7° | **34.8°** | 30.0° | 184.8 km/h |
+| m12 + V8 + `trans_heavy`（η 1） | 56.26 | 67.32 m/s² | 38.7° | **38.7°** | 38.7° | **51.3 km/h** |
+| m12 + L4 + `trans_heavy`（η 1） | 27.79 | 34.33 m/s² | 38.7° | **38.7°** | 38.7° | **42.5 km/h** |
+| m274 + V8 + `trans_6sp`（η 0.7） | 34.62 | 41.43 m/s² | 38.7° | **38.7°** | 38.7° | 184.8 km/h |
+| m274 + V8 + `trans_heavy`（η 0.7） | 110.55 | 132.28 m/s² | 38.7° | **38.7°** | 38.7° | **51.3 km/h** |
+| m808 + 标准柴油 V12 + `trans_6sp`（η 3，旧配置） | 0.86 | 2.47 m/s² | 45.0° | **14.0°** | 4.9° | 179.9 km/h |
+| m808 + 标准柴油 V12 + `trans_heavy`（η 3，旧引擎） | 7.40 | 21.28 m/s² | 45.0° | **45.0°** | **36.9°** | **110.5 km/h** |
+| m808 + 标准柴油 V12 + `trans_heavy`（η 1） | 2.47 | 7.09 m/s² | 45.0° | **35.8°** | 14.0° | 110.5 km/h |
+| m808 + 标准柴油 V12 + `trans_6sp`（η 1） | 0.29 | 0.82 m/s² | 45.0° | **4.7°** | 1.6° | 179.9 km/h |
+| **m808 + 重型柴油 V12 + `trans_heavy`（η 1，当前）** | **8.00** | **16.66 m/s²** | 45.0° | **45.0°**（抓地） | **39.1°** | **100.0 km/h** |
+
+> **m808 为什么"太垃圾"（旧引擎）**：65 t 车体 + 汽车 6 速箱（1 挡总齿比 22.9）——标准柴油 V12 的 1050 N·m 只换来 2.47 m/s²（0.25 g）的推力，14° 就到动力极限；怠速扭矩只有 365 N·m，起步极限 4.9°，极速却 180 km/h。这不是发动机效率不够，而是**齿比完全不适合这个质量**。
+> 换成 `trans_heavy`（1 挡总齿比 **200**、**8 挡**、末挡总齿比 **8.14**（0.407 超速挡）、final drive 20）后：标准柴油 V12 的峰值推力 21.28 m/s²（2.17 g）、行驶 45°、起步 36.9°、极速 110.5 km/h（红线 5300）。
+> 前进挡按约 **1.58 的等比级数**排布（10.0 / 6.33 / 4.01 / 2.54 / 1.61 / 1.02 / 0.645 / 0.407），不再出现"7 挡 0.9 直接跳 8 挡 0.407"的 2.2 倍空档；`trans_heavy` 另有 **3 个倒挡 -10 / -3.7 / -1.35**，自动选择，最高倒挡约 **30.2 km/h**（旧单倒挡只有约 4 km/h）。
+> **m808 的专用引擎 `heavy_dieselengine_v12`**（650–4800 rpm、峰值 2500 N·m、1400 kg）+ 当前 η1：`a_start` 8.00、`a_peak` 16.66 m/s²（1.70 g）→ 行驶 45°（抓地）、起步 39.1°、**极速 100.0 km/h**（4800 rpm × 8 挡 8.14）。
+> 起步极限低于行驶极限，是因为模型把接地转速钳在怠速（`rpmAt` 的 `max(idle, ...)`）；1 挡 200 已把起步拉到接近抓地极限，再高需要"起步离合/液力变矩器"模型。
+> 另外 `updateGear` 现在有**坡度负载修正**：下一挡拉不住坡就不升挡；当前挡拉不住时立即降挡（跳过 1 s 保持与反向冷却）。`trans_heavy` 的 `shift time` 也从 14 压到 **1 tick**。
+
+`tools/ShiftClimbProbe.java` 的整段爬坡仿真（从静止、W 按住、含负载换挡/换挡断油/牵引力上限；下面是**标准柴油 V12/η3 + `trans_heavy`** 的旧结果）：
+
+| 坡度 | 12 s 后车速 | 稳定挡位 | 结果 |
+| --- | --- | --- | --- |
+| 20° | 7.08 m/s (25.5 km/h) | 4 | 正常加速爬坡 |
+| 25° | 3.40 m/s (12.2 km/h) | 4 | 正常爬坡 |
+| 30° | 4.38 m/s (15.8 km/h) | 3 | 轮胎打滑但持续爬升 |
+| 35° | 2.26 m/s (8.2 km/h) | 3 | 能原地起步并爬升 |
+| 37° | 0 | 1 | 怠速扭矩不足，起步失败（轮上打滑） |
+
+> **`trans_heavy` 现在是 m808 专用箱**：tag 已改为 `heavy transmission`，m12/m274 的 `transmission` 槽装不上。表中 m12/m274 的 heavy 行只是"如果装得上"的对照：1 挡 200 对 2–3 t 车是 **7–13 g** 轮上推力（m12 + V8 67.3 m/s²、m274 + V8 132.3 m/s²），越野胎抓地上限约 0.92 g，低挡全被 `applyTractionLimit` 削到打滑上限，**加速度不会更好**；8 挡 0.407 让极速变成 113.5/94.0 km/h（仍低于它们的 185 km/h）。它只在 m808 上是"把 65 t 拉回正常"，在轻车上是"低挡空转 + 极速大幅缩水"。
 
 ---
 
@@ -491,7 +549,8 @@ if (steering && this.wheelSpin) {
 | 方法 | 返回 |
 | --- | --- |
 | `resistance(gradeDeg, mu, mass)` | 带符号的水平减速度，m/s²。上坡正、下坡负、平地（现在）为 `G·Crr` |
-| `climbableGradeDeg(mu)` | `atan(mu)`，度。仅供工具/文档 |
+| `climbableGradeDeg(mu)` | `atan(mu)`，度。**抓地这一条腿**，仅供工具/文档 |
+| `maxClimbGradeDeg(mu, driveAccel, mass)` | 实际爬坡极限：`min(atan(mu), atan(driveAccel/g − Crr))`，度。设计台用它（§5.1） |
 
 ### 9.2 `entity/VehicleWheelEntity.java`
 
@@ -563,6 +622,14 @@ javac -d %TEMP%\grade src/main/java/com/cmhh/haloomnimotive/pack/model/GradePhys
 java  -cp %TEMP%\grade GradeProbe      :: 各坡度/各胎的阻力、牵引极限
 java  -cp %TEMP%\grade GradeRunProbe   :: 整段加速/爬坡的积分仿真
 java  -cp %TEMP%\grade GradeDocProbe   :: 本文档里的表
+
+:: 抓地 × 动力两条爬坡上限（用真实 Powertrain/GradePhysics，需要先 build）：
+javac -cp build/classes/java/main -d %TEMP%\climb tools/ClimbProbe.java
+java  -cp build/classes/java/main;%TEMP%\climb ClimbProbe
+
+:: 整段爬坡仿真（复刻 updateGear 的负载换挡 + 换挡断油 + 牵引力上限）：
+javac -cp build/classes/java/main -d %TEMP%\climb tools/ShiftClimbProbe.java
+java  -cp build/classes/java/main;%TEMP%\climb ShiftClimbProbe
 ```
 
 游戏内验证要点（**尚未做**）：

@@ -1,6 +1,7 @@
 {
   "id": "dieselengine_v8",
   "tag": "car engine",
+  "icon":"default_vehicle:textures/hud/engine_v8.png",
   "mass": 350,
   "health": 20,
   "reliability": -0.8,

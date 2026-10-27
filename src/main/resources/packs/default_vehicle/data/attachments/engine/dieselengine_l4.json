@@ -1,6 +1,7 @@
 {
   "id": "dieselengine_l4",
   "tag": "car engine",
+  "icon":"default_vehicle:textures/hud/engine_l4.png",
   "mass": 190,
   "health": 10,
   "reliability": 0.0,

@@ -47,6 +47,6 @@ public class DesignDeskBlockEntity extends BlockEntity implements GeoBlockEntity
     @Nullable
     @Override
     public AbstractContainerMenu createMenu(int containerId, Inventory playerInventory, Player player) {
-        return new DesignDeskMenu(containerId, playerInventory);
+        return new DesignDeskMenu(containerId, playerInventory, this.worldPosition);
     }
 }

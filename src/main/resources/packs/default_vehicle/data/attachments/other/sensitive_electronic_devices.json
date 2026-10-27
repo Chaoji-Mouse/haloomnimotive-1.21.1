@@ -1,6 +1,7 @@
 {
   "id": "sensitive_electronic_devices",
   "tag": "electronic devices",
+  "icon":"default_vehicle:textures/hud/sensitive.png",
   "mass": 10,
   "health": -30,
   "reliability": 0.1,

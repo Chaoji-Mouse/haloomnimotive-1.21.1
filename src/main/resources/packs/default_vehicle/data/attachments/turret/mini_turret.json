@@ -1,0 +1,21 @@
+{
+  "id": "mini_turret",
+  "tag": "mini turret",
+  "icon":"default_vehicle:textures/hud/wheel.png",
+  "mass": 5,
+  "health": 10,
+  "reliability": -0.05,
+  "attachments":{
+    "light weapon":{
+      "bone":"barrel",
+      "visibility":true,
+      "nonessential":true
+    }
+  },
+  "recipe":[
+    "minecraft:iron_ingot 27",
+    "minecraft:slime_ball 6",
+    "minecraft:leather 1",
+    "minecraft:redstone 32"
+  ]
+}

@@ -120,9 +120,14 @@ public class VehicleViewport extends GuiViewport {
         if (def.bone() != null) {
             targetName = def.bone();
         } else if (def.wheelBones() != null) {
-            for (String b : def.wheelBones().values()) {
-                if (b != null && !b.isEmpty()) {
-                    targetName = b;
+            for (List<String> slot : def.wheelBones().values()) {
+                for (String b : slot) {
+                    if (b != null && !b.isEmpty()) {
+                        targetName = b;
+                        break;
+                    }
+                }
+                if (targetName != null) {
                     break;
                 }
             }

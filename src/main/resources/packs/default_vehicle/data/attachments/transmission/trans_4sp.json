@@ -1,6 +1,7 @@
 {
   "id": "trans_4sp",
   "tag": "transmission",
+  "icon":"default_vehicle:textures/hud/trans_4.png",
   "mass": 70,
   "health": 5,
   "reliability": -0.1,

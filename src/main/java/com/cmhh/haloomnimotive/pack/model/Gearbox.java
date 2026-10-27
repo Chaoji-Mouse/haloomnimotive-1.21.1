@@ -5,13 +5,17 @@ import java.util.List;
 import javax.annotation.Nullable;
 
 // A transmission's gearing (the `gearbox` block of a transmission part, see docs/powertrain.md):
-//   gears         - forward ratios, 1st to Nth. BIGGER ratio = more wheel torque and a lower top speed
-//                   in that gear (1st ~3.5, overdrive top ~0.8).
-//   finalDrive    - the differential's fixed reduction, scaling the whole ratio spread. This is the
-//                   lever for top speed (together with the engine's redline and the TYRE radius).
-//   reverseRatio  - reverse gear ratio. Only its MAGNITUDE is used (the sign just marks "this gear
-//                   turns backwards"); a bigger magnitude gives a slower reverse.
-//   shiftTimeTicks- how long a shift cuts torque for.
+//   gears          - forward ratios, 1st to Nth. BIGGER ratio = more wheel torque and a lower top speed
+//                    in that gear (1st ~3.5, overdrive top ~0.8).
+//   finalDrive     - the differential's fixed reduction, scaling the whole ratio spread. This is the
+//                    lever for top speed (together with the engine's redline and the TYRE radius).
+//   reverseRatios  - reverse ratios, LOW gear first (biggest magnitude) to HIGH gear last. Only their
+//                    MAGNITUDES matter (the sign just marks "this gear turns backwards"); a bigger
+//                    magnitude is a slower reverse. One entry is the old single-reverse gearbox; several
+//                    give a heavy box a reverse RANGE (creeper + manoeuvring + road reverse).
+//   reverseRatio   - compatibility scalar: the FIRST (lowest) reverse ratio. Authored files should use
+//                    `reverse ratios`; the old `reverse ratio` field still parses as a one-gear list.
+//   shiftTimeTicks - how long a shift cuts torque for.
 //
 // Deliberately NOT here:
 //   - `wheel radius` is a TYRE property and lives on the wheel part (see WheelRadius / Powertrain).
@@ -23,7 +27,23 @@ public record Gearbox(
         List<Double> gears,
         double finalDrive,
         double reverseRatio,
-        int shiftTimeTicks) {
+        int shiftTimeTicks,
+        List<Double> reverseRatios) {
+
+    // Old 4-arg call sites / probes: one reverse gear, exactly as before.
+    public Gearbox(List<Double> gears, double finalDrive, double reverseRatio, int shiftTimeTicks) {
+        this(gears, finalDrive, reverseRatio, shiftTimeTicks, List.of());
+    }
+
+    public Gearbox {
+        gears = List.copyOf(gears);
+        if (reverseRatios == null || reverseRatios.isEmpty()) {
+            reverseRatios = List.of(reverseRatio);
+        } else {
+            reverseRatios = List.copyOf(reverseRatios);
+            reverseRatio = reverseRatios.get(0);
+        }
+    }
 
     public int gearCount() {
         return this.gears.size();
@@ -40,9 +60,26 @@ public record Gearbox(
         return this.ratio(gear) * this.finalDrive;
     }
 
-    // Total reduction in reverse (magnitude only - the sign is applied by the caller).
+    // --- Reverse ---
+
+    public int reverseGearCount() {
+        return this.reverseRatios.size();
+    }
+
+    // Reverse ratio of a 1-based reverse gear (1 = lowest/creeper, last = tallest/fastest).
+    public double reverseRatio(int reverseGear) {
+        int i = Math.max(0, Math.min(this.reverseRatios.size() - 1, reverseGear - 1));
+        return Math.abs(this.reverseRatios.get(i));
+    }
+
+    // Total reduction in a reverse gear (magnitude only - the sign is applied by the caller).
+    public double reverseTotalRatio(int reverseGear) {
+        return this.reverseRatio(reverseGear) * this.finalDrive;
+    }
+
+    // Compatibility: the lowest reverse. New code should pass the engaged reverse gear.
     public double reverseTotalRatio() {
-        return Math.abs(this.reverseRatio) * this.finalDrive;
+        return this.reverseTotalRatio(1);
     }
 
     // Null when the gearing is usable, otherwise why it is not.
@@ -62,8 +99,19 @@ public record Gearbox(
         if (!(this.finalDrive > 0.0) || !Double.isFinite(this.finalDrive)) {
             return "final drive must be positive";
         }
-        if (this.reverseRatio == 0.0 || !Double.isFinite(this.reverseRatio)) {
-            return "reverse ratio must be non-zero";
+        if (this.reverseRatios.isEmpty()) {
+            return "at least one reverse ratio is required";
+        }
+        for (int i = 0; i < this.reverseRatios.size(); i++) {
+            Double r = this.reverseRatios.get(i);
+            if (r == null || r == 0.0 || !Double.isFinite(r)) {
+                return "every reverse ratio must be a non-zero number";
+            }
+            if (i > 0 && Math.abs(r) >= Math.abs(this.reverseRatios.get(i - 1))) {
+                // Low gear first: each successive reverse must be TALLER, otherwise the shift-speed
+                // table would not be monotonic and the box would hunt between reverse gears.
+                return "reverse ratios must go from the biggest magnitude to the smallest (low gear first)";
+            }
         }
         if (this.shiftTimeTicks < 0) {
             return "shift time cannot be negative";

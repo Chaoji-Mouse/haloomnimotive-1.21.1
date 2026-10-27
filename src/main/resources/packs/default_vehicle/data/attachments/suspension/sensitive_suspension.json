@@ -1,6 +1,7 @@
 {
   "id": "sensitive_suspension",
   "tag": "suspension",
+  "icon":"default_vehicle:textures/hud/sensitive.png",
   "mass": 150,
   "health": 0,
   "reliability": -0.1,

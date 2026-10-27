@@ -64,10 +64,15 @@ public record EngineCurve(double idleRpm, double redline, List<TorqueNode> torqu
         if (!(this.idleRpm > 0.0) || !(this.redline > this.idleRpm)) {
             return "need 0 < idle rpm < redline (got idle=" + this.idleRpm + ", redline=" + this.redline + ")";
         }
+        double lastRpm = Double.NEGATIVE_INFINITY;
         for (TorqueNode n : this.torque) {
             if (!Double.isFinite(n.rpm()) || !Double.isFinite(n.torque())) {
                 return "torque node is not finite";
             }
+            if (n.rpm() <= lastRpm) {
+                return "torque nodes must be sorted by strictly increasing rpm";
+            }
+            lastRpm = n.rpm();
         }
         return null;
     }

@@ -54,6 +54,7 @@ public final class Powertrain {
     // --- Derived once at construction ---
     private final double shiftUpRpm;
     private final double[] shiftSpeedMps;   // indexed by 1-based gear; [0] unused
+    private final double[] reverseShiftSpeedMps; // indexed by 1-based reverse gear; [0] unused
     private final double topSpeedMs;
     private final double reverseTopSpeedMs;
 
@@ -71,8 +72,12 @@ public final class Powertrain {
             this.shiftSpeedMps[g] = speedAtRpm(g, this.shiftUpRpm);
         }
         this.topSpeedMs = speedAtRpm(n, engine.redline());
-        this.reverseTopSpeedMs = engine.redline() / (gearbox.reverseTotalRatio() * 60.0)
-                * (2.0 * Math.PI * this.wheelRadius);
+        int r = gearbox.reverseGearCount();
+        this.reverseShiftSpeedMps = new double[r + 1];
+        for (int g = 1; g <= r; g++) {
+            this.reverseShiftSpeedMps[g] = reverseSpeedAtRpm(g, this.shiftUpRpm);
+        }
+        this.reverseTopSpeedMs = reverseSpeedAtRpm(r, engine.redline());
     }
 
     // --- Accessors for the authored pieces ---
@@ -114,9 +119,20 @@ public final class Powertrain {
 
     // Engine speed through the reverse ratio (magnitude only).
     public double rpmReverse(double speedMs) {
+        return rpmReverse(speedMs, 1);
+    }
+
+    // Engine speed through a specific reverse gear (1 = lowest/creeper, last = fastest).
+    public double rpmReverse(double speedMs, int reverseGear) {
         double rpm = Math.abs(speedMs) / (2.0 * Math.PI * this.wheelRadius)
-                * this.gearbox.reverseTotalRatio() * 60.0;
+                * this.gearbox.reverseTotalRatio(reverseGear) * 60.0;
         return Math.max(this.engine.idleRpm(), rpm);
+    }
+
+    // Road speed (m/s) at which a reverse gear reaches an engine speed.
+    public double reverseSpeedAtRpm(int reverseGear, double rpm) {
+        return rpm / (this.gearbox.reverseTotalRatio(reverseGear) * 60.0)
+                * (2.0 * Math.PI * this.wheelRadius);
     }
 
     // Engine speed while airborne: the wheels are unloaded, so the crank is no longer tied to road speed
@@ -188,11 +204,35 @@ public final class Powertrain {
 
     // Reverse acceleration (m/s^2, magnitude): the same chain through the reverse ratio.
     public double driveAccelReverse(double speedMs, double mass, double boost) {
+        return driveAccelReverse(speedMs, mass, boost, 1);
+    }
+
+    // Reverse acceleration in a specific reverse gear (1 = lowest/creeper, last = fastest).
+    public double driveAccelReverse(double speedMs, double mass, double boost, int reverseGear) {
         if (mass <= 0.0) {
             return 0.0;
         }
-        double torque = effectiveTorque(rpmReverse(speedMs), boost);
-        return torque * this.gearbox.reverseTotalRatio() * this.efficiency / (this.wheelRadius * mass);
+        double torque = effectiveTorque(rpmReverse(speedMs, reverseGear), boost);
+        return torque * this.gearbox.reverseTotalRatio(reverseGear) * this.efficiency
+                / (this.wheelRadius * mass);
+    }
+
+    // Best forward acceleration available in 1st gear, m/s^2: the PEAK crank torque through 1st, the
+    // chassis efficiency and the tyre radius. Used by the "max climb grade" stat (GradePhysics): a climb
+    // is a sustained low-speed load, so the engine can sit at its strongest rpm rather than at idle, and
+    // that peak - not the idle torque - sets what the vehicle can hold on a slope. Boost is taken as 0
+    // (a low-speed climb happens before a turbo has spooled), which keeps the figure conservative.
+    public double maxDriveAccel(double mass) {
+        if (!(mass > 0.0)) {
+            return 0.0;
+        }
+        double peakTorque = 0.0;
+        for (TorqueNode node : this.engine.torque()) {
+            if (Double.isFinite(node.torque())) {
+                peakTorque = Math.max(peakTorque, node.torque());
+            }
+        }
+        return peakTorque * this.gearbox.totalRatio(1) * this.efficiency / (this.wheelRadius * mass);
     }
 
     // Crank torque after the turbo's multiplier (no turbo = the raw curve).
@@ -235,6 +275,21 @@ public final class Powertrain {
 
     public int gearCount() {
         return this.gearbox.gearCount();
+    }
+
+    // Reverse gear (1-based, low to high) for a road speed. Same pure function of |v| as gearFor.
+    public int reverseGearFor(double speedMs) {
+        int r = this.gearbox.reverseGearCount();
+        int g = 1;
+        double v = Math.abs(speedMs);
+        while (g < r && v >= this.reverseShiftSpeedMps[g]) {
+            g++;
+        }
+        return g;
+    }
+
+    public int reverseGearCount() {
+        return this.gearbox.reverseGearCount();
     }
 
     public int shiftTimeTicks() {

@@ -1,0 +1,75 @@
+{
+  "id": "heavy_dieselengine_v12",
+  "tag": "heavy engine",
+  "icon":"default_vehicle:textures/hud/engine_v12.png",
+  "mass": 1400,
+  "health": 45,
+  "reliability": 0.15,
+  "startup time": 30,
+  "sound": {
+    "file": "default_vehicle:sounds/appearance/v12",
+    "volume": 0.85
+  },
+  "acceleration phase": [
+    {
+      "speed": 0,
+      "acceleration": 8.0
+    },
+    {
+      "speed": 40,
+      "acceleration": 6.5
+    },
+    {
+      "speed": 80,
+      "acceleration": 3.5
+    },
+    {
+      "speed": 120,
+      "acceleration": 1.0
+    },
+    {
+      "speed": 150,
+      "acceleration": 0
+    }
+  ],
+  "engine": {
+    "idle rpm": 650,
+    "redline": 4800,
+    "torque": [
+      {
+        "rpm": 650,
+        "torque": 1200
+      },
+      {
+        "rpm": 1100,
+        "torque": 2300
+      },
+      {
+        "rpm": 1600,
+        "torque": 2500
+      },
+      {
+        "rpm": 2400,
+        "torque": 2400
+      },
+      {
+        "rpm": 3400,
+        "torque": 1900
+      },
+      {
+        "rpm": 4800,
+        "torque": 1100
+      }
+    ]
+  },
+  "fuel": "diesel",
+  "max fuel consumption": 0.03,
+  "recipe": [
+    "minecraft:iron_block 8",
+    "minecraft:iron_ingot 20",
+    "minecraft:redstone 16",
+    "minecraft:coal 12",
+    "minecraft:gold_ingot 6",
+    "minecraft:flint_and_steel 1"
+  ]
+}

@@ -1,21 +1,15 @@
 {
   "id": "m79roc",
-  "tag": "vertical turret",
+  "tag": "medium weapon",
   "model": "default_vehicle:geo/appearance/turret_roc.json",
   "texture": "default_vehicle:textures/appearance/turret_roc.png",
   "crosshair": "default_vehicle:textures/hud/crosshair_roc.png",
   "crosshair center dot": "default_vehicle:textures/hud/center_dot1.png",
   "animation": "default_vehicle:animations/turret_roc.animation.json",
+  "icon":"default_vehicle:textures/hud/roc.png",
   "mass": 100,
   "health": 20,
   "reliability": -0.2,
-  "yawspeed":90,
-  "pitchspeed":90,
-  "yawlimits":[-180,180],
-  "pitchlimits":[-30,60],
-  "obb":[
-    {"position":[0,0,0],"size":[1.5,2,1.5],"bone":"turret"}
-  ],
   "weapon":[
     {
       "ammo":"rocket",
@@ -51,8 +45,9 @@
       "texture": {
         "entity_texture": "default_vehicle:textures/weapon/shell.png",
         "texture_size": 1,
-        "flash_texture": "default_vehicle:textures/bloom/roc_flash.png",
-        "flash_size": 0.5
+        "flash_texture": "default_vehicle:textures/bloom/flash.png",
+        "flash_size": 0.5,
+        "hud texture": "default_vehicle:textures/hud/roc_gun.png"
       }
     },
     {
@@ -61,7 +56,7 @@
       "heat per shot": 37,
       "heat": 100,
       "cooldown": 4,
-      "damage": 10,
+      "damage": 50,
       "initial speed":300,
       "spread": 3,
       "range": 256,
@@ -71,7 +66,7 @@
       "reload time": 20,
       "reload amount": 1,
       "fire mode": "automatic",
-      "life":1,
+      "life":6,
       "smoke trail":true,
       "explosion":{
         "radius": 2,
@@ -93,7 +88,20 @@
       "zoom distance":1.5,
       "axial rotation":true,
       "axial yaw":[0,0,0],
-      "axial pitch":[0,1.25,1]
+      "axial pitch":[0,1.25,1],
+      "hide hand":true,
+      "hide inventory":true,
+      "screen cover":{
+        "default texture":"",
+        "zoom texture":["default_vehicle:textures/hud/zoom_screen.png","default_vehicle:textures/hud/zoomdark_screen.png"],
+        "stretch":true,
+        "zoom stretch":true
+      },
+      "sound":{
+        "zoomin":"default_vehicle:sounds/hud/zoomin",
+        "zoomout":"default_vehicle:sounds/hud/zoomout",
+        "volume":1
+      }
     },
     "third-person offset":{
       "anchor":[0,2.5,0],

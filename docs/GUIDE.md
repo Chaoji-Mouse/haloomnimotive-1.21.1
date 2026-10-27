@@ -48,12 +48,12 @@
 | `Config.java` | 内容包配置 `custom_pack`（默认 `["default_vehicle"]`） |
 | `block/` | 方块：`DesignDeskBlock`（设计台）、`LatheBlock`（车床）、`MultiBlockHorizontalBlock`（多格结构基类）、`CollisionFillerBlock`（隐形填充格） |
 | `block/entity/` | `DesignDeskBlockEntity`、`LatheBlockEntity`（GeckoLib 动画方块实体）及其 `client/` 模型/渲染器 |
-| `command/` | `VehicleCommands`：`/haloomi test [引擎] [变速箱] [涡轮]` 生成一辆已装配的 m12、`/haloomi fire` 试射 |
+| `command/` | `VehicleCommands`：`/haloomi test [引擎] [变速箱] [涡轮]` 生成一辆已装配的 m12、`/haloomi track` 生成 m808（履带）、`/haloomi fire` 试射 |
 | `entity/` | `VehicleWheelEntity`：**通用轮式载具实体**（外观/物理/座位/乘客全在此） |
 | `entity/client/` | `VehicleWheelRenderer`（旋转 yaw+pitch/roll）、`VehicleWheelModel`（选底座模型+动画）、`VehiclePartLayer`（按绑定骨渲染配件外观，含轮胎镜像） |
 | `item/` | `CarKeyItem`（车钥匙：收车/召唤）、`BlueprintItem`（蓝图：存设计）及其 `client/` 物品模型等 |
 | `menu/` | `DesignDeskMenu`、`LatheMenu`（服务端容器）及其 `client/` GUI |
-| `menu/client/` | **设计台 GUI 全家**：`DesignDeskScreen`（重做后的 UI）+ 3D 视口 `GuiViewport`/`ModelViewport`/`VehicleViewport`；`LatheScreen` |
+| `menu/client/` | **设计台 GUI**：`DesignDeskScreen`（720×405 自适应页签式菜单）+ 保留但已不用的 3D 视口 `GuiViewport`/`ModelViewport`/`VehicleViewport`；`LatheScreen` |
 | `mixin/` | **Camera Mixin**：第三人称 advanced 追尾相机（配合 `haloomnimotive.mixins.json` 资源） |
 | `network/` | 自定义 payload（见 §9）：`DismountVehiclePayload`、`SwitchSeatPayload`、`GenerateBlueprintPayload`、`CreateVehiclePayload`、`DesignDeskHintPayload` |
 | `pack/` | `PackManager`：内容包扫描/解析/解析为 `ResolvedVehicle` |
@@ -63,7 +63,7 @@
 
 | 路径 | 内容 |
 | --- | --- |
-| `assets/haloomnimotive/` | 模组自带资源：`lang/`（en_us/zh_cn）、`geo/`、`textures/`（`entity/` 载具、`gui/` 设计台按钮、`hud/` 速度/血条/G 表、`attachment/` 列表图标）、`models/`、`blockstates/`、`animations/` |
+| `assets/haloomnimotive/` | 模组自带资源：`lang/`（en_us / zh_cn / ar_sa / fr_fr / ru_ru / es_es）、`geo/`、`textures/`（`entity/` 载具、`gui/` 设计台按钮、`hud/` 速度/血条/G 表、`attachment/` 列表图标）、`models/`、`blockstates/`、`animations/` |
 | `packs/default_vehicle/assets/default_vehicle/` | **内置内容包命名空间**：m12 的 `geo/m12.geo.json`、`geo/appearance/*.json`（轮/炮塔/额外座位等配件）、贴图、动画、`lang/part/*.json`（配件显示名）。**包的资产随包存放**，不再放在模组自带的 `assets/` 下 |
 | `packs/default_vehicle/` | **内置包**：`info` + `pack.mcmeta` + `data/**`（底盘/配件定义）+ `assets/**`（模型贴图动画） |
 | `data/haloomnimotive/` | 模组本体数据：`recipe/`（弹药物品配方）、`damage_type/` |
@@ -93,7 +93,7 @@
 1. `Config.custom_pack` 列出要加载的包名（`default_vehicle`）。
 2. `PackManager.init()`（懒加载，首次调用时触发）：读**内置（classpath）包**再读**磁盘包**（`config/haloomnimotive/packs/<包名>`），磁盘覆盖同名定义 → 玩家可改包定义。
 3. 每个 `data/base/<id>.json` → `parseBaseFile` → **`BaseVehicleData`**；每个 `data/attachments/<partType>/<id>.json` → `parseAttachmentFile` → **`PartAppearance`**。
-4. 实体需要时调 `PackManager.resolve(vehicleId, parts)`（`parts = {partType: id}`）→ 聚合底盘+配件 → **`ResolvedVehicle`**（质量/血量/抓地/座位/**动力总成**等最终值）。解析结果在实体里缓存（`resolveVehicle()`，id/parts 变了才重算）。
+4. 实体需要时调 `PackManager.resolve(vehicleId, parts)`（`parts` 的键优先是**槽位 tag**，如 `"heavy weapon": "m808can"`；也兼容旧的 `{partType: id}`，找不到 partType 时按 id 回退）→ 聚合底盘+配件 → **`ResolvedVehicle`**（质量/血量/抓地/座位/**动力总成**等最终值）。解析结果在实体里缓存（`resolveVehicle()`，id/parts 变了才重算）。
    - 动力总成在这里组装：引擎的 `engine` 扭矩曲线 + 变速箱的 `gearbox` 齿比 + 涡轮的 `turbo` + 轮胎的 `wheel radius` + 底盘的 `engine efficiency` → 一个 `Powertrain`；**缺引擎或变速箱就不组装**，回退到 `AccelPhase`。
 
 ### 4.2 游戏内物件是怎么“带配置”的
@@ -131,14 +131,15 @@
   "model": "default_vehicle:geo/m12.geo.json",   // GeckoLib 底座模型
   "texture": "default_vehicle:textures/entity/m12.png",
   "animation": "default_vehicle:animations/m12.animation.json",
-  "icon": "haloomnimotive:textures/attachment/m12.png",  // 设计台列表图标
+  "icon": "default_vehicle:textures/hud/m12.png",  // 设计台底盘卡片 + 右上角已选图标（约定 118×66、透明背景）
   "mass": 2345,        // 底盘基础质量（最终 = 底盘 + 配件 × number）
   "health": 100,
   "reliability": 0.5,  // 伤害减免率（0..1，可负）
-  "physics": "vehicle_wheel",   // 决定用哪套物理；本模组现只有 vehicle_wheel
+  "physics": "vehicle_wheel",   // 决定用哪套物理：vehicle_wheel（轮式）/ vehicle_track（履带，见 new-physics.md §11）
   "turning radius": 8, // 转向半径（基础）
   "tank size": 1000,
-  "engine efficiency": 1,   // 传动效率：只乘在轮上力上（影响加速），【不再封顶极速】
+  "engine efficiency": 1,   // 传动效率：只乘在轮上力上（不封顶极速）
+  "breaking efficiency": 1, // 制动效率（可选）：乘在自然滑行减速与刹车上（含手刹/倒车刹停）
   "attachments": { ... },   // 配件标签目录（见下）
   "default appearance": ["base","decal"],  // 默认显示的骨
   "recipe": ["minecraft:iron_block 3", ...],   // 底盘制作材料
@@ -147,7 +148,7 @@
 ```
 
 `attachments` 里每个键是一个**配件标签**（如 `"medium wheel"`、`"car engine"`、`"transmission"`、`"turbocharger"`、`"vertical turret"`）。可含：
-- `bone`：字符串 = 配件外观绑定的骨；或对象 = 轮子 6 骨（`left/right front steering wheel` 前转向轮、`left/right rear steering wheel` 后转向轮、`left/right wheel` 普通轮）。
+- `bone`：字符串 = 配件外观绑定的骨；或对象 = 轮子 6 骨（`left/right front steering wheel` 前转向轮、`left/right rear steering wheel` 后转向轮、`left/right wheel` 普通轮）。每个槽位的值可以是一个骨骼名，也可以是**骨骼名数组**（履带每条侧绑全部负重轮）。
 - `appearance cover`：恒显示的覆盖骨（配合 `visibility:false` 做“配件不渲染但骨显示”）。
 - `visibility`：配件外观是否渲染（无 bone 默认 false）。
 - `incompatible`: 不兼容的**标签**列表。
@@ -253,14 +254,16 @@
 
 `design_desk`、`lathe` 是大方块：主格 `DesignDeskBlock`/`LatheBlock` + 若干 `CollisionFillerBlock` 隐形填充格组成（水平朝向 `FACING`）。主块与填充块都继承/配合 `MultiBlockHorizontalBlock`。交互时填充格把右键**转发给主块**（`useMachine` → 主块 `useWithoutItem`），保证任何格子点都走同一套逻辑。
 
-### 7.2 设计台 GUI（menu/client/DesignDeskScreen + GuiViewport 系）
+### 7.2 设计台 GUI（menu/client/DesignDeskScreen）
 
-- 画布 170×128 逻辑坐标 ×2 缩放；不画背景，**3D 载具模型作全屏背景**。区域：左文字信息区、右下底盘区（类型/名称 ↑↓ 循环）、底部配件区（《→》切标签/切配件）、生成按钮在配件区上方（可生成才显示）。
-- 状态：`bases / typeBases / currentChassisIndex / currentTagIndex / selection(tag→partId)`；`cachedResolved` 缓存解析结果；变更会脏化缓存与 3D 视口。
+- 画布 **720×405 设计坐标**；除 `smooth_dark_bg.png` 拉伸铺满整个窗口外，其余元素**等比缩放并居中**（不拉伸）。这一版是**纯页签式菜单**：不再渲染 3D 模型，也不再显示极速/重量等数值摘要。
+- 顶部：`(0,123)` 的 720×16 `white_line_bg.png` 亮条（页签文字就压在它上面）；`(58,89)` 的 364×26 `design_station_text.png` 标题。
+- 页签：`(58,127)` 起，9px 高文字、每个按钮间距 18px。内容 = **底盘** + 当前底盘的全部配件槽位（`cover.attachments` 等树形子槽随配件出现），可生成时在末尾追加 **生成设计**。未选亮灰、当前页白色带阴影、缺必选件/冲突的页签标红。
+- 卡片网格：`(58,147)` 起，118×66、横纵间距 4px、5 列 × 3 行。底盘页列全部底盘；配件页列该槽位的可选件（按配件 **id 字典序**排列；点已选中的卡片再点一次即取消选择），选中卡背景换成 `designh5_btnsec.png`；生成设计页只留一个卡片（**显示当前底盘 icon**），**悬停显示车辆详细**（底盘 / 引擎 / 极速 / 0-100 / 重量 / 可靠性 / 生命值 / 跨越高度 / 爬坡极限），点击写入蓝图并**自动关闭 GUI**。
+- 悬停任意按钮在光标处显示名称。卡片不画文字；**底盘卡片**/写了 `icon` 的配件卡会在卡片背景上叠画图标（118×66 的 1:1；其它尺寸等比缩放并居中，不拉伸），选中卡的黄角/边框从图标透明处透出。
+- 右上角 **已选图标条**：已选底盘 + 各已选配件的 `icon` 等比缩到 18px 高、4px 间距，顶部 y=38、整体右边缘 x=662，向左排列；**悬停某个小图标会在光标处显示对应底盘/配件名称**。当前只有 3 个底盘有 icon，所以通常只看到当前底盘一个；给配件 JSON 写 `"icon"` 后会自动加入。状态仍为 `bases / selectedChassis / tags / currentTagIndex / selection(tag→partId)`，缓存与蓝图载入/生成逻辑不变。
 - 载入已写蓝图会还原其设计；无蓝图（副手/主手都没有）不打开 GUI，而是服务端发 `DesignDeskHintPayload` → 客户端物品栏上方提示“需要蓝图”。
-- 3D 预览：`VehicleViewport`（真车渲染，轨道相机，切标签镜头聚焦对应骨）、`ModelViewport`（通用 GeoModel 视口基类）共享 `GuiViewport`（相机/拖拽/缩放）。
-- 信息区 8 行摘要（底盘/引擎/极速/0-100/重量/可靠性/生命值/跨越高度），缺失必选配件黄字提示，可自动换行。
-  其中**极速与 0-100 来自动力总成**（有引擎+变速箱时用 `Powertrain` 算：极速 = 末挡到红线，0-100 是无头仿真且计入整车质量），所以**换轮胎/变速箱/涡轮都会让这两个数字变化**；没装变速箱时回退到旧曲线算法。
+- 旧的 3D 视口类（`GuiViewport` / `ModelViewport` / `VehicleViewport`）仍留在代码里，但设计台已不再使用；`DesignDeskScreen` 也不再计算摘要，因此极速/0-100/爬坡等数值只保留在文档与实车/HUD 中。
 
 ### 7.3 车床 GUI（menu/client/LatheScreen + LatheMenu）
 
@@ -268,15 +271,15 @@
 
 ### 7.4 炮塔 / 武器
 
-炮塔就是普通配件（tag `vertical turret`），占用底盘的炮塔槽位，其 `"index"` 对应某个座位的 `"turret index"`——**坐进那个座位的人就是炮手**。
+炮塔分三层：底盘的炮塔槽位 -> 炮塔底座（tag `vertical turret` / `mini turret`）-> 武器（tag `medium weapon` / `light weapon`）。底座的 `"index"` 对应某个座位的 `"turret index"`——**坐进那个座位的人就是炮手**；武器由底座自己的 `attachments` 子槽挂载（设计台选中底座后会出现武器行）。
 
-- **回转**：`yawspeed`/`pitchspeed`（度/秒）+ `yawlimits`/`pitchlimits`。炮塔按速度转向而不是瞬间跟手，打的是"当前炮口指向"而不是"准心方向"。
-- **相机**：`view` 定义炮手第一/第三人称机位；`crosshair` 是投影准心贴图。**按住右键开镜**时相机中心绑定到投影准心（实际弹着点），视角跟随炮塔的当前落点；原本固定在屏幕中心的准心变成跟随鼠标请求的游走标记（用于观察炮塔还在往哪转）。
-- **武器**：`weapon` 数组（目前只取第一项驱动开火）——弹药、`rpm`、热量/过热、伤害、初速、散布、射程与伤害衰减，以及：
-  - `magazine size` / `reload time` / `reload amount`：写了 `magazine size` 就变成**弹匣供弹**（开火从弹匣扣、不满自动逐发装填），不写就是弹链（每发直接从背包扣）；
+- **回转**：`yawspeed`/`pitchspeed`（度/秒）+ `yawlimits`/`pitchlimits`。三层都写时**逐字段以最深的武器为准**，武器没写的字段回退到底座、再回退到槽位。炮塔按速度转向而不是瞬间跟手，打的是"当前炮口指向"而不是"准心方向"。
+- **相机**：`view` 定义炮手第一/第三人称机位（坐标单位是格，详见 [turret-view.md](turret-view.md)）；`crosshair` 是投影准心贴图。**按住右键开镜**时相机保持**固定中心准星**（FOV 与鼠标灵敏度在 0.25 秒内平滑过渡，灵敏度按 1.778/有效除数缩放；`screen cover.sound` 的 zoomin/zoomout 在开关镜时播放）（车体倾斜/伤害抖动后的鼠标视角），不再跟随投影准心；投影准心仍画在炮塔当前指向的预测弹着点，开镜时作为偏离指示（炮塔以 `yawspeed`/`pitchspeed` 追固定中心）。`view.stabilizer: true` 时进一步滤掉车体速度方向、俯仰/滚转、伤害抖动和速度 FOV，并让炮塔保持世界朝向（稳定器）。`view.first-person offset` 的 `hide hand` / `hide inventory` 可在第一人称隐藏手与快捷栏/经验条；`screen cover` 可画全屏镜筒遮罩（`default texture`/`zoom texture` 都支持单个或多个贴图，列表索引 0 在最上层；`zoom texture` 在开镜 0.25 秒内淡入；stretch 选项详见 turret-view.md）。
+- **武器**：`weapon` 数组按层级**拼接**——炮手按 **V** 循环选择，选中项驱动开火、弹道、热量/过热。底盘-重型炮塔（index 0）-m808 炮塔（继承 0）-轻型炮塔（继承 0）这类结构下，index 0 会同时拥有 m808 的 AP/HE 与轻武器的 1 把，共 3 把；选中哪把就用哪一层的 view/muzzle/crosshair（子层没写的字段从父层继承）。**每条武器站 = 一个挂载 + 它的 `index`**：`index` 就是"谁操作"，座位里 `"turret index"` 相同的人操作这条站；不同挂载要给**不同** `index`，否则两条站抢同一个炮手（会告警）。一条站内的多个 `weapon` 按层级拼接、共用一个选择（V），而**不同站之间互相独立**——各自的瞄准角、转速/限位、热量、OBB、声音、模型。</br>右上角武器 HUD 直接用每把武器 `texture.hud texture` 的图标（标准 128×48）：当前武器按 0.5×（64×24）放在速度表右侧，下一把武器再 0.7×（45×17）右对齐贴在上方（当前图标右上角 = 下一图标右下角）。当前图标下方显示弹药：弹匣供弹为 `当前装弹 / 备弹`，弹链供弹只显示备弹；备弹 >9999 或创造模式显示 `INF`。屏幕中心准心处叠加武器热量条：`assets/haloomnimotive/textures/hud/heat/crosshair_heat0..24.png`，0 = 热量 0，24 = 热量 100%。`magazine index` 相同的两把武器共用一个弹匣井，V 切换时会清空弹匣并按新武器重新装填；不写/-1 则各自保留余弹。V 切换时两张武器 HUD 图会用 0.25 秒交换位置（当前图缩小上移到“下一把”位，下一把图放大下移到“当前”位）。副武器槽可写 `"keep view": true`，让该槽位配件不覆盖父级相机 view（沿用主炮瞄具）。槽位还可写 `"cover": {...}` 强制覆盖所装配件的 view/traverse 参数（如 hide hand、zoom distance、screen cover、yawspeed/limits），优先级最高。字段包括弹药、`rpm`、伤害、初速、散布、射程与伤害衰减，以及可选的 `rpm start` / `rpm per shot` / `rpm cooldown`（连射从 rpm start 开始，每枪加速 rpm per shot 直到 rpm；达到 rpm 后连射期间保持满速不再冷却，直到松扳机/过热/弹空等连射结束才每 tick 回落 rpm cooldown 到 rpm start）。还有：
+  - `magazine size` / `reload time` / `reload amount`：写了 `magazine size` 就变成**弹匣供弹**（开火从弹匣扣、不满自动逐发装填），不写就是弹链（每发直接从背包扣）；`"magazine type": "ammo rack"` 是**自装填弹匣架**：无人/未被选中也静默装填、不消耗背包弹药，HUD 备弹显示 `INF`；`magazine index` 相同的武器切换仍会清空并重新装填；
   - `fire mode`：`automatic`（缺省）按住连发；`single`/`semi` 一次扳机一发；`rapid` **点射**——一次扳机按 `rapid number` 发一轮齐射，打完必须松手再按（按下去就承诺打完这一轮）；
   - `explosion`：命中时额外爆炸（`radius`/`damage`/`knockback`/`destroy blocks`）。
-- 开火键是**鼠标左键**（硬绑定），弹药品类见术语表与 [content.md](content.md) §1.1。
+- 开火键是**鼠标左键**（硬绑定）；**切换武器是 V**（仅多武器槽位有效），弹药品类见术语表与 [content.md](content.md) §1.1。
 - 逐字段注释见 [attachmentsdatasample.md](attachmentsdatasample.md) 的 `m41hmg` 段。
 
 ---
@@ -285,7 +288,8 @@
 
 | 命令 | 作用 |
 | --- | --- |
-| `/haloomi test [引擎] [变速箱] [涡轮]` | 在面前 2 格生成一辆 m12。不带参数 = `wheel_offroad` + `carengine_v8` + `balanced_suspension` + `balanced_electronic_devices` + `m41hmg`（**旧路径基准，无变速箱**）。带参数可指定配件，例如 `/haloomi test carengine_v8 trans_8sp turbo_std` |
+| `/haloomi test [引擎] [变速箱] [涡轮]` | 在面前 2 格生成一辆 m12。不带参数 = `wheel_offroad` + `carengine_v8` + `balanced_suspension` + `balanced_electronic_devices` + `vertical_turret` + `m41hmg`（**旧路径基准，无变速箱**）。带参数可指定配件，例如 `/haloomi test carengine_v8 trans_8sp turbo_std` |
+| `/haloomi track [引擎] [变速箱] [涡轮]` | 在面前 6 格生成一辆 m808（`vehicle_track`）。不带参数 = `track_std` + `heavy_dieselengine_v12` + `trans_heavy`，用来试履带差速转向/原地转向 |
 | `/haloomi fire` | 朝视线方向试射一发大口径子弹（弹道调试） |
 
 > 没有解锁 item 的命令；想解锁直接 `/give @s haloomnimotive:carkey` 等，或用创造标签页“光环全向驱动 / Halo OmniMotive”（图标车钥匙）。
@@ -326,7 +330,7 @@
 1. Blockbench 建模型/贴图/动画 → 放 `assets/<你的namespace>/geo|textures|animations`（内置包就用 `default_vehicle`）。
 2. `packs/default_vehicle/data/base/<id>.json`：仿 `m12.json` 写 id/model/texture/animation/physics=`vehicle_wheel`/attachments/recipe/passenger。
 3. 想让它能造：在对应 `attachments` 标签目录加配件文件（可复用现成配件或改）。
-4. 本地化底盘名 `haloomnimotive.base.<id>` 加到两个 `lang/*.json`；配件显示名放 `assets/default_vehicle/lang/part/<id>.json`。
+4. 本地化底盘名 `haloomnimotive.base.<id>` 加到六套 `lang/*.json`（en_us / zh_cn / ar_sa / fr_fr / ru_ru / es_es）；配件显示名放 `assets/default_vehicle/lang/part/<id>.json`，同样写六种语言（缺省回退 en_us）。
 5. 跑游戏用 `/haloomi test` 前先确保磁盘包副本同步（§6.3 注意）。
 
 ### 11.2 调驾驶手感
@@ -334,9 +338,10 @@
 改 `m12.json`/配件 JSON 的数值，无需改 Java：
 
 - **动力/极速**：引擎 `engine` 扭矩曲线（`idle rpm`/`redline`/`torque`）、变速箱 `gearbox`（`gears`/`final drive`/`reverse ratio`/`shift time`）、涡轮 `turbo`（`boost`/起压/满压/`lag`）、轮胎 `wheel radius`。**换挡转速不用填**（由引擎功率峰值自动推导）。详见 [powertrain.md](powertrain.md)。
-- **抓地/爬坡**：轮胎 `maximum lateral g`、`overcoming heights`。
+- **抓地/爬坡**：轮胎 `maximum lateral g`（抓地上限 + 滚阻）、`overcoming heights`（台阶）；坡度极限还受 `engine efficiency`、齿比与质量（动力上限）影响。
 - **转向**：底盘 `turning radius`、悬挂 `turning radius multiplier`、`high-speed steering lock`。
 - **传动效率**：底盘 `engine efficiency`（只影响加速，不封顶极速）。
+- **制动效率**：底盘 `breaking efficiency`（可选，默认 1；乘在自然滑行减速与刹车，含手刹与倒车刹停）。
 - **质量**：底盘 `mass` + 各配件 `mass`（轮胎按 `number` 计 4 个）。
 
 极限手感常量在 `VehicleWheelEntity` 顶部（换挡推力削减 `SHIFT_TORQUE_SCALE`、腾空空转 `AIRBORNE_SPINUP_SECONDS`、刹车/滑行常量等）。
@@ -400,7 +405,7 @@
 | content pack / 内容包 | 一个提供载具定义的目录/文件夹：`info` + `data`（+可选 `assets`） |
 | base / 底盘 | `data/base/<id>.json`：载具外壳 + 属性 + 配件目录 + 座位 |
 | attachment / 配件 / part | `data/attachments/<partType>/<id>.json`，带 `tag`，对应底盘某标签 |
-| partType | 配件所在文件夹名（`wheel`/`engine`/`suspension`/`other`…），也是实体 `parts` map 的键 |
+| partType | 配件所在文件夹名（`wheel`/`engine`/`suspension`/`other`…）；旧蓝图的 `parts` 键。新蓝图用槽位 tag 作键，避免同 partType 的副武器互相覆盖 |
 | tag / 标签 | 底盘 `attachments` 目录的键；决定配件绑骨/不兼容/是否必选 |
 | ResolvedVehicle | 底盘+已装配件的“最终解析结果”（物理用聚合值） |
 | vehicle_wheel | 通用轮式载具实体类型 |

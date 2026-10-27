@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 疣猪号 | 陆地-轮胎物理 | **已实现**（底盘 `m12`） |
 | 猫鼬号 | 陆地-轮胎物理 | 未开始 |
-| 天蝎号 | 陆地-履带物理 | 未开始（物理类型未实现） |
+| 天蝎号 | 陆地-履带物理 | **已实现**（底盘 `m808`，`vehicle_track`；配件多为占位） |
 | 猎鹰号 | 空中-直升机物理 | 未开始 |
 | 鹈鹕号 | 空中-固定翼物理 | 未开始 |
 | 幽灵号 | 地面-幽灵物理 | 未开始 |
@@ -26,14 +26,18 @@
 | 类型（配件 tag） | 现有配件 |
 | --- | --- |
 | 轮胎 `medium wheel` | `wheel_offroad` / `wheel_street` / `wheel_sport` / `wheel_race` / `wheel_drift` |
+| **履带 `track`**（新） | `track_std`（占位，m808 用；提供履带纵向附着/爬坡/滚动半径） |
 | 引擎 `car engine` | **汽油**：`carengine_l4` / `carengine_v6` / `carengine_l6` / `carengine_v8` / `carengine_v12`（高转、极速高）<br>**柴油**：`dieselengine_l4` / `dieselengine_v6` / `dieselengine_l6` / `dieselengine_v8` / `dieselengine_v12`（低转、扭矩大、极速低但更耐用）<br>**电动**：`electricmotor`（扭矩平台巨大、加速全场最快、极速全场最低、最重） |
+| **重型引擎 `heavy engine`** | `heavy_dieselengine_v12`（m808 专用：650–4800 rpm、峰值 **2500 N·m**、1400 kg、低转大扭矩，配 `trans_heavy`） |
 | **变速箱 `transmission`**（新） | `trans_4sp` / `trans_6sp` / `trans_8sp` / `trans_12sp`（四者极速相同，挡数越多加速越快、越重越贵，详见 [attachmentsdatasample.md](attachmentsdatasample.md)） |
+| **重型变速箱 `heavy transmission`**（新） | `trans_heavy`（m808 专用：**8 挡**、1 挡总齿比 200、第 8 挡 0.407 超速挡、极速约 **100 km/h**、**3 个倒挡** -10/-3.7/-1.35（最高约 30.2 km/h）、1 tick 换挡） |
 | **强制进气 `turbocharger`**（新） | `turbo_std`（单涡轮 +45%）、`turbo_twin`（双涡轮 +52%，起压更早迟滞更小）、`supercharger`（机械增压 +34%，**零迟滞**、怠速即建压）。三者共用同一槽位 |
 | 悬挂 `suspension` | `balanced_suspension` / `sensitive_suspension` / `stable_suspension` |
 | 前/后保险杠 `front bumper` / `rear bumper` | 各 3 款（lite / balanced / heavy） |
 | 电子设备 `electronic devices` | `balanced_` / `sensitive_` / `stable_electronic_devices`（电子稳定曲线） |
 | 额外油箱 `extra fuel tank` | `extra_tank` / `extra_gas_tank` |
-| 炮塔 `vertical turret` | `m41hmg`（重机枪）、`m68gau`（GAU 机炮，单发+爆炸）、`m79roc`（火箭发射器，弹匣装填） |
+| 炮塔底座 `vertical turret` / `mini turret` | `vertical_turret`（立式炮塔，自带模型与回转数据）、`mini_turret`（迷你炮塔，外观由底盘骨骼提供） |
+| 武器 `medium weapon` / `light weapon`（炮塔子槽） | `m41hmg`（重机枪）、`m68gau`（GAU 机炮，单发+爆炸）、`m79roc`（火箭发射器，弹匣装填）、`xm250grn`（轻武器，两个火箭） |
 
 **武器弹药物品**：`primer`（底火）、`large_caliber_bullet`（大口径子弹）、`ap_bullet_core`（穿甲弹芯）、
 `ap_bullet`（穿甲弹）、`fuse`（引信）、`rocket`（火箭弹）。配方见 `data/haloomnimotive/recipe/`。
@@ -110,7 +114,7 @@
 
 1. 玩家使用**设计台**（`design_desk`）方块打开 GUI；
 2. 选定底盘，并**逐个槽位选择配件**（槽位来自底盘 JSON 的 `attachments`，所以加了新配件类型就自动多一个槽位）；
-   界面实时显示**重量 / 极速 / 0-100 / 可靠性 / 生命值 / 爬坡高度**；
+   界面实时显示**重量 / 极速 / 0-100 / 可靠性 / 生命值 / 跨越高度 / 爬坡极限**；
 3. 填入**一张纸**，生成记录该配置的**蓝图**（`blue_print`）；
 4. 使用**车床**（`lathe`）方块，按蓝图与材料产出绑定数据的**车钥匙**（`carkey`）；
 5. 车钥匙右键地面**放出**载具，右键载具**收回**；钥匙记录载具的全部配置数据。
@@ -120,13 +124,16 @@
 
 ### 2.5 炮塔 / 武器系统（已实现）
 
-炮塔是普通配件（tag `vertical turret`），占用底盘的炮塔槽位，其 `index` 对应某个座位的 `turret index`。
+炮塔现在分三层：底盘的炮塔槽位 -> 炮塔底座（tag `vertical turret` / `mini turret`）-> 武器（tag `medium weapon` / `light weapon`）。
+底座的 `index` 对应某个座位的 `turret index`；武器由底座自己的 `attachments` 子槽挂载，模型画在底座的 `barrel` 骨上。
 数据驱动内容：
 
-- **回转**：`yawspeed` / `pitchspeed`（度/秒）+ `yawlimits` / `pitchlimits`（角度范围），炮塔按速度转向而不是瞬间跟手；
-- **相机**：`view` 定义第一/第三人称机位；`crosshair` 定义炮手准心贴图；
+- **回转**：`yawspeed` / `pitchspeed`（度/秒）+ `yawlimits` / `pitchlimits`（角度范围），按“最深一层优先”逐字段合并
+  （底盘槽位 -> 底座 -> 武器）；炮塔按速度转向而不是瞬间跟手；
+- **相机**：`view` 定义第一/第三人称机位；`crosshair` 定义炮手准心贴图；武器没写时回退到底座；
 - **武器**：`weapon` 数组，含弹药、射速、热量/过热、伤害、弹道、射程与伤害衰减、弹匣与装填、单发/全自动、命中爆炸；
-- 现有三款：`m41hmg`（重机枪）、`m68gau`（单发机炮 + 破坏地形的爆炸）、`m79roc`（弹匣逐发装填的火箭发射器）。
+- 底座：`vertical_turret` / `mini_turret`；武器：`m41hmg`（重机枪）、`m68gau`（单发机炮 + 破坏地形的爆炸）、
+  `m79roc`（弹匣逐发装填的火箭发射器）、`xm250grn`（轻武器，双发火箭）。
 
 ## 3. 待补充内容
 
@@ -138,6 +145,6 @@
 - [ ] 刹车配件（目前刹车只按抓地力与质量缩放）
 - [ ] 涂装 / 额外座位 / 储存的具体内容
 - [ ] 燃料消耗（`fuel` / `tank size` / `max fuel consumption` 目前**解析了但运行时从不读取**）
-- [ ] 履带 / 直升机 / 固定翼 / 幽灵 物理类型
+- [x] 履带物理（`vehicle_track`）—— 底盘 `m808`；直升机 / 固定翼 / 幽灵物理类型仍未实现
 - [ ] 猫鼬号等其余 5 种载具
 - [ ] 引擎声音（`RPM` 已同步，可作为接口；音效系统整体未建）

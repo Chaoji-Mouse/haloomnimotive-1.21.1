@@ -3,6 +3,7 @@
   "tag": "extra seats",
   "model": "default_vehicle:geo/appearance/ext_seats.json",
   "texture": "default_vehicle:textures/appearance/ext_seats.png",
+  "icon":"default_vehicle:textures/hud/balanced.png",
   "mass": 100,
   "health": 10,
   "reliability": -0.1,

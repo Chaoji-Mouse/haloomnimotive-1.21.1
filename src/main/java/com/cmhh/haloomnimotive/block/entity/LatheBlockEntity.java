@@ -51,6 +51,10 @@ public class LatheBlockEntity extends BlockEntity implements GeoBlockEntity, Men
         return this.cache;
     }
 
+    public SimpleContainer getMachineContainer() {
+        return this.machineContainer;
+    }
+
     @Override
     public Component getDisplayName() {
         return Component.translatable("block.haloomnimotive.lathe");
@@ -59,7 +63,7 @@ public class LatheBlockEntity extends BlockEntity implements GeoBlockEntity, Men
     @Nullable
     @Override
     public AbstractContainerMenu createMenu(int containerId, Inventory playerInventory, Player player) {
-        return new LatheMenu(containerId, playerInventory, this.machineContainer);
+        return new LatheMenu(containerId, playerInventory, this.machineContainer, this.worldPosition);
     }
 
     @Override

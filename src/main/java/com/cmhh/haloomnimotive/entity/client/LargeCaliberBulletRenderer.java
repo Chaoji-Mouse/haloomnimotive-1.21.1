@@ -7,6 +7,7 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.math.Axis;
 
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.entity.EntityRenderer;
@@ -15,6 +16,9 @@ import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.resources.ResourceLocation;
 
 import org.joml.Matrix4f;
+
+import java.util.HashSet;
+import java.util.Set;
 
 // Renders the large-caliber round in flight as a small camera-facing quad using the entity texture
 // (haloomnimotive:textures/entity/bullet.png) - a visible placeholder for the round. The turret pass
@@ -42,7 +46,7 @@ public class LargeCaliberBulletRenderer extends EntityRenderer<LargeCaliberBulle
         // names no texture - or names one the pack does not ship - keeps the built-in round (see
         // WeaponTextureSpec), so a typo can never show the missing-texture tile.
         ResourceLocation texture = entity.getLookTexture();
-        if (texture == null) {
+        if (texture == null || !textureAvailable(texture)) {
             texture = TEXTURE;
         }
         float size = entity.getLookSize();
@@ -78,6 +82,26 @@ public class LargeCaliberBulletRenderer extends EntityRenderer<LargeCaliberBulle
                 .setOverlay(OverlayTexture.NO_OVERLAY)
                 .setLight(0xF000F0)
                 .setNormal(pose, 0.0f, 0.0f, 1.0f);
+    }
+
+    // Client-side existence check: a pack typo must fall back to the built-in round instead of drawing the
+    // purple/black missing-texture tile. The server intentionally never performs this check (it has no client
+    // resource manager, and referencing Minecraft from common code breaks dedicated servers).
+    private static final Set<ResourceLocation> MISSING_LOGGED = new HashSet<>();
+
+    private static boolean textureAvailable(ResourceLocation texture) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.getResourceManager() == null) {
+            return true; // very early render / shutdown: let the texture manager handle it
+        }
+        if (mc.getResourceManager().getResource(texture).isPresent()) {
+            return true;
+        }
+        if (MISSING_LOGGED.add(texture)) {
+            HaloOmniMotive.LOGGER.warn("Weapon round texture {} is not in the resource pack - using the built-in round",
+                    texture);
+        }
+        return false;
     }
 
     @Override

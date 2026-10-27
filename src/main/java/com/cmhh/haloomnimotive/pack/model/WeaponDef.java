@@ -35,6 +35,12 @@ import net.minecraft.world.item.Items;
 public record WeaponDef(
         String ammo,
         int rpm,
+        // Optional spin-up (`rpm start` / `rpm per shot` / `rpm cooldown`): the first round of a burst
+        // leaves at `rpm start`; every shot adds `rpm per shot` (capped at `rpm`), and while not firing
+        // the current rate cools by `rpm cooldown` per tick back down to `rpm start`. -1 start = disabled.
+        int rpmStart,
+        int rpmPerShot,
+        int rpmCooldown,
         int heatPerShot,
         int heat,
         int cooldownTicks,
@@ -45,6 +51,10 @@ public record WeaponDef(
         double decayStart,
         int lifeTicks,
         String magazineType,
+        // `magazine index`: weapons with the SAME non-negative index share one magazine well. Switching
+        // between them empties the rack and starts a reload with the new ammo type (m808can AP/HE both use
+        // 0). -1/absent = an independent magazine, so switching preserves that weapon's rack.
+        int magazineIndex,
         int magazineSize,
         int reloadTimeTicks,
         int reloadAmount,
@@ -65,7 +75,22 @@ public record WeaponDef(
 
     // Rounds per tick -> ticks between shots. rpm 600 = 10 rps = one round every 2 ticks.
     public int intervalTicks() {
-        return Math.max(1, (int) Math.round(1200.0 / Math.max(1, this.rpm)));
+        return intervalTicksAt(this.rpm);
+    }
+
+    // Ticks between shots for an arbitrary (spin-up) rate. Always at least 1.
+    public int intervalTicksAt(float currentRpm) {
+        return Math.max(1, (int) Math.round(1200.0 / Math.max(1.0f, currentRpm)));
+    }
+
+    // A pack opts into spin-up by authoring `rpm start` (and normally `rpm per shot`/`rpm cooldown`).
+    public boolean spinUp() {
+        return this.rpmStart >= 0 || this.rpmPerShot > 0;
+    }
+
+    // The rate a burst starts at, clamped into [0, rpm]. `rpm` itself when the pack provided no start.
+    public int effectiveRpmStart() {
+        return this.rpmStart < 0 ? this.rpm : Math.min(this.rpmStart, this.rpm);
     }
 
     // Heat shed per tick, every tick (see VehicleWheelEntity.updateWeaponSlot). Firing adds `heatPerShot`
@@ -102,6 +127,12 @@ public record WeaponDef(
     // is the historical behaviour and what `magazine type: "chain"` describes.
     public boolean magazineFed() {
         return this.magazineSize > 0;
+    }
+
+    // `magazine type: "ammo rack"` is a self-loading rack: it tops itself up even with no gunner and
+    // while another weapon of the station is selected, and it does not draw from a player inventory.
+    public boolean ammoRack() {
+        return magazineFed() && "ammo rack".equalsIgnoreCase(this.magazineType.trim());
     }
 
     // The consumed round item (built-in registry; Items.AIR when the ammo id doesn't resolve).

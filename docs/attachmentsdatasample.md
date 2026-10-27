@@ -6,13 +6,33 @@
   "id": "wheel_offroad",
   # 这里的tag对应底盘的"attachments"中填入的支持配件标签
   "tag": "medium wheel",
+  # 【可选】"use tag"：本配件**算作**哪个标签（覆盖上面的 "tag"）。和槽位侧的 "use tag" 是同一件事的
+  #   两个方向：槽位侧写 "use tag" = "本槽位接受这个配件标签"；配件侧写 "use tag" = "本配件算这个标签"。
+  #   用途是让同一个配件标签能填进名字不同的槽位（例如底盘一级 "light weapon" 与 m808 座位架
+  #   cover.attachments 开的 "light weapon1" 各装一把）。两边都写时以**槽位侧**为准（匹配永远是
+  #   槽位.useTag == 配件.tag，配件侧只是改写了 配件.tag）。
+  # "use tag": "light weapon",
   "model": "default_vehicle:geo/appearance/wheel_offroad.json",
   "texture": "default_vehicle:textures/appearance/wheel_offroad.png",
+  # 【可选】"icon"：设计台配件卡与右上角“已选改装”图标条用的 ResourceLocation。
+  #   约定 118×66、透明背景（与卡片同尺寸）；卡片上等比适配，右上角等比缩到 18px 高。
+  #   不写 = 该配件没有图标（卡片与右上角都不画）。
+  # "icon": "default_vehicle:textures/hud/<id>.png",
   # 这里的质量是指单个配件的质量，最终载具质量为载具底盘+所有装载配件之和，对于轮胎质量为单个轮胎质量，需要在底盘中填入轮胎数量进行计算
   "mass": 30,
-  # 从底盘文档可以得知最终载具数值为所有配件之和，对于不应该存在对应数据加成的配件可以留空或者填为0
+  # 配件自己的**结构生命值**（不再是"给载具加血"）：装甲模型里，命中这个配件 OBB 的弹丸先从
+  # 这份 HP 里扣（每次最多扣该配件的 av×10），归零一次 → 损坏（50% HP、0AV、失去功能、材质变暗），
+  # 再归零 → 断裂（连子配件一起移除）。载具的 HP 只由**底盘**的 "health" 决定。
   "health": 0,
   "reliability": 0,
+  # 【可选】"armor"：这个配件**六个面各自的装甲值**（数值就是 AV，1 AV = 50mm；按毫米写先除以 50）。
+  #   写单个数字 = 六面同值；写对象则按面：front(+z) / rear(-z) / left(+x) / right(-x) / top(+y) / bottom(-y)。
+  #   它决定两件事：
+  #   ① 命中这个配件 OBB 的弹丸，用**被击中那个面**的 av 与 ap(=伤害/5) 比较算穿透倍率
+  #      （ap>av 130%、=av 100%、<av 时 max(0, 5-(av-ap)×10)%，差半个 AV 就完全打不穿）；
+  #   ② 一次命中这个配件最多吃掉该面 av×10 点伤害，溢出打到车体（本体 HP）。
+  #   不写/全 0 = 配件不吃结构伤害，命中全部算到车体（且 ap>av → 200%）。
+  "armor":{ "front":3, "rear":3, "left":3, "right":3, "top":3, "bottom":3 },
   # "maximum lateral g"是指此轮胎能在抓地为前提的情况下承受的最大侧向g，也就是说侧向g超过这个值载具将会发生甩尾，在物理写法中可以注意到想要从甩尾恢复到抓地需要将侧向g值降低到一定，这个值应该为"maximum lateral g"x0.5
   "maximum lateral g":0.8,
   # "overcoming heights"是指装载此轮胎载具最大爬坡高度
@@ -299,15 +319,105 @@
   }
 }
 
-# m41hmg（武器/炮塔类配件）
+# --- 炮塔/武器是三层结构：底盘 -> 炮塔底座 -> 武器 ---
+# 以前的写法是“底盘 -> 炮塔（模型+武器数据都在同一件配件上）”。现在拆成三层：
+#   1. 底盘 data/base/<id>.json 的 attachments.<槽位标签>（如 "vertical turret"）只负责
+#      挂点骨、index（对应座位的 "turret index"）、可选的外观 cover/hide 与可选的 traverse；
+#   2. 炮塔底座配件（tag 对上底盘槽位，如 vertical_turret）自带模型，并可用 "attachments" 再声明
+#      一个子槽（如 "medium weapon"）：子槽的 "bone" 指**底座模型自己的骨**（如 "barrel"）；
+#   3. 每一层都可以提供 weapon 数组；最终 WeaponMount.weapons 是各层按顺序**拼接**（如 m808 的 2 把 + 轻武器 1 把 = index0 共 3 把）。每把武器保留自己那一层的 view/muzzle/crosshair/traverse；
+#      子层没写的字段从父层继承（view 按 JSON 字段深合并，位置/轴向/稳定器/遮罩都可以只覆盖一部分）。
+#   3. 武器配件（tag 对上子槽，如 "medium weapon"）提供 weapon 数组、view/muzzle/crosshair，
+#      以及可选的 traverse 覆盖。它的模型画在底座模型的子骨上（炮管随底座 yaw + 自身 pitch）。
+#
+# 数据继承：每个字段按“最深一层写了谁就用谁”合并。转速/角度限制逐字段继承——
+#   底盘槽位的 yawspeed/pitchspeed/yawlimits/pitchlimits
+#     -> 底座配件的同名键
+#       -> 武器配件的同名键（最优先）
+# 例：vertical_turret 写 yawspeed/pitchspeed/yawlimits/pitchlimits；m41hmg 什么都不写 →
+# 完全继承底座；xm250grn 自己写 yawspeed/pitchspeed/yawlimits/pitchlimits → 以 xm250grn 为准。
+# view/muzzle/crosshair/weapon 同理：武器写了就用武器的，没写才回退到底座。
+# 设计台会按这个树展开槽位：选中炮塔底座后，"medium weapon" 行才出现，并紧跟在它下面。
+
+# vertical_turret（炮塔底座配件）
+{
+  "id": "vertical_turret",
+  "tag": "vertical turret",
+  "model": "default_vehicle:geo/appearance/vertical_turret.json",
+  "texture": "default_vehicle:textures/appearance/turret_hmg.png",
+  "mass": 15,
+  "health": 20,
+  "reliability": -0.05,
+  # 底座自己的回转数据；武器的同名键会逐字段覆盖它
+  "yawspeed": 180,
+  "pitchspeed": 180,
+  "yawlimits": [-180, 180],
+  "pitchlimits": [-30, 60],
+  "obb": [
+    {"position": [0, 0, 0], "size": [1.5, 2, 1.5], "bone": "turret"}
+  ],
+  # 子槽：tag = "medium weapon"，bone = 底座模型里的炮管骨
+  "attachments": {
+    "medium weapon": {
+      "bone": "barrel",
+      # "keep view"（可选，缺省 false）：true = 挂在这个槽位的配件**不覆盖父级相机 view**
+      #   （位置/开镜/稳定器/遮罩都保持父级），适合副武器沿用主炮瞄具；muzzle/crosshair 仍用配件自己的。
+      #   写在底盘槽位或零件的子槽都可以；不写 = 最深一层有 view 的配件生效。
+      "keep view": false,
+      # "cover"（可选）：本槽位**强制覆盖**所装配件参数，优先级最高。
+      #   traverse 字段（yawspeed/pitchspeed/yawlimits/pitchlimits）直接覆盖配件转速/限位；
+      #   view 字段可直接写（position/axial/hide hand/hide inventory/zoom distance/canzoom…），
+      #   也可写 "view": {...}（screen cover/sound/stabilizer 等）；只覆盖写到的字段，其余继承配件。
+      #   子槽 cover 只作用于挂在该槽位的配件（其子级继续继承）；底盘/顶层槽 cover 作用于整站。
+      #   "attachments": {...}（可选）：给**挂在本槽位的配件额外开子槽**（键/写法与配件的
+      #     "attachments" 完全一样，同一个解析器）。槽位写了同名标签就**覆盖**配件自己的那一条
+      #     （cover = 强制）。用途见底盘 m808 的 "extra seats"：装座位架时额外露出一个
+      #     "light weapon" 槽，绑到**底盘骨** "turret2_weapon"（迷你炮塔的武器骨），
+      #     于是没装迷你炮塔也能把轻武器架在那个位置。
+      #     · 骨名先在**父配件自己的模型**里找；找不到再到**底盘模型**里找（所以底盘上的
+      #       "turret2_weapon" 这种骨可用）。OBB 锚点随之落在该底盘骨上（yaw 绕本站的挂点骨、
+      #       pitch 绕该骨）。
+      #     · 只有**底盘槽位**的 cover.attachments 会生效（子槽里写它不会被注入）。
+      #     · 同一个子标签被多处方提供时的优先级：cover 注入的**压过**配件自己写的；同类之间
+      #       仍取层级最深的那一个（见 PackManager.findParentKey）。
+      #     · 如果这个标签**同时是一级槽位**（如 m808 既有一级 "light weapon" 槽，又在
+      #       "extra seats" 的 cover 里写了 "light weapon"）：覆盖它的槽位**装着东西时**，
+      #       一级槽位被**遮蔽**，配件改挂到覆盖槽位下（用 cover 那份 bone/参数）；覆盖槽位空出来
+      #       就自动回到一级槽位。所以同一把武器可以有两个备选落点，由装配关系决定用哪个。
+      #     · 注入出来的槽位里的武器属于**本槽位 `index` 那一条武器站**，与其它挂载**互相独立**：
+      #       各有自己的瞄准角、转速/限位、热量、OBB、声音、模型。所以每个挂载要给不同的 `index`
+      #       （m808 的 "extra seats" 用 `"index": 1`），否则两条站抢同一个炮手（会告警）。
+      #       每条站**各自瞄准**：每个炮手（座位 `"turret index"` 对上站号）的瞄准请求只驱动自己那条站，
+      "cover": {
+        "hide hand": true,
+        "hide inventory": true,
+        "zoom distance": 1.5,
+        "view": {
+          "screen cover": {
+            "default texture": ["default_vehicle:textures/hud/m808_screen.png"],
+            "stretch": true
+          }
+        },
+        "attachments": {
+          "light weapon": {
+            "bone": "turret2_weapon",
+            "visibility": true,
+            "keep view": true,
+            "cover": {"yawspeed": 180, "pitchspeed": 180, "yawlimits": [-120, 120], "pitchlimits": [-15, 60]}
+          }
+        }
+      },
+      "visibility": true,
+      "nonessential": true
+    }
+  }
+}
+
+# m41hmg（武器类配件：挂在炮塔底座的 "medium weapon" 子槽）
 {
   "id": "m41hmg",
-  # tag对应底盘"attachments"里的炮塔挂点标签，炮塔挂点的"index"决定它占用哪个炮手座（座位里的"turret index"）
-  # 该标签的槽位还可以用 "appearance cover"（显示底盘哪些骨骼；**一个名字或一个数组**）与
-  # "appearance hide"（装上本配件时**隐藏**底盘哪些骨骼，优先于 cover 与 "default appearance"）来改外观，
-  # 详见 docs/m12datasample.md。两者的骨骼都指**底盘模型**自己的骨骼：像 xm250grn 这样整块外观都由底盘
-  # 骨骼提供的配件（model 为空、槽位无 "bone"、"visibility":false），就是靠 "appearance cover" 显形的。
-  "tag": "vertical turret",
+  # tag 对应炮塔底座的 "attachments" 子槽标签，而不是底盘的一级槽位
+  "tag": "medium weapon",
   "model": "default_vehicle:geo/appearance/turret_hmg.json",
   "texture": "default_vehicle:textures/appearance/turret_hmg.png",
   # "crosshair"是炮手HUD上投影准心用的贴图（画在预测弹着点上）；不填则不画，路径错误会显示紫黑格
@@ -322,24 +432,33 @@
   "health": 20,
   "reliability": -0.1,
 
-  # --- 炮塔回转（度/秒，以及角度限制）---
-  # "yawspeed"/"pitchspeed"是炮塔偏航/俯仰的最大回转速度，单位度/秒（20tick=1秒，30即每tick最多转1.5度）。
-  # 炮塔不会瞬间跟手：它每tick朝炮手请求的方向（固定准心那条射线）转，转到哪打哪，而不是立刻打到准心处。
-  # 不填该项（或写0）表示不限制，直接跟手（旧行为）。
-  "yawspeed": 30,
-  "pitchspeed": 30,
-  # "yawlimits"是偏航角范围[最小,最大]，相对车头（同炮塔同步的偏航角），[-180,180]即整圈
-  "yawlimits": [-180, 180],
-  # "pitchlimits"是俯仰范围[最小,最大]，单位度，向上为正：[-30,60]即最多下俯30度、上仰60度。
-  # 超出范围时炮塔停在边界上，此时开火打在边界方向，而不是准心处
-  "pitchlimits": [-30, 60],
+  # --- 炮塔回转（度/秒，以及角度限制）——可选覆盖 ---
+  # 本配件完全不写这些键 → 继承炮塔底座的 yawspeed/pitchspeed/yawlimits/pitchlimits。
+  # 只写其中一部分也可以：例如只写 "yawspeed": 90，则转速用 90，角度仍继承底座。
+  # 写成 0 表示不限制、直接跟手（旧行为）。
+  # "yawlimits" 是相对车头的 [最小,最大]；"pitchlimits" 向上为正。
+  # 完整覆盖示例见 xm250grn（它自己写了 90/90、[-15,15]、[0,10]）。
 
   # "view"是炮手相机机位（相对炮塔原点，即底盘炮塔挂点骨骼的pivot）；"first-person offset"用于第一人称，
   # "third-person offset"用于第三人称环绕机位。
-  # ⚠️ "view" 是**可选的覆盖**：**不写 view（或写了但缺对应的 offset）＝不覆盖视角，用该座自己的视角**
+  # 单位是**格（1 = 1 格）**，不是模型单位/16；+Y 向上，+Z 向前。完整字段、轴向链、回退规则、
+  # 常见坑见 [turret-view.md](turret-view.md)。
+  # ⚠️ "view" 是**整对象子件优先**：武器写了 view 就用武器的，没写才回退到底座的 view；不是逐字段合并。
+  #    不写 view（或写了但缺对应的 offset）＝该 offset 不覆盖，用该座自己的视角
   #    （座位 JSON 里的 "advanced first-person offset" / "advanced third-person offset"，见
-  #    docs/m12datasample.md）。两个 offset 各自独立判断，所以"只写第一人称、第三人称沿用座位"也是合法的。
-  #    例：xm250grn 没有 "view" → 炮手就用座位原本的机位（司机兼炮手时就是驾驶座视角）。
+  #    docs/m12datasample.md）。两个 offset 各自独立判断，所以"只写第一人称、第三人称沿用座位"是合法的。
+  #    例：xm250grn 的 view 只写 canzoom/zoom distance，没有 position → 眼睛仍用座位机位，但右键能开镜。
+  # "stabilizer": true（可选，写在 view 顶层）→ 炮塔稳定器：视角不跟车体速度方向/俯仰/滚转/伤害抖动/
+  #    速度 FOV，炮塔保持世界朝向。详见 [turret-view.md](turret-view.md#7-稳定器stabilizer)。
+  # "screen cover"（可选，写在 first-person offset 内）：第一人称镜筒遮罩。对象写法：
+  #    {"default texture": "..." 或 ["...","..."], "zoom texture": "", "stretch": true, "zoom stretch": false}
+  #    多个贴图按列表叠加，**索引 0 在最上层**（从末尾往 0 画）；zoom texture 在开镜 0.25s 内淡入；只在第一人称绘制；透明区域露世界；
+  #    先画遮罩再画准心。详见 [turret-view.md](turret-view.md#53-屏幕遮罩screen-cover)。
+  # "sound"（可选，写在 first-person offset 内）：右键开关镜的音效：
+  #    {"zoomin":"...sounds/hud/zoomin", "zoomout":"...sounds/hud/zoomout", "volume":1}
+  #    .ogg 放包 assets/<ns>/sounds/...，不需要 sounds.json。
+  # "hide hand" / "hide inventory"（可选，写在 first-person offset 内）：第一人称隐藏手/手持物，
+  #    以及快捷栏、经验条/等级、选中物品名。只对本地炮手第一人称生效，不禁用物品栏界面。
   "view": {
     "first-person offset": {
       "position": [0, 2, 1.2],
@@ -358,12 +477,22 @@
     "axial yaw": [0, 0, 0],
     "axial pitch": [0, 1.25, 1]
   },
-  # "weapon"数组里的每一项是一门武器；目前只取第一项驱动开火，字段含义见下
+  # "weapon"数组里的每一项是一门武器；炮手按 V 循环选择，选中项驱动开火/弹道/热量和右上角武器 HUD，字段含义见下
   "weapon": [
     {
       "ammo": "large_caliber_bullet",
       # rpm: 每分钟射速，决定两发之间的间隔（1200/rpm tick）
       "rpm": 600,
+      # 可选连射加速（三项通常一起写）：
+      #   "rpm start"：连射第一发的射速；
+      #   "rpm per shot"：每开一枪增加的射速，最高到 "rpm"；
+      #   "rpm cooldown"：不处于连射状态（松扳机/过热）时每 tick 回落的射速，最低回到 "rpm start"。
+      # 达到 "rpm" 后，只要连射还在继续，就保持满射速、不再扣 rpm cooldown；直到松扳机、过热、
+      # 弹匣/弹链打空、切武器等连射结束，才开始回落。
+      # 不写这三项 = 固定 "rpm" 射速。
+      "rpm start": 300,
+      "rpm per shot": 60,
+      "rpm cooldown": 20,
       # "heat per shot": 每发增加的热度；"heat": 过热阈值；"cooldown": 每tick散掉的热度
       # “每tick”是字面意思——开火也照散，扳机按住不停。所以每发的净热量是
       # heat per shot - cooldown × 每发间隔(1200/rpm tick)：
@@ -379,10 +508,15 @@
       # "range": 弹丸飞行的最大距离（米），伤害从"decay start"处开始线性衰减到"range"处为0
       "range": 128,
       "decay start": 64,
-      # "magazine type": 供弹方式，仅作说明用，不参与逻辑（"chain" 弹链 / "ammo rack" 弹匣架）
+      # "magazine type": 供弹方式（"chain" 弹链 / "ammo rack" 弹匣架）。
+      #   "ammo rack" = 自装填弹匣架：不需要炮手、不需要背包弹药，静默自动补弹；
+      #   即使没被选中或无人操控也会继续装填，HUD 备弹显示 INF。
+      #   其它弹匣类型（如不写）仍从炮手背包扣弹，无人时暂停。
       "magazine type": "chain",
+      # "magazine index"（可选，缺省 -1）：相同非负 index 的武器共用一个弹匣井；在它们之间切换会
+      # 清空弹匣并按新武器重新装填（reload time 计时）。不写/-1 = 各自独立弹匣，切换时保留各自余弹。
       # "magazine size": 弹匣容量。写了这个字段（>0）这杆枪才变成弹匣供弹：开火从弹匣里扣，
-      # 打完要从背包一发发装回去；不写则维持弹链供弹（每发直接从背包扣，即上面 chain 的行为）
+      # 打完按 magazine type 的规则装回去；不写则维持弹链供弹（每发直接从背包扣，即上面 chain 的行为）
       "magazine size": 6,
       # "reload time": 每个装填周期耗时，单位是 tick（注意与 "life" 的秒不同）
       "reload time": 20,
@@ -393,7 +527,7 @@
       # 所以按住扳机时，打空后的持续射速由 "reload time" 决定（6 发弹匣 / 20 tick = 1 发每秒），
       # 想拉开"打一轮、歇一下"的节奏就调大 "reload time" 或调小 "magazine size"。
       # 载具造出来时弹匣是满的；创造模式同样扣弹匣、同样装填，只是弹药凭空来，方便测试；
-      # 无人操作时无从扣弹，装填暂停等待
+      # "ammo rack" 无人/未选中也自装填；其它弹匣类型无人时暂停等待
       # "fire mode" 决定"扳机怎么变成子弹"，三选一：
       #   "automatic"（缺省）按住扳机持续射击，射速由 "rpm" 决定；
       #   "single" / "semi" 一次扳机只出一发，必须松手再按才能打下一发；
@@ -408,6 +542,18 @@
       "rapid number": 2,
       # "life": 弹丸存活秒数
       "life": 1,
+      # "texture"（可选）：弹丸贴图/大小、枪口闪光，以及右上角武器 HUD 的图标
+      #   "entity_texture" 飞行中的弹丸贴图；"texture_size" 半径（格）
+      #   "flash_texture"/"flash_size" 枪口闪光
+      #   "hud texture" 武器 HUD 图标（标准 128×48）：当前武器按 0.5×（64×24）绘制；下一把武器再按 0.7×；当前图标下方显示装弹/备弹（弹链只显示备弹，>9999 或创造 = INF）
+      #                 右对齐贴在上方（当前图标右上角 = 下一图标右下角）
+      "texture": {
+        "entity_texture": "default_vehicle:textures/weapon/shell.png",
+        "texture_size": 1,
+        "flash_texture": "default_vehicle:textures/weapon/flash.png",
+        "flash_size": 0.5,
+        "hud texture": "default_vehicle:textures/hud/m808_ap.png"
+      },
       # "explosion"（可选）: 弹丸命中时额外产生一次爆炸，不写则只有动能直击
       "explosion": {
         # "radius": 爆炸威力，走原版爆炸语义：伤害/击退作用球半径为 radius*2 格，破方块范围约等于 radius

@@ -10,6 +10,9 @@ import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
 import com.cmhh.haloomnimotive.entity.client.SeatCameraAnchor;
 import com.cmhh.haloomnimotive.pack.model.ChassisSoundSpec;
 import com.cmhh.haloomnimotive.pack.model.PartSoundSpec;
+import com.cmhh.haloomnimotive.pack.model.WeaponDef;
+import com.cmhh.haloomnimotive.pack.model.WeaponEntry;
+import com.cmhh.haloomnimotive.pack.model.WeaponMount;
 import com.cmhh.haloomnimotive.pack.model.WeaponSoundSpec;
 
 import net.minecraft.client.Minecraft;
@@ -51,9 +54,9 @@ public final class VehicleSoundManager {
         // Highest attack/explosion counter seen for this vehicle, so the `hurt` one-shot fires on the CHANGE
         // rather than on every tick the vehicle happens to have been hit at some point.
         long lastHurtEvents;
-        // Same idea for weapon fire: the last shot counter seen, so each round's audio fires exactly once
-        // and the number of rounds fired between two client ticks is preserved.
-        long lastWeaponFired;
+        // Same idea for weapon fire: the last shot counter seen per STATION, so each round's audio fires
+        // exactly once, with that station's own weapon sound, at that station's own muzzle.
+        final Map<Integer, Long> lastFired = new HashMap<>();
     }
 
     private static final Map<Integer, State> STATES = new HashMap<>();
@@ -120,16 +123,25 @@ public final class VehicleSoundManager {
         // Same reasoning for the attack counter: read it before the earshot gate and remember it either way,
         // so a hit taken while out of range is consumed rather than replayed on the way back in.
         long hurtEvents = vehicle.getHurtEvents();
-        // Same for weapon fire: a burst fired out of earshot must not be replayed on the way back in.
-        long weaponFired = vehicle.getWeaponFiredEvents();
+        // Per STATION shot counters: each turret's audio must come from its own weapon specs at its own
+        // muzzle, so the client diffs a counter per station (`n<slot>` in the sync tag) instead of one
+        // vehicle-wide count. Read before the earshot gate and remembered either way, so a burst fired
+        // out of earshot is consumed rather than replayed on the way back in.
+        List<WeaponMount> mounts = vehicle.getWeaponMounts();
+        long[] shotsFired = new long[mounts.size()];
 
         State state = STATES.computeIfAbsent(vehicle.getId(), k -> new State());
         boolean wasHurt = hurtEvents != state.lastHurtEvents;
         state.lastHurtEvents = hurtEvents;
-        // The number of rounds fired since the last client tick. A counter rather than a flag keeps this
-        // exact even if the server fired more than one round between ticks.
-        long shotsFired = Math.max(0L, weaponFired - state.lastWeaponFired);
-        state.lastWeaponFired = weaponFired;
+        // A counter rather than a flag keeps this exact even if the server fired more than one round
+        // between two client ticks. First sight starts AT the current value, so a vehicle that already
+        // fired before it came into view does not replay that burst.
+        for (int i = 0; i < mounts.size(); i++) {
+            int slot = mounts.get(i).slotIndex();
+            long now = vehicle.getStationFiredEvents(slot);
+            Long last = state.lastFired.put(slot, now);
+            shotsFired[i] = last == null ? 0L : Math.max(0L, now - last);
+        }
 
         // Everything else costs per-vehicle work, so gate the rest on being in earshot. The state is kept
         // (rather than removed) so the slide edge is remembered while the vehicle is briefly out of range.
@@ -154,17 +166,20 @@ public final class VehicleSoundManager {
         if (wasHurt) {
             playRandomFrom(vehicle, spec.pickHurt(RANDOM), HURT_VOLUME, 1.0F);
         }
-        if (shotsFired > 0L) {
-            playWeaponFire(vehicle, shotsFired);
+        for (int i = 0; i < mounts.size(); i++) {
+            if (shotsFired[i] > 0L) {
+                playWeaponFire(vehicle, mounts.get(i), shotsFired[i]);
+            }
         }
 
         // --- Tire squeal (ONE shot per skid, on the rising edge) ---
         // The audio comes from the equipped WHEEL part (the tire is what skids); no wheel audio = no squeal.
         PartSoundSpec tire = vehicle.getTireSound();
+        // `onGround()` is not usable here: a remote client does not run move(), and its onGround flag stays
+        // false. The sliding state itself is only set while grounded on the authority that simulates physics.
         boolean sliding = tire != null && tire.folder() != null
                 && vehicle.getDisplaySpeed() > SKID_MIN_SPEED
-                && (vehicle.isDrifting() || vehicle.isWallSliding())
-                && vehicle.onGround();
+                && (vehicle.isDrifting() || vehicle.isWallSliding());
         if (sliding && !state.wasSliding) {
             // Only on the RISE: entering a slide (or switching from wall-scrape to drift) squeals once. Held
             // slides stay silent after that - the sound marks the loss of grip, it does not track it.
@@ -173,38 +188,37 @@ public final class VehicleSoundManager {
         state.wasSliding = sliding;
     }
 
-    // One shot's audio per round fired since the last tick, positioned at the TRUE barrel tip.
+    // One station's shots since the last client tick, each positioned at that station's TRUE barrel tip.
     //
     // The origin matters more here than for the other one-shots: a turret muzzle sits a couple of blocks out
     // from the vehicle's centre and swings with the aim, so anchoring the shot at the vehicle would smear the
-    // gun's direction. SeatCameraAnchor.muzzleWorld resolves the barrel tip from the same synced turret
-    // yaw/barrel pitch the round is actually fired along, and it is the SAME helper the projected crosshair
-    // uses, so the sound sits exactly where the rounds leave.
+    // gun's direction. SeatCameraAnchor.muzzleWorld resolves the barrel tip from the same PER-STATION synced
+    // turret yaw/barrel pitch the round is actually fired along, and it is the SAME helper the projected
+    // crosshair uses, so the sound sits exactly where the rounds leave.
+    //
+    // The weapon spec is the station's SELECTED weapon - the gun that actually fired - so two turrets with
+    // different `sound` blocks sound different, and one turret firing never plays the other one's audio.
     //
     // Falls back to the vehicle's centre when the part has no `muzzle` rig (a weapon fired from the seat has
     // no barrel to find) - audible, just not directional.
-    private static void playWeaponFire(VehicleWheelEntity vehicle, long shots) {
-        List<VehicleWheelEntity.WeaponSlot> slots = vehicle.getWeaponSlots();
-        if (slots.isEmpty()) {
-            return; // no weapons aboard at all: 99% of vehicles, and the walk above is not free
+    private static void playWeaponFire(VehicleWheelEntity vehicle, WeaponMount mount, long shots) {
+        WeaponEntry entry = mount.entry(vehicle.selectedWeaponIndex(mount.slotIndex(), mount.weapons().size()));
+        WeaponDef weapon = entry.weapon();
+        WeaponSoundSpec sound = weapon == null ? null : weapon.sound();
+        if (sound == null || sound.isEmpty()) {
+            return; // this weapon authored no audio
         }
-        for (VehicleWheelEntity.WeaponSlot slot : slots) {
-            WeaponSoundSpec sound = slot.weapon().sound();
-            if (sound == null || sound.isEmpty()) {
-                continue; // this weapon authored no audio
-            }
-            Vec3 muzzle = null;
-            if (slot.part().muzzle() != null) {
-                // partialTick 0: the shot is an EVENT, not an interpolated animation, so it belongs to the
-                // tick it happened on rather than to a fraction between two.
-                muzzle = SeatCameraAnchor.muzzleWorld(vehicle, slot.index(), slot.part().muzzle(), 0.0F);
-            }
-            double x = muzzle != null ? muzzle.x : vehicle.getX();
-            double y = muzzle != null ? muzzle.y : vehicle.getY() + 1.0;
-            double z = muzzle != null ? muzzle.z : vehicle.getZ();
-            for (long s = 0; s < shots; s++) {
-                playOne(sound.folder(), x, y, z, WEAPON_VOLUME * sound.volume(), weaponPitch());
-            }
+        Vec3 muzzle = null;
+        if (entry.muzzle() != null) {
+            // partialTick 0: the shot is an EVENT, not an interpolated animation, so it belongs to the
+            // tick it happened on rather than to a fraction between two.
+            muzzle = SeatCameraAnchor.muzzleWorld(vehicle, mount.slotIndex(), entry.muzzle(), 0.0F);
+        }
+        double x = muzzle != null ? muzzle.x : vehicle.getX();
+        double y = muzzle != null ? muzzle.y : vehicle.getY() + 1.0;
+        double z = muzzle != null ? muzzle.z : vehicle.getZ();
+        for (long s = 0; s < shots; s++) {
+            playOne(sound.folder(), x, y, z, WEAPON_VOLUME * sound.volume(), weaponPitch());
         }
     }
 

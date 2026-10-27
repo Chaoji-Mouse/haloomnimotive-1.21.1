@@ -90,6 +90,7 @@ com.cmhh.haloomnimotive
     "mass":3000, "health":100, "reliability":0.5, "physics":"vehicle_wheel",
     "turning radius":8,
     "engine efficiency":1,
+    "breaking efficiency":1,
     "high-speed steering lock":{"trigger speed ratio":0.5,"max lock ratio":0.7},
     "attachments":{ "<标签>": {"bone":"骨"或{6轮骨}, "appearance cover":"骨", "visibility":bool, "incompatible":["标签"]} },
     "recipe":["minecraft:iron_block 3"] }
@@ -113,18 +114,18 @@ com.cmhh.haloomnimotive
   - 变速箱：`gearbox`（`gears`/`final drive`/`reverse ratio`/`shift time`）
   - 强制进气：`turbo`（`boost`/`spin up ratio`/`full boost ratio`/`lag`；两个比例都相对红线，`lag` 0 = 无迟滞即机械增压）
   - 悬挂：`turning radius multiplier`/`high-speed steering lock`
-  - 电子设备：`electronic stability`；炮塔：`weapon`/`view`/`muzzle`/`crosshair`/`yawspeed` 等
+  - 电子设备：`electronic stability`；炮塔底座：模型 + `attachments` 子槽 + 可选 `yawspeed` 等；武器（子槽）：`weapon`/`view`/`muzzle`/`crosshair`/可选 `yawspeed` 等（三层逐字段以最深一层为准）
 
   `model`/`texture` 可省略（`visibility:false` 的配件靠底盘骨作外观覆盖——引擎、变速箱、涡轮这类内部件就是这样）。
-- **解析链**：实体 NBT `vehicle` + `parts`（`{partType: id}`）→ `PackManager.resolve(vehicleId, parts)` → 底盘 + 已装配配件 → 最终属性与渲染绑定。
+- **解析链**：实体 NBT `vehicle` + `parts`（新蓝图键为槽位 tag；旧 `{partType: id}` 兼容）→ `PackManager.resolve(vehicleId, parts)` → 底盘 + 已装配配件 → 最终属性与渲染绑定。
 - **命名空间冲突**：`custom_pack` 后列包覆盖前列（`default_vehicle` 默认在前）。
-- **包资产加载**：`<pack>/assets/` 注册为客户端资源包（`AddPackFindersEvent`，见 [architecture.md](architecture.md) §4.2）；model/texture 用包命名空间。**任何包（含内置 `default_vehicle`）的 assets 都要 `pack.mcmeta`**。
+- **包资产加载**：以**包根目录**为资源根注册客户端资源包（`AddPackFindersEvent`，见 [architecture.md](architecture.md) §4.2）；model/texture 用包命名空间。标准布局是 `<pack>/pack.mcmeta` + `<pack>/assets/<ns>/`；旧布局 `<pack>/assets/pack.mcmeta` 仍兼容。
 - **待设计项**：调教系统、错误降级细化。
 
 ## 5. 配置与翻译键规范
 
 - 配置：使用 NeoForge `ModConfigSpec`，现有骨架见 `Config.java`；
-- 翻译键：配置项键前缀 `haloomnimotive.configuration.*`，与 `en_us.json` 保持一致（新增语言可增加对应文件）。
+- 翻译键：配置项键前缀 `haloomnimotive.configuration.*`，与 `en_us.json` 保持一致。当前维护六套主语言文件：`en_us` / `zh_cn` / `ar_sa` / `fr_fr` / `ru_ru` / `es_es`，**键集与 `%s`/`%1$s` 占位符必须逐键一致**；内容包的配件显示名 `lang/part/<id>.json` 同样写这六种语言（缺省回退 `en_us`）。
 
 ## 6. 移植约定（Halo 载具包）
 

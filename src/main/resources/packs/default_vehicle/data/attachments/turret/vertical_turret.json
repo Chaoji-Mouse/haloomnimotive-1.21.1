@@ -1,0 +1,31 @@
+{
+  "id": "vertical_turret",
+  "tag": "vertical turret",
+  "model": "default_vehicle:geo/appearance/vertical_turret.json",
+  "texture": "default_vehicle:textures/appearance/turret_hmg.png",
+  "animation": "default_vehicle:animations/turret_hmg.animation.json",
+  "icon":"default_vehicle:textures/hud/wheel.png",
+  "mass": 15,
+  "health": 20,
+  "reliability": -0.05,
+  "yawspeed":180,
+  "pitchspeed":180,
+  "yawlimits":[-180,180],
+  "pitchlimits":[-30,60],
+  "obb":[
+    {"position":[0,1,0],"size":[1.5,2.5,1.5]}
+  ],
+  "attachments":{
+    "medium weapon":{
+      "bone":"barrel",
+      "visibility":true,
+      "nonessential":true
+    }
+  },
+  "recipe":[
+    "minecraft:iron_ingot 27",
+    "minecraft:slime_ball 6",
+    "minecraft:leather 1",
+    "minecraft:redstone 32"
+  ]
+}

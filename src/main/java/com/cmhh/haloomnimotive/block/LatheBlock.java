@@ -6,9 +6,11 @@ import com.mojang.serialization.MapCodec;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.world.Containers;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.MenuProvider;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
@@ -73,6 +75,44 @@ public class LatheBlock extends MultiBlockHorizontalBlock {
     @Override
     public RenderShape getRenderShape(BlockState state) {
         return RenderShape.INVISIBLE;
+    }
+
+    // Drop the blueprint/key held by the machine when the block is broken; otherwise those items vanish
+    // with the block entity.
+    @Override
+    public BlockState playerWillDestroy(Level level, BlockPos pos, BlockState state, Player player) {
+        if (!level.isClientSide) {
+            BlockEntity be = level.getBlockEntity(pos);
+            if (be instanceof LatheBlockEntity lathe) {
+                for (int i = 0; i < lathe.getMachineContainer().getContainerSize(); i++) {
+                    ItemStack stack = lathe.getMachineContainer().getItem(i);
+                    if (!stack.isEmpty()) {
+                        Containers.dropItemStack(level, pos.getX(), pos.getY(), pos.getZ(), stack.copy());
+                        lathe.getMachineContainer().setItem(i, ItemStack.EMPTY);
+                    }
+                }
+            }
+        }
+        return super.playerWillDestroy(level, pos, state, player);
+    }
+
+    // Also cover destruction paths that do not go through playerWillDestroy (e.g. breaking a filler
+    // cell, which destroys the master via Level.destroyBlock): drop whatever is still in the machine.
+    @Override
+    public void onRemove(BlockState state, Level level, BlockPos pos, BlockState newState, boolean isMoving) {
+        if (!level.isClientSide && !state.is(newState.getBlock())) {
+            BlockEntity be = level.getBlockEntity(pos);
+            if (be instanceof LatheBlockEntity lathe) {
+                for (int i = 0; i < lathe.getMachineContainer().getContainerSize(); i++) {
+                    ItemStack stack = lathe.getMachineContainer().getItem(i);
+                    if (!stack.isEmpty()) {
+                        Containers.dropItemStack(level, pos.getX(), pos.getY(), pos.getZ(), stack.copy());
+                        lathe.getMachineContainer().setItem(i, ItemStack.EMPTY);
+                    }
+                }
+            }
+        }
+        super.onRemove(state, level, pos, newState, isMoving);
     }
 
     // Right-click the master block to open the lathe GUI (the filler cells delegate here via

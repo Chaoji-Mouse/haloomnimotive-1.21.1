@@ -21,9 +21,12 @@ import net.minecraft.world.phys.Vec3;
 //   - "turret": the box takes the turret's horizontal (yaw) rotation;
 //   - "barrel": the box takes the barrel's vertical (pitch) rotation and then the turret's yaw
 //     (chassis -> turret -> barrel);
-//   - anything else / absent: no joint rotation, the box only follows the body.
-// Joints are honoured on PART entries only - they are the only ones with a bone anchor (chassis-body
-// and slot obbs are vehicle-local; a joint there is ignored with a warning).
+//   - anything else: no joint rotation, the box only follows the body.
+// ABSENT `bone` is auto-inferred from the part mounted in that slot:
+//   - a weapon part (non-empty `weapon`) -> "barrel";
+//   - a mount/part offering child slots (non-empty `attachments`) -> "turret";
+//   - a static accessory/wheel -> no joint (body only).
+// Slot-level OBBs infer the same way from the part mounted in the slot; chassis-body OBBs stay fixed.
 public record ObbDef(Vec3 center, Vec3 size, @Nullable String joint) {
 
     public Vec3 halfExtents() {

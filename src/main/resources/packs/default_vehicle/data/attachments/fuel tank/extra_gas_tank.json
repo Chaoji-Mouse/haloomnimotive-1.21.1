@@ -1,6 +1,7 @@
 {
   "id": "extra_gas_tank",
   "tag": "extra fuel tank",
+  "icon":"default_vehicle:textures/hud/balanced.png",
   "mass": 180,
   "health": -50,
   "reliability": -0.1,

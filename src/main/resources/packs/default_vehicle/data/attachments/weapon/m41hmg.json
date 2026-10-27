@@ -1,26 +1,23 @@
 {
   "id": "m41hmg",
-  "tag": "vertical turret",
+  "tag": "medium weapon",
   "model": "default_vehicle:geo/appearance/turret_hmg.json",
   "texture": "default_vehicle:textures/appearance/turret_hmg.png",
   "crosshair": "default_vehicle:textures/hud/crosshair_hmg.png",
   "crosshair center dot": "default_vehicle:textures/hud/center_dot1.png",
   "animation": "default_vehicle:animations/turret_hmg.animation.json",
+  "icon":"default_vehicle:textures/hud/hmg.png",
   "mass": 100,
   "health": 20,
   "reliability": -0.1,
-  "yawspeed":180,
-  "pitchspeed":180,
-  "yawlimits":[-180,180],
-  "pitchlimits":[-30,60],
-  "obb":[
-    {"position":[0,0,0],"size":[1.5,2,1.5],"bone":"turret"}
-  ],
   "weapon":[
     {
       "ammo":"large_caliber_bullet",
       "rpm": 600,
-      "heat per shot": 1,
+      "rpm start": 200,
+      "rpm per shot": 60,
+      "rpm cooldown": 20,
+      "heat per shot": 4,
       "heat": 100,
       "cooldown": 1,
       "damage": 6,
@@ -30,7 +27,7 @@
       "decay start": 64,
       "magazine type": "chain",
       "fire mode": "automatic",
-      "life":4,
+      "life":6,
       "sound": {
         "fire": "default_vehicle:sounds/appearance/weapon/hmg_fire",
         "hit": "default_vehicle:sounds/appearance/weapon/hit",
@@ -40,7 +37,8 @@
       },
       "texture": {
         "entity_texture": "default_vehicle:textures/weapon/shell.png",
-        "texture_size": 1
+        "texture_size": 1,
+        "hud texture": "default_vehicle:textures/hud/hmg_gun.png"
       }
     }
   ],
@@ -51,7 +49,20 @@
       "zoom distance":1.5,
       "axial rotation":true,
       "axial yaw":[0,0,0],
-      "axial pitch":[0,1.25,1]
+      "axial pitch":[0,1.25,1],
+      "hide hand":true,
+      "hide inventory":true,
+      "screen cover":{
+        "default texture":"",
+        "zoom texture":["default_vehicle:textures/hud/zoom_screen.png","default_vehicle:textures/hud/zoomdark_screen.png"],
+        "stretch":true,
+        "zoom stretch":true
+      },
+      "sound":{
+        "zoomin":"default_vehicle:sounds/hud/zoomin",
+        "zoomout":"default_vehicle:sounds/hud/zoomout",
+        "volume":1
+      }
     },
     "third-person offset":{
       "anchor":[0,2.5,0],

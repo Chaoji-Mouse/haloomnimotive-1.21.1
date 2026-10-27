@@ -1,6 +1,7 @@
 {
   "id": "lite_rear_bumper",
   "tag": "rear bumper",
+  "icon":"default_vehicle:textures/hud/sensitive.png",
   "mass": 10,
   "health": 30,
   "reliability": 0.05,

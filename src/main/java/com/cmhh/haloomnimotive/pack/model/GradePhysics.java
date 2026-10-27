@@ -135,4 +135,29 @@ public final class GradePhysics {
         double grip = (mu > 0.0 && Double.isFinite(mu)) ? mu : 1.0;
         return Math.toDegrees(Math.atan(grip));
     }
+
+    // The steepest grade the vehicle can ACTUALLY climb, in degrees. Two independent ceilings:
+    //
+    //   1. TRACTION (what the tires/tracks can hold): tan(theta) <= mu. This is the old
+    //      climbableGradeDeg() number, kept unchanged so a strong vehicle still reports exactly the
+    //      grip figure the pack docs talk about.
+    //   2. DRIVE (what the engine can push): the best low-speed wheel thrust has to beat gravity along
+    //      the slope, tan(theta) <= a_drive / g - Crr. `driveAccel` is that thrust in m/s^2 and already
+    //      contains the engine's torque curve, gearing, mass AND the chassis `engine efficiency`, so a
+    //      weak or low-efficiency drivetrain lowers the climb limit even on a high-grip tire.
+    //
+    // The lower of the two wins. Rolling resistance (Crr) is derived exactly as in resistance(): the
+    // same RR_COEFF, grip and REF_MASS/mass load ratio, so the two functions cannot disagree about the
+    // tire. Returns 0 when the vehicle cannot even overcome rolling resistance on the flat.
+    public static double maxClimbGradeDeg(double mu, double driveAccel, double mass) {
+        double grip = (mu > 0.0 && Double.isFinite(mu)) ? mu : 1.0;
+        double load = (mass > 0.0 && Double.isFinite(mass)) ? Math.max(0.1, REF_MASS / mass) : 1.0;
+        double crr = RR_COEFF * grip * load;
+        double tanDrive = (driveAccel > 0.0 && Double.isFinite(driveAccel) ? driveAccel : 0.0) / G - crr;
+        double tan = Math.min(grip, tanDrive);
+        if (!(tan > 0.0)) {
+            return 0.0;
+        }
+        return Math.min(MAX_GRADE_DEG, Math.toDegrees(Math.atan(tan)));
+    }
 }
