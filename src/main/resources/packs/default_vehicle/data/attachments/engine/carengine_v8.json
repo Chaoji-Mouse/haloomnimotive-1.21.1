@@ -29,7 +29,7 @@
     ]
   },
   "fuel":"gasoline",
-  "max fuel consumption":0.017,
+  "max fuel consumption":0.020,
   "recipe":[
     "minecraft:iron_block 1",
     "minecraft:redstone 5",

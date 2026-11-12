@@ -17,6 +17,8 @@ import org.lwjgl.glfw.GLFW;
 
 import com.cmhh.haloomnimotive.block.entity.client.DesignDeskRenderer;
 import com.cmhh.haloomnimotive.block.entity.client.LatheRenderer;
+import com.cmhh.haloomnimotive.block.entity.client.GasStationRenderer;
+import com.cmhh.haloomnimotive.block.entity.client.StudioCmdRenderer;
 import com.cmhh.haloomnimotive.client.sound.EngineSoundManager;
 import com.cmhh.haloomnimotive.client.sound.PackSoundInstance;
 import com.cmhh.haloomnimotive.client.sound.VehicleSoundManager;
@@ -30,6 +32,8 @@ import com.cmhh.haloomnimotive.entity.client.VehicleLightBloomRenderer;
 import com.cmhh.haloomnimotive.entity.client.VehicleWheelRenderer;
 import com.cmhh.haloomnimotive.menu.client.DesignDeskScreen;
 import com.cmhh.haloomnimotive.menu.client.LatheScreen;
+import com.cmhh.haloomnimotive.menu.client.StudioCmdScreen;
+import com.cmhh.haloomnimotive.menu.client.VehicleScreen;
 import com.cmhh.haloomnimotive.network.DismountVehiclePayload;
 import com.cmhh.haloomnimotive.network.GunnerAimPayload;
 import com.cmhh.haloomnimotive.network.SwitchSeatPayload;
@@ -81,6 +85,10 @@ import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.event.lifecycle.FMLClientSetupEvent;
+import net.minecraft.client.renderer.ItemBlockRenderTypes;
+import net.minecraft.client.renderer.RenderType;
+import net.neoforged.neoforge.client.extensions.common.IClientFluidTypeExtensions;
+import net.neoforged.neoforge.client.extensions.common.RegisterClientExtensionsEvent;
 import net.neoforged.neoforge.client.event.CalculatePlayerTurnEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.EntityRenderersEvent;
@@ -118,11 +126,15 @@ public class HaloOmniMotiveClient {
         modEventBus.addListener(HaloOmniMotiveClient::onAddPackFinders);
         // Register the design desk GUI screen (RegisterMenuScreensEvent is a MOD-bus event).
         modEventBus.addListener(HaloOmniMotiveClient::onRegisterMenuScreens);
+        // Fluid rendering extensions for the liquid fuels (RegisterClientExtensionsEvent is a MOD-bus event).
+        modEventBus.addListener(HaloOmniMotiveClient::onRegisterClientExtensions);
     }
 
     private static void registerRenderers(EntityRenderersEvent.RegisterRenderers event) {
         event.registerBlockEntityRenderer(HaloOmniMotive.DESIGN_DESK_BE.get(), DesignDeskRenderer::new);
         event.registerBlockEntityRenderer(HaloOmniMotive.LATHE_BE.get(), LatheRenderer::new);
+        event.registerBlockEntityRenderer(HaloOmniMotive.STUDIO_CMD_BE.get(), StudioCmdRenderer::new);
+        event.registerBlockEntityRenderer(HaloOmniMotive.GAS_STATION_BE.get(), GasStationRenderer::new);
         event.registerEntityRenderer(HaloOmniMotive.VEHICLE_WHEEL.get(), VehicleWheelRenderer::new);
         event.registerEntityRenderer(HaloOmniMotive.LARGE_CALIBER_BULLET_ENTITY.get(), LargeCaliberBulletRenderer::new);
     }
@@ -213,13 +225,57 @@ public class HaloOmniMotiveClient {
 
     @SubscribeEvent
     static void onClientSetup(FMLClientSetupEvent event) {
-        // Nothing yet; keep the hook for future client-side setup that needs the mod event bus.
+        // Diesel and gasoline render like water (translucent), not as solid blocks. Their textures and tint
+        // come from the client extensions below.
+        event.enqueueWork(() -> {
+            ItemBlockRenderTypes.setRenderLayer(HaloOmniMotive.DIESEL.get(), RenderType.translucent());
+            ItemBlockRenderTypes.setRenderLayer(HaloOmniMotive.FLOWING_DIESEL.get(), RenderType.translucent());
+            ItemBlockRenderTypes.setRenderLayer(HaloOmniMotive.GASOLINE.get(), RenderType.translucent());
+            ItemBlockRenderTypes.setRenderLayer(HaloOmniMotive.FLOWING_GASOLINE.get(), RenderType.translucent());
+        });
+    }
+
+    // --- Liquid fuels: fluid rendering -------------------------------------------------------------
+    // Both fuels reuse vanilla's WATER textures and are tinted, so no extra art is needed: diesel is a deep
+    // yellow, gasoline a pale off-white yellow. Alpha stays opaque - the translucent render layer above does
+    // the see-through part, exactly like water.
+    private static final ResourceLocation WATER_STILL =
+            ResourceLocation.withDefaultNamespace("block/water_still");
+    private static final ResourceLocation WATER_FLOW =
+            ResourceLocation.withDefaultNamespace("block/water_flow");
+    private static final int DIESEL_TINT = 0xFFB08A1E;
+    private static final int GASOLINE_TINT = 0xFFF7EDC0;
+
+    private static void onRegisterClientExtensions(RegisterClientExtensionsEvent event) {
+        event.registerFluidType(fuelExtensions(DIESEL_TINT), HaloOmniMotive.DIESEL_TYPE.get());
+        event.registerFluidType(fuelExtensions(GASOLINE_TINT), HaloOmniMotive.GASOLINE_TYPE.get());
+    }
+
+    private static IClientFluidTypeExtensions fuelExtensions(int tint) {
+        return new IClientFluidTypeExtensions() {
+            @Override
+            public ResourceLocation getStillTexture() {
+                return WATER_STILL;
+            }
+
+            @Override
+            public ResourceLocation getFlowingTexture() {
+                return WATER_FLOW;
+            }
+
+            @Override
+            public int getTintColor() {
+                return tint;
+            }
+        };
     }
 
     // Register the design desk + lathe GUI screens (RegisterMenuScreensEvent is a MOD-bus event).
     private static void onRegisterMenuScreens(RegisterMenuScreensEvent event) {
         event.register(HaloOmniMotive.DESIGN_DESK_MENU.get(), DesignDeskScreen::new);
         event.register(HaloOmniMotive.LATHE_MENU.get(), LatheScreen::new);
+        event.register(HaloOmniMotive.STUDIO_CMD_MENU.get(), StudioCmdScreen::new);
+        event.register(HaloOmniMotive.VEHICLE_MENU.get(), VehicleScreen::new);
     }
 
     // Speed HUD while driving a vehicle_wheel: bottom-right gauge (32px frame per speed step, frame 0-56
@@ -422,6 +478,52 @@ public class HaloOmniMotiveClient {
         int tx = x + (size - mc.font.width(text)) / 2;
         int ty = y + (size - mc.font.lineHeight) / 2;
         gui.drawString(mc.font, text, tx, ty, color);
+    }
+
+    // --- Malfunction HUD -----------------------------------------------------------------------------
+    // The active random malfunctions, as a vertical column of TEXT at the LEFT edge, centred vertically -
+    // seen by EVERY rider, not just the driver (the dial above is the driver's; a broken transmission is the
+    // whole crew's problem). The order is the repair order: fire, fuel leak, electronics, drivetrain.
+    // Text only, by request: no icons.
+    private static final int FAULT_TEXT_LEFT = 12;
+    private static final float FAULT_TEXT_SCALE = 1.5f;
+    private static final int FAULT_TEXT_GAP = 4; // gap between two lines, in screen px
+
+    @SubscribeEvent
+    static void onRenderFaultHud(RenderGuiEvent.Post event) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.level == null) {
+            return;
+        }
+        if (!(mc.player.getVehicle() instanceof VehicleWheelEntity vehicle)) {
+            return;
+        }
+        int mask = vehicle.malfunctionMask();
+        if (mask == 0) {
+            return;
+        }
+        int count = 0;
+        for (VehicleWheelEntity.Malfunction fault : VehicleWheelEntity.Malfunction.values()) {
+            if ((mask & fault.bit()) != 0) {
+                count++;
+            }
+        }
+        int lineHeight = Math.round(mc.font.lineHeight * FAULT_TEXT_SCALE) + FAULT_TEXT_GAP;
+        int y = (mc.getWindow().getGuiScaledHeight() - count * lineHeight + FAULT_TEXT_GAP) / 2;
+        GuiGraphics gui = event.getGuiGraphics();
+        for (VehicleWheelEntity.Malfunction fault : VehicleWheelEntity.Malfunction.values()) {
+            if ((mask & fault.bit()) == 0) {
+                continue;
+            }
+            Component line = Component.translatable("haloomnimotive.fault." + fault.id());
+            gui.pose().pushPose();
+            gui.pose().translate(FAULT_TEXT_LEFT, y, 0.0f);
+            gui.pose().scale(FAULT_TEXT_SCALE, FAULT_TEXT_SCALE, 1.0f);
+            // Always with the drop shadow: this sits on top of the world, not on a plate.
+            gui.drawString(mc.font, line, 0, 0, 0xFFFFFFFF, true);
+            gui.pose().popPose();
+            y += lineHeight;
+        }
     }
 
     // Gunner reticles HUD, on top of the frame. Independent of onRenderGui (that one returns early for

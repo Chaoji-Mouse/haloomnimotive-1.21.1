@@ -14,6 +14,7 @@ import com.cmhh.haloomnimotive.pack.model.Gearbox;
 import com.cmhh.haloomnimotive.pack.model.HitboxDef;
 import com.cmhh.haloomnimotive.pack.model.LightBloomDef;
 import com.cmhh.haloomnimotive.pack.model.ObbDef;
+import com.cmhh.haloomnimotive.pack.model.ObbUnit;
 import com.cmhh.haloomnimotive.pack.model.EngineSoundSpec;
 import com.cmhh.haloomnimotive.pack.model.Powertrain;
 import com.cmhh.haloomnimotive.pack.model.TorqueNode;
@@ -133,11 +134,9 @@ public final class PackManager {
         HaloOmniMotive.LOGGER.info("Content packs loaded: {} bases, {} attachment files",
                 baseVehicles.size(), attachments.values().stream().mapToInt(Map::size).sum());
     }
-
     private static void packIssue(String message) {
         LOAD_ISSUES.add(message);
     }
-
     // Number accessors that never throw on a wrong JSON type and reject NaN/Infinity. A malformed field
     // falls back to its default and the caller records a packIssue(), so one typo does not discard the
     // whole chassis/part file.
@@ -148,14 +147,12 @@ public final class PackManager {
         double value = o.get(key).getAsDouble();
         return Double.isFinite(value) ? value : fallback;
     }
-
     private static int intOr(JsonObject o, String key, int fallback) {
         if (!o.has(key) || !o.get(key).isJsonPrimitive() || !o.get(key).getAsJsonPrimitive().isNumber()) {
             return fallback;
         }
         return o.get(key).getAsInt();
     }
-
     // Sync every bundled pack from the mod classpath into config/haloomnimotive/packs/<name>/. The whole
     // pack is ENUMERATED (dev: the resources dir; packaged: the mod jar entries), so newly added data /
     // asset files sync automatically and there is no file list to maintain. A file that differs from the
@@ -221,7 +218,6 @@ public final class PackManager {
             }
         }
     }
-
     // Candidate filesystem roots for the bundled pack, in priority order. getResource can return null
     // for directories on some classloaders (NeoForge dev), so we also navigate from the code source
     // (IDE output dirs like bin/main, gradle build/resources/main) and the project source folder.
@@ -253,7 +249,6 @@ public final class PackManager {
         }
         // 3) Project root (gradle cwd).
         dirs.add(Paths.get("src", "main", "resources", "packs", packName));
-
         List<Path> valid = new ArrayList<>();
         for (Path d : dirs) {
             if (d != null && Files.isDirectory(d) && Files.exists(d.resolve("info")) && !valid.contains(d)) {
@@ -262,7 +257,6 @@ public final class PackManager {
         }
         return valid;
     }
-
     // NeoForge's "union" URL looks like: union:/abs/classes/%23191!packs/<name>/info.
     // Strip the protocol + the file-index marker to recover the classes directory.
     private static void addUnionCandidates(List<Path> dirs, URL url, String packName) {
@@ -287,7 +281,6 @@ public final class PackManager {
         } catch (Exception ignored) {
         }
     }
-
     private static void addFromBase(List<Path> dirs, Path base, String packName) {
         dirs.add(base.resolve("packs").resolve(packName)); // co-located resources (e.g. bin/main)
         Path p = base;
@@ -297,7 +290,6 @@ public final class PackManager {
             p = p.getParent();
         }
     }
-
     // Enumerate the bundled pack as {relativePath: bytes}. Works for a resources directory (dev) or the
     // mod jar (packaged launcher - the info URL there is NeoForge's union: protocol wrapping the jar).
     private static Map<String, byte[]> bundledPackFiles(String packName) {
@@ -315,7 +307,6 @@ public final class PackManager {
         }
         return null;
     }
-
     private static Path bundledPackJar(String packName) {
         try {
             Path jar = jarFromUrl(PackManager.class.getResource(BUNDLED_ROOT + packName + "/info"));
@@ -327,7 +318,6 @@ public final class PackManager {
         }
         return null;
     }
-
     // Recover the underlying .jar from a jar: or union: URL (NeoForge wraps files in "union" URLs).
     private static Path jarFromUrl(URL url) {
         if (url == null) {
@@ -364,7 +354,6 @@ public final class PackManager {
         }
         return null;
     }
-
     private static Map<String, byte[]> readDirFiles(Path dir) {
         Map<String, byte[]> files = new LinkedHashMap<>();
         try (var stream = Files.walk(dir)) {
@@ -378,7 +367,6 @@ public final class PackManager {
         }
         return files;
     }
-
     private static Map<String, byte[]> readJarFiles(Path jar, String prefix) {
         Map<String, byte[]> files = new LinkedHashMap<>();
         try (JarFile jarFile = new JarFile(jar.toFile())) {
@@ -399,10 +387,6 @@ public final class PackManager {
         }
         return files;
     }
-
-
-
-
     private static void loadPack(String packName) {
         // Load the bundled/classpath pack FIRST, then the disk pack: disk files override the bundled
         // ones (player edits win), while newly-added files that haven't reached disk yet still load
@@ -413,7 +397,6 @@ public final class PackManager {
             loadDiskPack(packName, disk);
         }
     }
-
     private static void loadDiskPack(String packName, Path folder) {
         Path baseDir = folder.resolve("data").resolve("base");
         if (Files.isDirectory(baseDir)) {
@@ -453,7 +436,6 @@ public final class PackManager {
         }
         loadPartLocalizations(folder);
     }
-
     // Read the pack's per-part localization files (<pack>/assets/<ns>/lang/part/<id>.json), each
     // {langCode: displayName}. Stored as partId -> (langCode -> name).
     private static void loadPartLocalizations(Path folder) {
@@ -468,7 +450,6 @@ public final class PackManager {
             HaloOmniMotive.LOGGER.error("Failed to list namespaces for part localizations in pack folder {}", folder, e);
         }
     }
-
     // Read every assets/<namespace>/lang/part/<id>.json of a pack. Scanning the namespace folders (rather
     // than hardcoding default_vehicle) is what lets third-party packs use their own namespace, which is the
     // whole point of the content-pack platform.
@@ -494,7 +475,6 @@ public final class PackManager {
             HaloOmniMotive.LOGGER.error("Failed to list part localizations in {}", langDir, e);
         }
     }
-
     // Localized display name for a part id, for the given language code (falls back to en_us, then null).
     public static String partLocalizedName(String partId, String lang) {
         init();
@@ -505,7 +485,6 @@ public final class PackManager {
         String name = byLang.get(lang);
         return name != null ? name : byLang.get("en_us");
     }
-
     // Load every file of the bundled pack straight from the classpath (dev: the resources dir on the
     // classpath; packaged: the mod jar entries), mirroring loadDiskPack. Enumerates the whole pack, so
     // newly-added files are loaded without touching any whitelist.
@@ -532,7 +511,6 @@ public final class PackManager {
         int after = attachments.values().stream().mapToInt(Map::size).sum();
         HaloOmniMotive.LOGGER.info("Bundled pack '{}' added {} attachment files", packName, after - before);
     }
-
     // Read the pack's per-part localization files from the bundled file map (assets/<ns>/lang/part/*.json).
     private static void loadBundledLocalizations(Map<String, byte[]> files) {
         String marker = "/lang/part/";
@@ -554,7 +532,36 @@ public final class PackManager {
             }
         }
     }
+    // `storage`: how much cargo a CHASSIS or a PART carries. Only the three documented sizes exist;
+    // anything else (or an absent field) means "no storage", with a logged issue so a typo does not
+    // silently do nothing. The actual containers live on the vehicle entity (see VehicleWheelEntity).
+    private static String parseStorage(JsonObject o) {
+        if (!o.has("storage") || !o.get("storage").isJsonPrimitive()) {
+            return "";
+        }
+        String raw = o.get("storage").getAsString().trim().toLowerCase(java.util.Locale.ROOT);
+        if (raw.isEmpty()) {
+            return "";
+        }
+        if ("mini".equals(raw) || "medium".equals(raw) || "large".equals(raw)) {
+            return raw;
+        }
+        packIssue("Unknown `storage` value '" + raw + "' (expected mini / medium / large) - ignored");
+        return "";
+    }
 
+    // Slot count of a `storage` value: mini = 9 (dispenser), medium = 27 (chest), large = 54 (large chest).
+    public static int storageSlots(String storage) {
+        if (storage == null) {
+            return 0;
+        }
+        return switch (storage.trim().toLowerCase(java.util.Locale.ROOT)) {
+            case "mini" -> 9;
+            case "medium" -> 27;
+            case "large" -> 54;
+            default -> 0;
+        };
+    }
 
     private static void parseBaseFile(String source, byte[] bytes) {
         try {
@@ -567,6 +574,9 @@ public final class PackManager {
             double mass = Math.max(0.0, finiteOr(o, "mass", 0.0));
             double health = finiteOr(o, "health", 0.0);
             double reliability = finiteOr(o, "reliability", 0.0);
+            // `storage`: the CHASSIS's own cargo hold ("mini" 9 / "medium" 27 / "large" 54 slots). See
+            // VehicleWheelEntity's per-part storage containers and the vehicle GUI's 存储 page.
+            String storage = parseStorage(o);
             String physics = o.has("physics") ? o.get("physics").getAsString() : "";
             double turningRadius = Math.max(0.1, finiteOr(o, "turning radius", 8.0));
             double tankSize = Math.max(0.0, finiteOr(o, "tank size", 0.0));
@@ -682,6 +692,7 @@ public final class PackManager {
                     finiteOr(o, "visual wheel radius", BaseVehicleData.DEFAULT_VISUAL_WHEEL_RADIUS));
             BaseVehicleData prev = baseVehicles.put(id,
                     new BaseVehicleData(id, model, texture, animation, icon, mass, health, reliability,
+                            storage,
                             physics, turningRadius, tankSize, engineEfficiency, breakingEfficiency,
                             chassisArmor,
                             lockTrigger, lockMax, attachments, defaultAppearance, recipe, seats,
@@ -711,7 +722,6 @@ public final class PackManager {
             HaloOmniMotive.LOGGER.error("Failed to parse base file {}: {}", source, e.getMessage(), e);
         }
     }
-
     // One `attachments` object -> tag -> AttachmentDef. Used for the CHASSIS catalog and for a PART's
     // own child catalog (a turret mount offering a "medium weapon" slot), so the two levels can never
     // drift apart. Malformed entries degrade to a logged issue rather than failing the whole file.
@@ -817,7 +827,6 @@ public final class PackManager {
         }
         return out;
     }
-
     // The child catalog a part actually offers while mounted: its own `attachments` PLUS the extra
     // slots its chassis slot forces through `cover.attachments` (the m808's "extra seats" opens a
     // `light weapon` slot on the chassis stub `turret2_weapon`, so a weapon can be bolted to the
@@ -842,7 +851,6 @@ public final class PackManager {
         out.putAll(injected); // cover wins over the part's own slot of the same tag
         return out;
     }
-
     // The chassis slot that takes parts tagged `partTag`: normally the slot NAMED after the tag, else the
     // first slot whose `use tag` names it (a slot may be renamed while still accepting the same parts).
     @Nullable
@@ -861,7 +869,6 @@ public final class PackManager {
         }
         return null;
     }
-
     // The chassis slot a part is mounted in, given the key the design used for it (a blueprint stores
     // `slot name -> part id`, so the key is the slot). Falls back to the slot NAMED after the part's tag
     // for older blueprints whose key was the part's folder/id.
@@ -874,7 +881,6 @@ public final class PackManager {
         AttachmentDef byTag = app.tag() == null ? null : base.attachments().get(app.tag());
         return byTag != null && byTag.accepts(app.tag()) ? byTag : null;
     }
-
     private static void parseAttachmentFile(String source, String partType, byte[] bytes) {
         try {
             JsonObject o = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject();
@@ -915,6 +921,8 @@ public final class PackManager {
             // PartAppearance.armor: it scales hit damage AND caps what one hit may take out of the part.
             ArmorSet armor = ArmorSet.parse(o.get("armor"));
             double reliability = finiteOr(o, "reliability", 0.0);
+            // `storage`: this PART's own cargo hold ("mini" 9 / "medium" 27 / "large" 54 slots).
+            String storage = parseStorage(o);
             double maxLateralG = Math.max(0.0, finiteOr(o, "maximum lateral g", 0.0));
             double overcomingHeights = Math.max(0.0, finiteOr(o, "overcoming heights", 0.0));
             // Tyre rolling radius (metres, wheels only): the gearing's last link, so it belongs on the
@@ -988,7 +996,7 @@ public final class PackManager {
                 childAttachments = parseAttachmentCatalog(o.getAsJsonObject("attachments"));
             }
             PartAppearance app = new PartAppearance(partType, id, model, texture, animation, icon,
-                    bones, mirrorBones, tag, mass, health, reliability, armor, sound, partSound, maxLateralG,
+                    bones, mirrorBones, tag, mass, health, reliability, storage, armor, sound, partSound, maxLateralG,
                     overcomingHeights,
                     wheelRadius, phases, engine, gearbox, turbo,
                     fuel, maxFuelConsumption, startupTicks, turnRadiusMultiplier, lockTrigger, lockMax, tankSize,
@@ -1001,7 +1009,6 @@ public final class PackManager {
             HaloOmniMotive.LOGGER.error("Failed to parse attachment file {}: {}", source, e.getMessage(), e);
         }
     }
-
     // An engine part's optional `sound` block -> EngineSoundSpec (docs/engine-sound.md). Null when absent.
     // The block is:
     //   "file"   - the loop folder inside the pack, e.g. "default_vehicle:sounds/appearance/v8"
@@ -1046,7 +1053,6 @@ public final class PackManager {
             return null;
         }
     }
-
     // A chassis's optional `sound` block -> ChassisSoundSpec (docs/engine-sound.md). Never null: a chassis
     // without audio gets ChassisSoundSpec.EMPTY so the callers never null-check.
     //
@@ -1097,7 +1103,6 @@ public final class PackManager {
             return ChassisSoundSpec.EMPTY;
         }
     }
-
     // A chassis's optional `light_bloom` array -> LightBloomDef list. Each entry is one lamp group:
     //   {"bone": ["light1", ...] or "light1", "size": 1,
     //    "texture": "ns:textures/bloom/white_bloom.png",
@@ -1163,11 +1168,9 @@ public final class PackManager {
         }
         return List.copyOf(out);
     }
-
     private static boolean bool(JsonObject o, String key) {
         return o.has(key) && o.get(key).isJsonPrimitive() && o.get(key).getAsBoolean();
     }
-
     // One optional folder-valued key of the chassis `sound` block.
     @Nullable
     private static ResourceLocation folder(JsonObject sound, String key, String id) {
@@ -1181,7 +1184,6 @@ public final class PackManager {
             return null;
         }
     }
-
     // A non-engine part's `sound` block -> PartSoundSpec (docs/engine-sound.md). Returns null when the block
     // is absent OR when it is really an ENGINE block (i.e. it declares rev-range loop knots), so the two uses
     // of the same `sound` key never collide.
@@ -1212,7 +1214,6 @@ public final class PackManager {
             return null;
         }
     }
-
     // A weapon part's `weapon` array -> WeaponDefs. Each entry carries the ammo id, rate and ballistic
     // spec (see WeaponDef); fields are optional and default sensibly. An ammo id without a namespace is
     // resolved under this mod's namespace (e.g. "large_caliber_bullet" -> haloomnimotive:...).
@@ -1271,7 +1272,6 @@ public final class PackManager {
         }
         return out;
     }
-
     // A weapon's `texture` block -> WeaponTextureSpec (see WeaponTextureSpec for the shape). Every part is
     // optional: a missing block (or a malformed one) yields EMPTY, which is the built-in round texture and no
     // muzzle glow - the behaviour before the block existed, so old packs are unaffected.
@@ -1302,7 +1302,6 @@ public final class PackManager {
         }
         return new WeaponTextureSpec(entity, size, flash, flashSize, hudTexture);
     }
-
     // An optional resource-location field: null when absent, non-primitive or unparsable (logged, not fatal).
     private static ResourceLocation parseOptionalRl(JsonObject o, String key) {
         if (!o.has(key) || !o.get(key).isJsonPrimitive()) {
@@ -1319,7 +1318,6 @@ public final class PackManager {
             return null;
         }
     }
-
     // A chassis's optional wheel geometry:
     //
     //   "wheelbase": 4.63, "track": 2.69,
@@ -1362,7 +1360,6 @@ public final class PackManager {
         }
         return List.copyOf(locators);
     }
-
     // A chassis's optional steering-wheel subset:
     //
     //   "turning wheel locators": [[-0.935, 0, 1.279], [0.935, 0, 1.279]]
@@ -1404,7 +1401,6 @@ public final class PackManager {
         }
         return List.copyOf(locators);
     }
-
     private static List<Vec3> defaultWheelLocators(double wheelbase, double track) {
         return List.of(
                 new Vec3(-track / 2.0, 0.0, wheelbase / 2.0),
@@ -1412,7 +1408,6 @@ public final class PackManager {
                 new Vec3(-track / 2.0, 0.0, -wheelbase / 2.0),
                 new Vec3(track / 2.0, 0.0, -wheelbase / 2.0));
     }
-
     // A TRACKED chassis's optional contact patches:
     //
     //   "track locators": [[-3.86, 0, 6.5], [3.86, 0, 6.5], [-3.86, 0, -6.5], [3.86, 0, -6.5]]
@@ -1449,7 +1444,6 @@ public final class PackManager {
         }
         return locators.isEmpty() ? List.of() : List.copyOf(locators);
     }
-
     // A chassis's `hitbox` array -> HitboxDef (the vanilla collision box, see HitboxDef):
     //
     //   "hitbox": [ { "height": 2.5, "size": 2.5 } ]
@@ -1505,7 +1499,6 @@ public final class PackManager {
         }
         return found == null ? HitboxDef.DEFAULT : found;
     }
-
     // One `weapon` entry's optional `sound` block -> WeaponSoundSpec. Never null: a weapon without audio gets
     // WeaponSoundSpec.EMPTY so the callers never null-check.
     //
@@ -1538,7 +1531,6 @@ public final class PackManager {
             return WeaponSoundSpec.EMPTY;
         }
     }
-
     // One sound key of a `sound` block -> the pack identifier it names, or null when the key is absent.
     // Parsed per key rather than as a whole block so that ONE bad identifier loses only its own event instead
     // of silently silencing the gun's shot as well.
@@ -1554,7 +1546,6 @@ public final class PackManager {
             return null;
         }
     }
-
     // A part's optional `requirement` object -> PartRequirement: {"attachment tag": <tag>,
     // "attachment condition": <string>}. Absent or malformed means the part requires nothing.
     private static PartRequirement parseRequirement(JsonObject o, String id) {
@@ -1570,7 +1561,6 @@ public final class PackManager {
         }
         return new PartRequirement(tag, condition);
     }
-
     // An engine part's `engine` block -> EngineCurve (docs/powertrain.md §1). Null when absent, and null
     // (with an error logged) when malformed, so bad data falls back to the legacy acceleration-phase
     // path instead of driving the physics with nonsense numbers.
@@ -1596,7 +1586,6 @@ public final class PackManager {
         }
         return curve;
     }
-
     // A transmission part's `gearbox` block -> Gearbox (docs/powertrain.md §2). No `shift up` (derived
     // from the engine's power peak) and no `wheel radius` (a tyre property) live here any more.
     private static Gearbox parseGearbox(JsonObject o, String id) {
@@ -1636,7 +1625,6 @@ public final class PackManager {
         }
         return box;
     }
-
     // A turbocharger part's `turbo` block -> TurboSpec (docs/powertrain.md §3). The spool points are
     // fractions of the engine's redline (not absolute rpm), so one turbo suits any engine.
     private static TurboSpec parseTurbo(JsonObject o, String id) {
@@ -1656,7 +1644,6 @@ public final class PackManager {
         }
         return spec;
     }
-
     // A weapon entry's optional `explosion` object -> ExplosionDef: the round detonates on impact with
     // this radius / flat damage / knockback, destroying terrain only when `destroy blocks` is set.
     // Absent or malformed means NONE (plain kinetic impact).
@@ -1671,7 +1658,6 @@ public final class PackManager {
         boolean destroyBlocks = e.has("destroy blocks") && e.get("destroy blocks").getAsBoolean();
         return new ExplosionDef(radius, damage, knockback, destroyBlocks);
     }
-
     // A traverse spec (optional): `yawspeed` / `pitchspeed` in degrees per second, `yawlimits` /
     // `pitchlimits` as [min, max] arrays. Returns null when none of the keys is present. Fields the
     // author omitted stay NULL so the chassis -> mount -> weapon merge can inherit them from the
@@ -1692,7 +1678,6 @@ public final class PackManager {
                 yaw == null ? null : yaw[0], yaw == null ? null : yaw[1],
                 elev == null ? null : elev[0], elev == null ? null : elev[1]);
     }
-
     // A [min, max] limits array; missing/malformed falls back to the given defaults, and a reversed pair is
     // sorted so pack authors can write either order.
     private static double[] limitPair(JsonObject o, String key, double defMin, double defMax) {
@@ -1704,7 +1689,6 @@ public final class PackManager {
         double hi = arr.get(1).getAsDouble();
         return lo <= hi ? new double[]{lo, hi} : new double[]{hi, lo};
     }
-
     // A weapon part's `view` / `muzzle` object (optional): a turret-local rig (camera or muzzle point,
     // coordinates relative to the turret's own origin, see TurretView). Null when absent.
     private static TurretView parseTurretViewKey(JsonObject o, String key) {
@@ -1713,7 +1697,6 @@ public final class PackManager {
         }
         return parseTurretView(o.getAsJsonObject(key));
     }
-
     // Turn a slot's `cover` block into a view-shaped JSON patch. Direct view fields (position, axial,
     // hide flags, zoom) go under `first-person offset`; screen cover/sound/stabilizer stay at the view
     // top level; a nested `view` object is accepted as-is. Traverse keys are handled separately.
@@ -1752,7 +1735,6 @@ public final class PackManager {
         }
         return out.isEmpty() ? null : out;
     }
-
     // Parse an already-resolved view object (used directly and for parent+child field-level merges).
     private static TurretView parseTurretView(JsonObject view) {
         if (view == null) {
@@ -1831,7 +1813,6 @@ public final class PackManager {
                 axialYaw, axialPitch, thirdAnchor, thirdDistance, stabilizer,
                 hideHand, hideInventory, screenCover, zoomSound);
     }
-
     // A texture field that may be a single id or a list of ids; blank/malformed entries are skipped.
     private static List<ResourceLocation> parseTextureList(JsonElement element, String field) {
         if (element == null) {
@@ -1855,7 +1836,6 @@ public final class PackManager {
         }
         return textures;
     }
-
     // Parse an optional texture id; a blank value or malformed id loses only the field.
     @Nullable
     private static ResourceLocation parseTexture(String raw, String field) {
@@ -1869,12 +1849,10 @@ public final class PackManager {
             return null;
         }
     }
-
     // Resolve a bare ammo id under the mod namespace (kept local: the bundle's ammo ids are mod items).
     private static String normalizeAmmoId(String ammo) {
         return ammo.contains(":") ? ammo : HaloOmniMotive.MODID + ":" + ammo;
     }
-
     // A [x,y,z] array field as a Vec3 (null when absent/short).
     private static Vec3 vec3Array(JsonObject o, String key) {
         if (o.has(key) && o.get(key).isJsonArray()) {
@@ -1885,7 +1863,6 @@ public final class PackManager {
         }
         return null;
     }
-
     // An `obb` array: [{"position":[x,y,z], "size":[x,y,z], "bone":"turret"}, ...] - the box CENTRE in
     // vehicle-local blocks (same frame as the chassis passenger offsets: +x right, +y up, +z front)
     // plus the FULL size on each local axis (see ObbDef). The optional `bone` names the JOINT the box
@@ -1919,11 +1896,17 @@ public final class PackManager {
                     joint = s;
                 }
             }
-            out.add(new ObbDef(center, size, joint));
+            // Optional per-box armour (`av`) and own HP (`health`): see ObbDef. A non-positive `health`
+            // means "inherit the part and stay a plain box".
+            double boxAv = b.has("av") && b.get("av").isJsonPrimitive()
+                    && b.get("av").getAsJsonPrimitive().isNumber() ? b.get("av").getAsDouble() : Double.NaN;
+            double boxHealth = b.has("health") && b.get("health").isJsonPrimitive()
+                    && b.get("health").getAsJsonPrimitive().isNumber() ? b.get("health").getAsDouble() : 0.0;
+            out.add(new ObbDef(center, size, joint, Double.isFinite(boxAv) ? Math.max(0.0, boxAv) : Double.NaN,
+                    Math.max(0.0, boxHealth)));
         }
         return out;
     }
-
     // --- OBB bone anchoring ------------------------------------------------------------------------
     // PART obbs are authored relative to the part's BINDING BONE (the same anchor the render layer
     // uses: a turret box orbits the turret pivot, one wheel entry lands on every wheel bone). The
@@ -1951,13 +1934,11 @@ public final class PackManager {
     // ancestors (the m808's wheelL0 under wheelsL/TrackL) blocks away from the drawn bone.
     // The chassis slot's `obb` and the chassis-body `obb` stay vehicle-local and are never anchored.
     private static final Map<String, Map<String, double[]>> BONE_PIVOT_CACHE = new HashMap<>();
-
     // One conversion for every model-unit offset that has to land in the vehicle-local frame (part
     // obbs, barrel pivots). See the block comment above for why x is NOT negated but z is.
     private static Vec3 modelUnitsToLocal(double x, double y, double z) {
         return new Vec3(x / 16.0, y / 16.0, -z / 16.0);
     }
-
     private static List<Vec3> boneAnchors(PartAppearance part, AttachmentDef def, BaseVehicleData base) {
         // Binding bones, mirroring buildBinding's precedence: the slot's wheel map (wheels) or bone,
         // else the part's own `bones` list.
@@ -1987,11 +1968,9 @@ public final class PackManager {
         }
         return anchors;
     }
-
     private static Map<String, double[]> baseModelBonePivots(BaseVehicleData base) {
         return BONE_PIVOT_CACHE.computeIfAbsent(base.model().toString(), key -> parseBonePivots(base.model()));
     }
-
     // Parse a geo model into bone name -> OWN pivot (absolute model space, model units - Blockbench
     // publishes absolute pivots and GeckoLib keeps them that way). Ancestors are deliberately NOT
     // summed: a bone's rest position is its own pivot (see the block comment above boneAnchors).
@@ -2023,7 +2002,6 @@ public final class PackManager {
             return Map.of();
         }
     }
-
     // --- OBB joints ---------------------------------------------------------------------------------
     // A part obb may name a JOINT via its `bone` key (ObbDef.joint): "turret" takes the turret's
     // horizontal (yaw) rotation, "barrel" takes the barrel's vertical (pitch) rotation and then the
@@ -2039,7 +2017,6 @@ public final class PackManager {
     // ancestor-accumulated sum boneAnchors uses, which would add the root pivot a second time.
     private static final Map<String, double[]> PART_BARREL_OFFSET_CACHE = new HashMap<>();
     private static final Set<String> OBB_JOINT_WARNED = new HashSet<>();
-
     // Model-unit offset from the part root bone's own pivot to the pitch ("barrel") bone's own pivot,
     // or null when it cannot be determined. The pitch bone is the root's first DIRECT child whose name
     // starts with "barrel" - the same rule as the client's TurretPartAnimation.findPitchBone, needed
@@ -2117,13 +2094,11 @@ public final class PackManager {
         PART_BARREL_OFFSET_CACHE.put(key, result);
         return result;
     }
-
     private static void warnObbJointOnce(String key, String message) {
         if (OBB_JOINT_WARNED.add(key)) {
             HaloOmniMotive.LOGGER.warn(message);
         }
     }
-
     // Vehicle-local pivot of a PART's binding bone, walking up the attachment tree: a top-level part
     // binds to a chassis bone, while a child binds to a bone in its PARENT PART's model (the child-slot
     // `bone`, e.g. m808can's "axial_barrel"). This must be recursive: using the chassis model for a
@@ -2158,7 +2133,6 @@ public final class PackManager {
         }
         return parentAnchor; // unknown bone: keep the old behaviour (the parent's own pivot)
     }
-
     // The turret-ring anchor of a child's STATION: the topmost ancestor's binding pivot. A grandchild
     // weapon (xm250 under m808can) yaws about the heavy turret ring, not about its immediate parent's
     // barrel pivot; its own `childAnchor` (partBindingAnchor) remains the pitch pivot.
@@ -2173,7 +2147,6 @@ public final class PackManager {
         List<Vec3> anchors = boneAnchors(app, def, base);
         return anchors.isEmpty() ? Vec3.ZERO : anchors.get(0);
     }
-
     // The top-level part key of the station `key` belongs to (itself for a top-level part).
     private static String stationKey(String key, Map<String, String> parentOf) {
         String station = key;
@@ -2182,7 +2155,6 @@ public final class PackManager {
         }
         return station;
     }
-
     // The chassis slot `index` of the station `key` belongs to: which aim state (and which seat's
     // "turret index") its boxes and its rendered mount follow. Two stations never share an index unless
     // the data says they are the same station.
@@ -2196,7 +2168,6 @@ public final class PackManager {
         AttachmentDef def = defForKey(station, app, parentOf, resolved, base);
         return def == null ? 0 : def.index();
     }
-
     // Offset (vehicle-local blocks) from a part model's root pivot to one of its bones. The parent part's
     // model is the frame; VehiclePartLayer.translate moves between those pivots with 1/16 block per
     // model unit, so the same modelUnitsToLocal conversion applies (x unchanged, z negated). The
@@ -2246,7 +2217,6 @@ public final class PackManager {
             return null;
         }
     }
-
     // Vehicle-local pivot of a bone in the CHASSIS model (absolute, like a top-level part's anchor), or
     // null when the base model has no such bone. Used by child slots that name a base-model bone.
     @Nullable
@@ -2257,7 +2227,6 @@ public final class PackManager {
         double[] p = baseModelBonePivots(base).get(bone);
         return p == null ? null : modelUnitsToLocal(p[0], p[1], p[2]);
     }
-
     // A part's OBB no longer needs an explicit `bone`: a weapon part's boxes follow its barrel
     // (yaw + pitch), a mount/part that only offers child slots follows the turret ring (yaw), and a
     // static accessory/wheel stays body-only. An authored `bone` still wins.
@@ -2273,7 +2242,6 @@ public final class PackManager {
         }
         return null;
     }
-
     // One part obb -> its resolved box: the bone anchor is baked into the centre and the joint pivots
     // the OBB layer rotates about are attached (see ResolvedObb). An unknown joint keeps today's
     // behaviour (body-only) with a one-time warning.
@@ -2299,7 +2267,6 @@ public final class PackManager {
                 + part.id() + "' - the box follows the body only (accepted values: turret, barrel)");
         return ResolvedObb.plain(anchor.add(d.center()), d.size());
     }
-
     // Read a pack ASSET file (the base geo model) by resource location: every loaded pack's folder on
     // disk first (bundled packs are synced there at init), then the bundled classpath copy.
     private static byte[] readPackAsset(ResourceLocation rl) {
@@ -2325,7 +2292,6 @@ public final class PackManager {
         }
         return null;
     }
-
     // A key that names ONE bone as a bare string, or several as an array. Accepting both is what keeps the
     // catalog readable: the common case (a slot covers exactly one base bone) is a plain string, and a slot
     // that needs several switches to an array without the single form ever being a trap. Any other shape
@@ -2349,14 +2315,12 @@ public final class PackManager {
         }
         return out;
     }
-
     private static void addBoneName(List<String> out, String name) {
         String trimmed = name.trim();
         if (!trimmed.isEmpty()) {
             out.add(trimmed);
         }
     }
-
     private static List<String> stringList(JsonObject o, String key) {
         List<String> out = new ArrayList<>();
         if (!o.has(key)) {
@@ -2377,7 +2341,6 @@ public final class PackManager {
         }
         return out;
     }
-
     // Whether an on-disk pack file already matches the bundled bytes (false on any read error so the
     // file gets re-written).
     private static boolean filesMatch(Path file, byte[] bundled) {
@@ -2387,27 +2350,22 @@ public final class PackManager {
             return false;
         }
     }
-
     // Names of the packs bundled in the mod jar.
     public static List<String> bundledPackNames() {
         return BUNDLED_PACK_NAMES;
     }
-
     public static boolean isBundledPack(String packName) {
         return BUNDLED_PACK_NAMES.contains(packName);
     }
-
     public static BaseVehicleData getBase(String id) {
         init();
         return id == null ? null : baseVehicles.get(id);
     }
-
     public static PartAppearance getAttachment(String partType, String id) {
         init();
         Map<String, PartAppearance> byType = attachments.get(partType);
         return byType == null ? null : byType.get(id);
     }
-
     // Find a part by id when the map key is not its partType. Blueprints and keys written before a
     // part moved folders (the old `turret/m41hmg` -> `weapon/m41hmg` split) still carry the old key;
     // resolve() uses this so an existing saved vehicle keeps working instead of silently losing its gun.
@@ -2425,13 +2383,11 @@ public final class PackManager {
         }
         return null;
     }
-
     // All loaded chassis, in pack load order (for the design desk chassis picker).
     public static List<BaseVehicleData> allBases() {
         init();
         return List.copyOf(baseVehicles.values());
     }
-
     // All parts belonging to a catalog tag (PartAppearance.tag() == tag), sorted by part id. Used by
     // the design desk to list the selectable parts of each part tag (the card grid order).
     public static List<PartAppearance> partsForTag(String tag) {
@@ -2450,7 +2406,6 @@ public final class PackManager {
         result.sort(Comparator.comparing(PartAppearance::id));
         return result;
     }
-
     // Whether two part tags conflict (either direction's `incompatible` list contains the other).
     // Used by the design desk to mark conflicting parts red.
     // --- The mutual requirement/condition pairing rule (docs/attachmentsdatasample.md) --------------
@@ -2496,11 +2451,9 @@ public final class PackManager {
         }
         return true;
     }
-
     private static String conditionOf(PartAppearance part) {
         return part.condition() == null ? "" : part.condition();
     }
-
     // The design's tags whose SELECTED part fails the rule above (tag -> part id, "" = none). The design
     // desk paints those rows red; resolve() applies the same rule to actually drop the part.
     public static Set<String> unsatisfiedRequirementTags(Map<String, String> selection) {
@@ -2513,7 +2466,6 @@ public final class PackManager {
         }
         return bad;
     }
-
     // The selected part of every tag in a design ({tag -> part id} -> {tag -> part}).
     public static Map<String, PartAppearance> selectedParts(Map<String, String> selection) {
         Map<String, PartAppearance> byTag = new LinkedHashMap<>();
@@ -2534,7 +2486,6 @@ public final class PackManager {
         }
         return byTag;
     }
-
     public static boolean tagsConflict(BaseVehicleData base, String tagA, String tagB) {
         if (base == null || tagA == null || tagB == null || tagA.equals(tagB)) {
             return false;
@@ -2544,11 +2495,9 @@ public final class PackManager {
         return (defA != null && defA.incompatible().contains(tagB))
                 || (defB != null && defB.incompatible().contains(tagA));
     }
-
     // One crafting material: an item + how many are needed.
     public record Material(Item item, int count) {
     }
-
     // The car-key recipe the lathe adds to every design. The lathe creates the bound key itself, so
     // the key is a material requirement instead of an item the player has to bring.
     public static List<Material> keyMaterials() {
@@ -2557,7 +2506,6 @@ public final class PackManager {
         addMaterial(out, Items.IRON_INGOT, 1); // iron ingot
         return out;
     }
-
     // The crafting materials for one recipe list (a chassis or one part), merged per item and
     // multiplied by `multiplier`. Recipe entries look like "minecraft:iron_ingot 5".
     public static List<Material> recipeMaterials(List<String> recipe, int multiplier) {
@@ -2569,7 +2517,6 @@ public final class PackManager {
         }
         return out;
     }
-
     // The materials for one equipped part. A part's recipe describes ONE unit; the chassis catalog's
     // `number` (e.g. 4 for the m12's medium wheels) multiplies it - the same rule designMaterials uses.
     public static List<Material> partMaterials(BaseVehicleData base, PartAppearance app) {
@@ -2586,7 +2533,6 @@ public final class PackManager {
         }
         return recipeMaterials(app.recipe(), multiplier);
     }
-
     // The crafting materials for a design: the chassis recipe + each equipped part's recipe. The count
     // is summed per item, so two parts needing iron ingots report a single total.
     public static List<Material> designMaterials(String vehicleId, Map<String, String> parts) {
@@ -2605,7 +2551,6 @@ public final class PackManager {
         }
         return out;
     }
-
     // Everything the lathe consumes for one design: the chassis + part recipes plus the car key recipe.
     // This is the aggregate list the lathe checks and consumes; the per-tab lists above are its
     // breakdown. The key's iron ingot merges with any iron the vehicle itself needs.
@@ -2616,7 +2561,6 @@ public final class PackManager {
         }
         return out;
     }
-
     private static void addMaterial(List<Material> out, String entry, int multiplier) {
         int idx = entry.lastIndexOf(' ');
         if (idx <= 0) {
@@ -2630,7 +2574,6 @@ public final class PackManager {
             // unparseable recipe entry - skip
         }
     }
-
     private static void addMaterial(List<Material> out, Item item, int count) {
         if (item == null || item == Items.AIR || count <= 0) {
             return;
@@ -2643,7 +2586,6 @@ public final class PackManager {
         }
         out.add(new Material(item, count));
     }
-
     // Resolve a vehicle: the chassis (base) + the equipped attachments (NBT `parts`). Returns null for
     // an unknown base id (the caller then renders a placeholder). hasPhysics is true when the chassis
     // declares a physics type this build implements ("vehicle_wheel" or "vehicle_track").
@@ -2958,7 +2900,6 @@ public final class PackManager {
                 startupTicks, turnRadiusMultiplier, lockTriggerRatio, lockMaxRatio, stability, maxSpeed, hasPhysics,
                 powertrain, List.copyOf(obbs), base.hitbox(), List.copyOf(hiddenBones), base.sound(), weaponMounts);
     }
-
     // The selected part whose effective child catalog (childCatalog: own slots + a chassis slot's
     // `cover.attachments`) takes `key`'s part, or null. Several equipped parts can take the same part
     // tag, so three rules break the tie (highest first):
@@ -2997,7 +2938,6 @@ public final class PackManager {
         }
         return best;
     }
-
     // The entry of `catalog` that takes a part tagged `tag`: the slot NAMED `key` when it takes that tag
     // (the design's explicit placement), else the first slot that does.
     @Nullable
@@ -3013,7 +2953,6 @@ public final class PackManager {
         }
         return null;
     }
-
     // The slot NAMED `key` in some equipped part's effective catalog, when it takes a part tagged `tag`.
     @Nullable
     private static AttachmentDef childSlotNamed(String key, @Nullable String tag,
@@ -3029,7 +2968,6 @@ public final class PackManager {
         }
         return null;
     }
-
     // True when a slot taking parts tagged `partTag` is not authored by the part but handed to it by its
     // chassis slot's `cover.attachments` (see childCatalog). Such a slot outranks a part-authored one.
     private static boolean isCoverInjected(PartAppearance part, @Nullable BaseVehicleData base, String partTag) {
@@ -3044,7 +2982,6 @@ public final class PackManager {
         }
         return false;
     }
-
     // Number of parent slots above `key`; 0 = a chassis top-level slot.
     private static int attachmentDepth(String key, Map<String, PartAppearance> resolved,
             BaseVehicleData base, Set<String> visiting) {
@@ -3066,7 +3003,6 @@ public final class PackManager {
         visiting.remove(key);
         return best;
     }
-
     // The catalog entry that placed `key` in the tree: the chassis slot for a top-level part, or the
     // parent part's child slot for a nested one.
     //
@@ -3091,14 +3027,12 @@ public final class PackManager {
         }
         return chassisSlotFor(key, app, base);
     }
-
     private static void appendSubtree(String key, Map<String, List<String>> childrenOf, List<String> out) {
         out.add(key);
         for (String child : childrenOf.getOrDefault(key, List.of())) {
             appendSubtree(child, childrenOf, out);
         }
     }
-
     // A CHILD part renders inside its parent's model: its `bones` name bones in the PARENT PART's geo
     // (a turret's "barrel"), not the chassis. The render layer uses `parentKey` to nest it under the
     // parent's pose, and applies the inherited yaw/pitch on the way. `chassisBoneOffset` is the
@@ -3121,7 +3055,6 @@ public final class PackManager {
                 def == null ? List.of() : def.appearanceHide(),
                 parentKey, def == null ? 0.0 : def.terrainAdaptation(), chassisBoneOffset);
     }
-
     // Vehicle-local offset from the parent part's mount point to a CHILD slot's bone, for the render
     // layer, when that bone is NOT in the parent part's model (a `cover.attachments` slot naming a
     // chassis bone, e.g. the m808's `turret2_weapon`). Null in the normal case (the bone is in the
@@ -3145,17 +3078,25 @@ public final class PackManager {
         }
         return chassis.subtract(partBindingAnchor(parentKey, parent, parentOf, resolved, base));
     }
-
     private static void addTopLevelObbs(List<ResolvedObb> obbs, PartAppearance app, @Nullable AttachmentDef def,
             BaseVehicleData base, String key) {
         // A top-level part IS its own station: its slot index names the aim state its boxes follow.
         int stationIndex = def == null ? 0 : def.index();
+        // WHEELS / TRACKS are made of independent units (one tire per bone, one segment per box), each with
+        // its own HP: losing one degrades grip / steering / per-side drive instead of the part dying as a
+        // whole (see ObbUnit and VehicleWheelEntity.updateDriveIntegrity).
+        ObbUnit.Kind unitKind = unitKindOf(app, def);
+        // Running per-slot counter so a box's unit key is stable on every side (`partKey#n`).
+        int[] unitIndex = {0};
         List<ObbDef> partObbs = app.obbs();
         if (!partObbs.isEmpty()) {
-            List<Vec3> anchors = boneAnchors(app, def, base);
-            for (Vec3 anchor : anchors) {
+            List<BoneAnchor> anchors = slotBoneAnchors(app, def, base);
+            for (BoneAnchor anchor : anchors) {
+                ObbUnit.Kind kind = anchor.steering() ? ObbUnit.Kind.STEERING_WHEEL : unitKind;
                 for (ObbDef d : partObbs) {
-                    obbs.add(resolvePartObb(app, d, anchor, stationIndex, base).part(key, app.armor()));
+                    ResolvedObb box = resolvePartObb(app, d, anchor.anchor(), stationIndex, base)
+                            .part(key, app.armor());
+                    obbs.add(withUnit(box, app, d, kind, key, unitIndex, anchor.anchor(), anchor.bone()));
                 }
             }
         } else if (def != null) {
@@ -3167,30 +3108,94 @@ public final class PackManager {
             for (ObbDef d : def.obbs()) {
                 String joint = d.joint() != null ? d.joint() : inferred;
                 if (joint == null || anchors.isEmpty()) {
-                    obbs.add(ResolvedObb.plain(d.center(), d.size()).part(key, app.armor()));
+                    ResolvedObb box = ResolvedObb.plain(d.center(), d.size()).part(key, app.armor());
+                    obbs.add(withUnit(box, app, d, unitKind, key, unitIndex, d.center(), null));
                     continue;
                 }
                 Vec3 anchor = anchors.get(0);
+                // The authored centre of a SLOT-level box is already vehicle-local (see the comment above),
+                // so only the PIVOT comes from the bone. Adding the anchor to the centre as well (what
+                // turretJoint/barrelJoint do, for PART and CHILD boxes which really are bone-relative)
+                // pushed the m808's `extra seats` box a whole turret2 height above the ring.
+                ResolvedObb box;
                 if (joint.equals("turret")) {
-                    obbs.add(ResolvedObb.turretJoint(d, anchor, stationIndex).part(key, app.armor()));
+                    box = new ResolvedObb(d.center(), d.size(), anchor, null, stationIndex, key, app.armor(), null);
                 } else if (joint.equals("barrel")) {
                     double[] off = app.model() == null ? null : partBarrelOffset(app.model());
-                    if (off == null) {
-                        obbs.add(ResolvedObb.turretJoint(d, anchor, stationIndex).part(key, app.armor()));
-                    } else {
-                        Vec3 barrelPivot = anchor.add(modelUnitsToLocal(off[0], off[1], off[2]));
-                        obbs.add(ResolvedObb.barrelJoint(d, anchor, barrelPivot, stationIndex).part(key, app.armor()));
-                    }
+                    Vec3 barrelPivot = off == null ? null : anchor.add(modelUnitsToLocal(off[0], off[1], off[2]));
+                    box = new ResolvedObb(d.center(), d.size(), anchor, barrelPivot, stationIndex, key,
+                            app.armor(), null);
                 } else {
                     warnObbJointOnce("chassis-slot/" + base.id() + "/" + def.tag() + "/" + joint,
                             "Unknown obb 'bone':'" + joint + "' on chassis slot '" + def.tag()
                                     + "' of '" + base.id() + "' - the box follows the body only");
-                    obbs.add(ResolvedObb.plain(d.center(), d.size()).part(key, app.armor()));
+                    box = ResolvedObb.plain(d.center(), d.size()).part(key, app.armor());
                 }
+                obbs.add(withUnit(box, app, d, unitKind, key, unitIndex, d.center(), null));
             }
         }
     }
-
+    // Attach the ARMOUR UNIT this box represents, when the part is a wheel/track (or the box authored its
+    // own `health`). The unit's HP is its own `health`, else the part's; its armour is its own `av`, else
+    // NaN so the part's per-face `armor` block applies. `signedCenter` only decides which SIDE a track
+    // segment is on: the vehicle-local +x axis points to the vehicle's LEFT.
+    private static ResolvedObb withUnit(ResolvedObb box, PartAppearance app, ObbDef d, @Nullable ObbUnit.Kind kind,
+            String partKey, int[] unitIndex, Vec3 signedCenter, @Nullable String bone) {
+        boolean unitPart = kind != null || d.health() > 0.0;
+        if (!unitPart) {
+            return box;
+        }
+        ObbUnit.Kind resolvedKind = kind != null ? kind : ObbUnit.Kind.WHEEL;
+        double health = d.health() > 0.0 ? d.health() : Math.max(1.0, app.health());
+        ObbUnit unit = new ObbUnit(partKey + "#" + unitIndex[0], health, d.av(), resolvedKind,
+                signedCenter.x > 0.0, bone);
+        unitIndex[0]++;
+        return box.unit(unit);
+    }
+    // Which armour unit this slot's part is made of: a wheel/track part is split into one unit per box,
+    // everything else keeps a single part-wide HP pool (null).
+    @Nullable
+    private static ObbUnit.Kind unitKindOf(PartAppearance app, @Nullable AttachmentDef def) {
+        String type = app.partType() + " " + app.tag();
+        if (def != null) {
+            type += " " + def.tag();
+        }
+        ObbUnit.Kind byName = ObbUnit.kindByName(type);
+        if (byName != null) {
+            return byName;
+        }
+        return app.wheelRadius() > 0.0 ? ObbUnit.Kind.WHEEL : null;
+    }
+    // One binding bone of a slot, with the meaning the slot's `bone` map key gives it: the m12 declares
+    // "left front steering wheel"/"right front steering wheel", which is what makes those tires count for
+    // STEERING and not only for grip.
+    private record BoneAnchor(Vec3 anchor, boolean steering, @Nullable String bone) {
+    }
+    private static List<BoneAnchor> slotBoneAnchors(PartAppearance part, @Nullable AttachmentDef def,
+            BaseVehicleData base) {
+        List<BoneAnchor> out = new ArrayList<>();
+        if (def != null && def.wheelBones() != null) {
+            Map<String, double[]> pivots = baseModelBonePivots(base);
+            for (Map.Entry<String, List<String>> e : def.wheelBones().entrySet()) {
+                boolean steering = e.getKey().toLowerCase(java.util.Locale.ROOT).contains("steer");
+                for (String name : e.getValue()) {
+                    if (name.isEmpty()) {
+                        continue;
+                    }
+                    double[] p = pivots.get(name);
+                    out.add(new BoneAnchor(p == null ? Vec3.ZERO : modelUnitsToLocal(p[0], p[1], p[2]), steering,
+                            name));
+                }
+            }
+        }
+        if (!out.isEmpty()) {
+            return out;
+        }
+        for (Vec3 anchor : boneAnchors(part, def, base)) {
+            out.add(new BoneAnchor(anchor, false, null));
+        }
+        return out;
+    }
     // A weapon child's boxes are authored around the bone it binds to in its PARENT PART's model (the
     // turret's "barrel", the cannon's "axial_barrel"), so the anchor is that bone's pivot, not a
     // chassis bone. Yaw orbits the turret ring (the station anchor) and pitch orbits the PARENT's
@@ -3226,9 +3231,9 @@ public final class PackManager {
             if (joint == null) {
                 obbs.add(ResolvedObb.plain(center, d.size()).part(key, app.armor()));
             } else if (joint.equals("turret")) {
-                obbs.add(new ResolvedObb(center, d.size(), parentAnchor, null, stationIndex, key, app.armor()));
+                obbs.add(new ResolvedObb(center, d.size(), parentAnchor, null, stationIndex, key, app.armor(), null));
             } else if (joint.equals("barrel")) {
-                obbs.add(new ResolvedObb(center, d.size(), parentAnchor, pitchPivot, stationIndex, key, app.armor()));
+                obbs.add(new ResolvedObb(center, d.size(), parentAnchor, pitchPivot, stationIndex, key, app.armor(), null));
             } else {
                 warnObbJointOnce("child/" + app.id() + "/" + joint, "Unknown obb 'bone':'" + joint
                         + "' on child part '" + app.id() + "' - the box follows the body only");
@@ -3236,7 +3241,6 @@ public final class PackManager {
             }
         }
     }
-
     // The part that owns this child's pitch rotation: the FIRST layer under the weapon station. Walk up
     // while the current part still has a parent that is itself a child (i.e. not the station's top
     // part); the first layer's binding bone is the pivot VehiclePartLayer.renderChild pitches about.
@@ -3250,7 +3254,6 @@ public final class PackManager {
             current = parent;
         }
     }
-
     // Resolve every weapon station, walking chassis slot -> mount -> child weapon. Traverse/view/
     // muzzle/crosshair are merged per FIELD with child-wins semantics (TurretTraverse.merge), which is
     // the documented "deepest layer wins" rule. A station without a gun still exists (an empty turret
@@ -3368,8 +3371,6 @@ public final class PackManager {
         }
         return List.copyOf(out);
     }
-
-
     // Deep-merge a child `view` onto the parent's: child keys win, parent keys fill the gaps. Nested
     // objects (first/third-person offset, screen cover, sound) merge recursively; arrays/scalars replace.
     private static JsonObject mergeViewJson(JsonObject parent, JsonObject child) {
@@ -3390,7 +3391,6 @@ public final class PackManager {
         }
         return out;
     }
-
     // A new part (tag T, def D) conflicts if any already-equipped part's tag is in D.incompatible,
     // or if T is in an already-equipped part's def incompatible list.
     // Two independent sources of "these two cannot coexist", checked in both directions:
@@ -3423,7 +3423,6 @@ public final class PackManager {
         }
         return false;
     }
-
     // The design's tags whose SELECTED part declares an `incompatible` tag that another selected part
     // occupies, or is named by one - the PART-level counterpart of tagsConflict (which is the chassis
     // catalog's rule). The design desk paints both sides of such a pair red.
@@ -3445,7 +3444,6 @@ public final class PackManager {
         }
         return bad;
     }
-
     // The engine curve's top speed = the last node's speed (km/h -> m/s); where the curve ends the
     // acceleration has reached 0. The default curve ends at 100 km/h.
     private static double getMaxSpeedFromPhases(List<AccelPhase> phases) {
@@ -3454,7 +3452,6 @@ public final class PackManager {
         }
         return phases.get(phases.size() - 1).speedKmh() / 3.6;
     }
-
     private static AttachmentBinding buildBinding(PartAppearance app, AttachmentDef def) {
         List<String> cover = def == null ? List.of() : def.appearanceCover();
         List<String> hide = def == null ? List.of() : def.appearanceHide();

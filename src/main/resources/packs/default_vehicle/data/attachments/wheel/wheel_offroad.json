@@ -10,8 +10,16 @@
   "maximum lateral g":0.8,
   "overcoming heights":2,
   "wheel radius": 0.35,
+  "armor":{
+    "front": 0,
+    "rear": 0,
+    "left": 0,
+    "right": 0,
+    "top": 0,
+    "bottom": 0
+  },
   "obb":[
-    {"position":[0,0,0],"size":[0.5,1,1]}
+    {"position":[0,0,0],"size":[0.7,1,1]}
   ],
   "recipe":[
     "minecraft:iron_ingot 5",

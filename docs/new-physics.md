@@ -26,8 +26,18 @@
 | **引擎曲线（回退）** | 引擎 `acceleration phase` | **只有没装变速箱时才用**：W 加速按速度段线性插值；末段 0 = 极速 |
 | **引擎效率** | 底盘 `engine efficiency`（默认 1，≥0） | **传动效率**：只乘在轮上力上，**不再封顶极速**；并通过推力决定**坡度爬坡极限的动力腿**（语义见 [powertrain.md](powertrain.md) §4.2，爬坡见 §4） |
 | **制动效率** | 底盘 `breaking efficiency`（默认 1，≥0；也接受 `braking efficiency`） | 乘在**自然滑行减速与刹车**上（含手刹、倒车踩 W 刹停、甩尾侧向刮擦）：>1 刹得更狠、滑行更短，<1 反之。与引擎效率**分开** |
-| **燃料** | 引擎 `fuel` / `max fuel consumption` | 只聚合，不扣油 |
+| **燃料** | 引擎 `fuel` / `max fuel consumption` + 底盘/配件 `tank size` | 已生效：油箱按 `tankSize`（mB，`electric` 为 FE），每 tick 按 `maxFuelConsumption × 车速/极速` 扣油，见下 |
 | **极速** | 有变速箱时 = 末挡到红线；否则 = 引擎曲线末段速度 | 见 [powertrain.md](powertrain.md) §2.6 |
+
+**燃料系统（2026-10-30 落地）**：
+
+- **容量**：`tankSize`（底盘 `tank size` + 配件之和）。`tankSize <= 0`、`max fuel consumption <= 0` 或引擎没写 `fuel` → 该车**没有燃料系统**，永不耗油（旧包行为）。
+- **新车的油箱是满的**；之后按存档的 `fuel` 标签续存。
+- **消耗**：每 tick `maxFuelConsumption × min(1, |speed| / maxSpeed)`，即"静止不耗、极速时达到数据里的最大值"（`max fuel consumption` 的注释本来就是这么写的）。只在该车 `isEngineRunning()` 时消耗。
+- **见底**：油箱为 0 → `isEngineRunning()` 为 false（引擎熄火、没有推力），司机收到一次"燃油耗尽"提示。
+- **加油**：贴在 `studio_base` 地板上的**加油站**每 20 tick 给自己那层地板上的**所有**载具加 400（mB 或 FE）；只加与该载具引擎 `fuel` 匹配的油种（柴油/汽油/电力），且只从站里抽走油箱还装得下的量。加油站自己会 tick，所以没有工作室控制台也能加油。
+- **创造模式**：司机是创造模式时不扣油（油箱不变）。
+- **同步**：油量存在既有 `WEAPON_SELECTION` 复合标签的 `fuel` 键里（向上取整），所以司机的客户端能在**同一 tick** 和服务器一起判定熄火，无需新增 `SynchedEntityData`。
 
 ## 2. 模块化物理（VehicleWheelEntity）
 

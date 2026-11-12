@@ -10,6 +10,7 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Pose;
 
 import software.bernie.geckolib.renderer.GeoEntityRenderer;
+import software.bernie.geckolib.util.Color;
 
 // GeckoLib entity renderer for the generic vehicle_wheel. The base model is selected per-entity by
 // the resolved content-pack base appearance (VehicleWheelModel); layered parts (wheel, engine, ...)
@@ -20,6 +21,16 @@ public class VehicleWheelRenderer extends GeoEntityRenderer<VehicleWheelEntity> 
         // Render the vehicle's resolved layered part appearances (content-pack driven). Swappable so
         // the modification system can change the equipped parts per vehicle.
         addRenderLayer(new VehiclePartLayer(this));
+    }
+
+    // A WRECK (see VehicleWheelEntity.onDestroyed) is a burnt-out hulk: the chassis renders PURE BLACK.
+    // GeckoLib multiplies this colour into every vertex of the base model (GeoRenderer.render), so it
+    // survives batching exactly like the per-part tint does.
+    private static final Color WRECK_COLOUR = new Color(0xFF000000);
+
+    @Override
+    public Color getRenderColor(VehicleWheelEntity animatable, float partialTick, int packedLight) {
+        return animatable.isWrecked() ? WRECK_COLOUR : Color.WHITE;
     }
 
     @Override

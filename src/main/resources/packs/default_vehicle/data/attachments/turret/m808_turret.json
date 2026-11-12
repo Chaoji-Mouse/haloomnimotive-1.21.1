@@ -2,7 +2,7 @@
   "id": "m808_turret",
   "tag": "heavy turret",
   "model": "default_vehicle:geo/appearance/m808_turret.json",
-  "texture": "default_vehicle:textures/appearance/m808.png",
+  "texture": "default_vehicle:textures/appearance/m808_turret.png",
   "animation": "default_vehicle:animations/m808_turret.animation.json",
   "icon":"default_vehicle:textures/hud/wheel.png",
   "mass": 15000,
@@ -12,6 +12,7 @@
   "pitchspeed":20,
   "yawlimits":[-180,180],
   "pitchlimits":[-15,60],
+  "storage":"mini",
   "armor":{
     "front": 10,
     "rear": 6,
@@ -29,6 +30,11 @@
       "visibility":true,
       "nonessential":true
     }
+  },
+  "animation info": {
+    "roll yaw": true,
+    "idle": "idle",
+    "reload": "reload"
   },
   "recipe":[
     "minecraft:iron_ingot 27",

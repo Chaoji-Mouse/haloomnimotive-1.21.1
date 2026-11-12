@@ -5,7 +5,6 @@ import com.cmhh.haloomnimotive.pack.model.AttachmentBinding;
 import com.cmhh.haloomnimotive.pack.model.PartAppearance;
 import com.cmhh.haloomnimotive.pack.model.WeaponMount;
 
-import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.math.Axis;
@@ -153,8 +152,16 @@ public class VehiclePartLayer extends GeoRenderLayer<VehicleWheelEntity> {
                 (bone.getPivotY() - partRoot.getPivotY()) / 16f,
                 (bone.getPivotZ() - partRoot.getPivotZ()) / 16f);
 
+        // Black-out state for this draw: the whole part once every one of its units is gone (see
+        // VehicleWheelEntity.isPartDamaged), OR just this bone's own unit when only that tire/tread segment
+        // was shot out. The bone's pivot is converted to vehicle-local blocks the same way the resolver
+        // converts model pivots (x/16, y/16, -z/16 - see PackManager.modelUnitsToLocal), because that is the
+        // frame the armour boxes live in.
+        Vec3 boneLocal = new Vec3(bone.getPivotX() / 16.0, bone.getPivotY() / 16.0, -bone.getPivotZ() / 16.0);
+        boolean damaged = animatable.isWrecked() || animatable.isPartDamaged(binding.key())
+                || animatable.isUnitAtDown(binding.key(), boneLocal);
         this.renderBaked(poseStack, animatable, part, baked, partRoot, bufferSource, partialTick, packedLight, packedOverlay,
-                animatable.isPartDamaged(binding.key()));
+                damaged);
 
         // Nested attachments (a turret's weapon on its barrel bone) are drawn in the mount's pose,
         // after the mount itself, so they inherit its yaw/pitch exactly as the model hierarchy does.
@@ -238,21 +245,17 @@ public class VehiclePartLayer extends GeoRenderLayer<VehicleWheelEntity> {
         // reRender runs the full entity pipeline again (re-applying the vehicle's yaw/pitch/roll)
         // and skips drawing entirely when handed a null buffer.
         VertexConsumer partBuffer = bufferSource.getBuffer(partRenderType);
-        // A KNOCKED-OUT part (armour model: HP hit zero once) is burnt out: its whole texture is drawn at
-        // 50% brightness. The shader colour is a global render state, so it is set immediately before the
-        // draw and always restored afterwards - a leak here would darken the rest of the frame.
-        if (damaged) {
-            RenderSystem.setShaderColor(0.5f, 0.5f, 0.5f, 1.0f);
-        }
-        try {
-            for (GeoBone group : baked.topLevelBones()) {
-                getRenderer().renderRecursively(poseStack, animatable, group, partRenderType, bufferSource,
-                        partBuffer, true, partialTick, packedLight, packedOverlay, 0xFFFFFFFF);
-            }
-        } finally {
-            if (damaged) {
-                RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
-            }
+        // A KNOCKED-OUT part (armour model: HP hit zero once) is burnt out and renders PURE BLACK.
+        //
+        // The tint goes in as the VERTEX COLOUR, not via RenderSystem.setShaderColor: entity geometry is
+        // queued into a shared RenderType buffer and flushed later, so a shader colour set here would
+        // already be restored to white by the time the batch is drawn (that is why the earlier 50% tint did
+        // nothing). GeckoLib multiplies this colour into every vertex (GeoRenderer.createVerticesOfQuad),
+        // so 0xFF000000 survives batching and comes out black for the whole model.
+        int colour = damaged ? 0xFF000000 : 0xFFFFFFFF;
+        for (GeoBone group : baked.topLevelBones()) {
+            getRenderer().renderRecursively(poseStack, animatable, group, partRenderType, bufferSource,
+                    partBuffer, true, partialTick, packedLight, packedOverlay, colour);
         }
     }
 

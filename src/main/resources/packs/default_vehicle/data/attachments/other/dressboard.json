@@ -1,0 +1,20 @@
+{
+  "id": "extra armor",
+  "tag": "extra armor",
+  "icon":"default_vehicle:textures/hud/stable.png",
+  "mass": 600,
+  "health": 70,
+  "reliability": 0.2,
+  "armor":{
+    "front": 10,
+    "rear": 10,
+    "left": 10,
+    "right": 10,
+    "top": 10,
+    "bottom": 10
+  },
+  "recipe":[
+    "minecraft:iron_block 2"
+  ]
+
+}

@@ -1,0 +1,6 @@
+{
+  "variants": {
+    "waterlogged=false": { "model": "haloomnimotive:block/studio_base" },
+    "waterlogged=true": { "model": "haloomnimotive:block/studio_base" }
+  }
+}

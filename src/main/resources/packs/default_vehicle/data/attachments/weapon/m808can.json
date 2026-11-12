@@ -2,7 +2,7 @@
   "id": "m808can",
   "tag": "heavy weapon",
   "model": "default_vehicle:geo/appearance/m808_cannon.json",
-  "texture": "default_vehicle:textures/appearance/m808.png",
+  "texture": "default_vehicle:textures/appearance/m808_cannon.png",
   "crosshair": "default_vehicle:textures/hud/crosshair_m808.png",
   "crosshair center dot": "default_vehicle:textures/hud/center_dot3.png",
   "animation": "default_vehicle:animations/m808_cannon.animation.json",
@@ -10,6 +10,14 @@
   "mass": 100,
   "health": 20,
   "reliability": -0.2,
+  "armor":{
+    "front": 2,
+    "rear": 1,
+    "left": 2,
+    "right": 2,
+    "top": 2,
+    "bottom": 2
+  },
   "armor":{
     "front": 3,
     "rear": 3,
@@ -21,6 +29,11 @@
   "obb":[
     {"position":[0,0,3.5],"size":[1,1,6.5]}
   ],
+  "animation info": {
+    "roll pitch": true,
+    "idle": "idle",
+    "fire":"cannon_fire"
+  },
   "weapon":[
     {
       "ammo":"ap_bullet",
@@ -34,9 +47,9 @@
       "range": 512,
       "decay start": 256,
       "magazine type": "ammo rack",
-      "magazine size": 2,
+      "magazine size": 1,
       "magazine index": 0,
-      "reload time": 80,
+      "reload time": 40,
       "reload amount": 1,
       "fire mode": "single",
       "life":8,
@@ -71,8 +84,8 @@
       "range": 512,
       "decay start": 256,
       "magazine type": "ammo rack",
-      "magazine size": 2,
-      "reload time": 80,
+      "magazine size": 1,
+      "reload time": 40,
       "reload amount": 1,
       "magazine index": 0,
       "fire mode": "single",
@@ -148,6 +161,10 @@
         "hide hand":true,
         "hide inventory":true,
         "zoom distance":1.5,
+        "anmiation info":{
+          "idle": "idle",
+          "fire"  : "mg_fire"
+        }
         "view":{
           "screen cover":{
           "default texture":["default_vehicle:textures/hud/m808_screen.png","default_vehicle:textures/hud/tv_screen.png"],

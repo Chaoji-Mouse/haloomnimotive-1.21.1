@@ -11,13 +11,22 @@
   "turning radius": 8,
   "tank size": 500,
   "engine efficiency":0.7,
-  "breaking efficiency":0.5,
+  "breaking efficiency":0.3,
   "wheelbase": 2.55,
   "track": 1.87,
   "wheel locators": [[-0.935, 0, 1.279], [0.935, 0, 1.279], [-0.935, 0, -1.272], [0.935, 0, -1.272]],
   "turning wheel locators": [[-0.935, 0, 1.279], [0.935, 0, 1.279]],
   "visual wheel radius": 0.6,
   "motorcycle center of gravity":true,
+  "storage":"mini",
+    "armor":{
+    "front": 1,
+    "rear": 1,
+    "left": 1,
+    "right": 1,
+    "top": 1,
+    "bottom": 1
+  },
   "sound": {
     "fall":  "default_vehicle:sounds/appearance/fall",
     "crash": "default_vehicle:sounds/appearance/crash",

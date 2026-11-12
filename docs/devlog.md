@@ -7194,3 +7194,1046 @@ ap<av → 仍是 `max(0, 5-(av-ap)×10)%`。核心盒保持 100/70，爆炸仍�
 - **黑边 / 背景不拉伸**：`GuiGraphics.enableScissor` 是 **栈**（push/pop），新滚动代码里画布/页签/卡片三层裁切多 push 了两次，最后一帧仍残留画布裁切（720×405 居中），所以左右黑边、整窗背景被裁成画布大小，退出车床后仍不消失。去掉页签后、卡片后两次多余的 `enableCanvasScissor`，两边恢复 **3 push / 3 pop**，最后一次 `disableScissor` 清空栈，背景恢复整窗拉伸。
 - **数字处的白块**：不是代码画的白底，是整块 30×28 状态角（含半透明卡片底色）在物品图标上**二次叠画**，导致该矩形比卡片其它区域更不透明、更白。新增 badge-only 透明底贴图 `latheh5_badge_c.png` / `latheh5_badge_r.png`（从两张卡裁 30×28，去掉半透明底色、保留绿勾/白描边/红色警告），`drawStateOverlay` 改画 badge-only；现在状态角周围直接露出物品图/卡片底色，不再有白矩形。绿勾本身的白描边仍在（属于状态图标）。
 - `.\gradlew.bat processResources compileJava` BUILD SUCCESSFUL。**未进游戏实测**——重点看左右黑边是否消失、背景是否整窗拉伸、数字周围白矩形是否消失。
+
+### 2026-10-28 — m808 `extra seats` 的 OBB 错位（槽位级 OBB 被骨骼枢轴二次偏移）
+
+**现象（用户）**：m808 的 extra seats OBB 错位。
+
+**根因**：槽位级 OBB（底盘 `attachments.<slot>.obb`）作者写的是**整车局部坐标**，但带关节的槽位
+走了 `ResolvedObb.turretJoint/barrelJoint`，而这两个工厂是给**配件自己/子配件**用的——它们把
+`anchor + obb.position` 当中心，也就是"相对骨骼枢轴"。于是 `extra seats` 的 `[-1,2,1]` 被叠加上
+turret2 的枢轴 `(-0.5859, 2.2031, 1.1016)`，盒子跑到 `(-1.586, 4.203, 2.102)`——高出炮塔环两格。
+
+`extra seats` 是 `index: 1` 的武器站（`cover.attachments.light weapon1` 让它成为 mount），
+`inferObbJoint` 因此给它 `turret` 关节：模型会随 1 号站转，盒子却在错误的高度/位置也不跟转。
+
+**修复**：槽位级 OBB 的中心**按作者写的绝对值**使用，只有**枢轴**来自骨骼：
+```java
+if (joint.equals("turret")) {
+    obbs.add(new ResolvedObb(d.center(), d.size(), anchor, null, stationIndex, key, app.armor()));
+} else if (joint.equals("barrel")) {
+    Vec3 barrelPivot = off == null ? null : anchor.add(modelUnitsToLocal(off[0], off[1], off[2]));
+    obbs.add(new ResolvedObb(d.center(), d.size(), anchor, barrelPivot, stationIndex, key, app.armor()));
+}
+```
+（配件自己的 OBB、子配件 OBB 仍走 turretJoint/barrelJoint，因为它们**确实**是骨骼相对坐标。）
+
+**服务端实测**（临时探针，已删）：
+```
+obb part=extra seats st=1 c=(-1.0,2.0,1.0) size=(1,1,1) tp=(-0.5859,2.2031,1.1016) bp=null
+obb part=light weapon1 st=1 c=(-0.5918,2.2189,1.5258) tp=(-0.5859,2.2031,1.1016) bp=(-0.5918,2.2189,1.5258)
+obb part=heavy turret st=0 c=(0.0,2.9609,-2.5547) tp=(0.0,2.4609,-2.5547)
+```
+extra seats 盒子回到 (-1,2,1)，绕 turret2 枢轴 `(-0.5859,2.2031,1.1016)` 随 1 号站转动；
+其它盒（车体 / 履带 / 主炮 / xm250）数值与修复前一致，没有回归。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 51 attachment files`）。
+**未进游戏实测**：进游戏按 F3+B 看 extra seats 的框应贴着座圈、并随 1 号站（轻武器）一起转。
+
+**修正（同日）：损坏部件改为**纯黑**，并修好变暗不生效的原因**
+- **根因**：上一版用 `RenderSystem.setShaderColor(0.5…)` 调亮度。但实体几何是**先写进共享的
+  RenderType 缓冲、之后再 flush 绘制**的，`setShaderColor` 是绘制时的 uniform——等到批量绘制时
+  我早就在 finally 里把颜色还原成白色了，所以**一点效果都没有**（"变黑没生效"）。
+- **修复**：把颜色写进**顶点色**。GeckoLib 的 `renderRecursively(..., int colour)` 会把它乘进每个
+  顶点（`GeoRenderer.createVerticesOfQuad` → `buffer.addVertex(..., colour, ...)`），顶点数据跟着
+  缓冲一起走，批量绘制也不会丢。
+- 颜色取值：损坏 → **`0xFF000000`（纯黑）**，正常 → `0xFFFFFFFF`（原样）。`renderPart` / `renderChild`
+  两条路径都按 `isPartDamaged(<partKey>)` 传这个颜色，所以炮塔、炮管、轮胎等自带模型的配件一坏就是纯黑剪影。
+- 同步链路复查：`updateTurretState` 每 tick 无条件运行（只要 resolve 成功），把 `"dmg"` 集合写进
+  `WEAPON_SELECTION` 并在内容变化时 `set`，客户端 `isPartDamaged` 读它——这条是通的，问题只在渲染。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 52 attachment files`）。
+
+### 2026-10-28 — 轮胎/履带按单元计算（每胎独立血量 + 抓地/转向/单边动力衰减）
+
+**需求（用户）**：轮胎/履带损坏后不应该消失；每个轮胎单独算血量；失去轮胎按
+`lostTires/totalTires*0.75` 扣抓地力（全坏还剩 25%），转向轮同理扣转向能力；履带按**单边**
+`lostSide/totalSide` 扣该边动力（一边全失 = 只能转圈，全失 = 不能动）。
+
+**数据**：连接点级 OBB 新增两个可选字段（`ObbDef`）：`"av"`（该盒自己的装甲值）与
+`"health"`（该盒自己的血量）。用户已给 m808 履带写了
+`{"position":[...], "size":[2,1,4], "av":1, "health":20}` ×4。
+
+**新增 `pack/model/ObbUnit`**：一个"装甲单元" = 一颗轮胎 / 一段履带。
+`Kind{WHEEL, STEERING_WHEEL, TRACK}` + `left`（履带的哪一边）+ `bone`（装在哪根骨骼上）。
+`ResolvedObb` 增加 `unit` 字段；`PackManager.addTopLevelObbs` 按需生成：
+轮式部件按**每根绑定骨**一个单元（数量 = 车轮骨数量），履带按**每个 obb** 一个单元；
+转向轮由槽位 `bone` 映射的键名是否含 "steer" 判定（m12 的 "left front steering wheel" 等）。
+单元 key = `partKey#n`，两侧 resolve 顺序一致 → 客户端/服务端键相同。
+
+**伤害**（`applyArmorDamage`）：命中单元 → 扣该单元自己的 HP（0 一次即"失效"，**永不脱落**，
+符合"轮胎/履带不该消失"）；已失效的单元视作破洞，之后的命中**穿到车体**（避免死钢当盾牌）。
+装甲取单元自己的 `av`（有的话），否则部件的 `armor` 分面值。
+
+**同步**：`WEAPON_SELECTION` 的 `"dmg"` 从布尔改成**按部件一个状态串**（`"1010"` = 4 颗轮子里 0/2 号失效），
+`isUnitDown` 两端都能判（服务端读本地状态，客户端读串的第 n 位）。渲染层据此**按骨骼变黑**：
+`VehiclePartLayer.renderForBone` 传 `isPartDamaged(key) || isUnitBoneDown(key, bone)` —— 打坏哪颗轮子哪颗变纯黑。
+
+**物理**（每 tick `updateDriveIntegrity()`，两端都算以保证客户端预测一致）：
+- `gripMultiplier = 1 - lostWheels/totalWheels*0.75`，物理里所有"轮胎能不能抓住"的地方改读
+  `gripLimit() = maxLateralG * gripMultiplier`（牵引力限制、侧向抓地上限、漂移阈值、坡度阻力、刹车参考）；
+- `steerMultiplier = 1 - lostSteering/totalSteering*0.75`，乘在转向角速度 `omega`/`driftOmega`/
+  甩尾转速地板/前轮视觉转角上；
+- 履带：`trackLeftFactor`/`trackRightFactor = 1 - lostSide/totalSide`，
+  推进力乘 `(left+right)/2`（`trackThrustFactor`），另外按 `(left-right)` 叠加一个偏航
+  （`TRACK_ASYM_OMEGA = 0.9 rad/s`，`trackDriveAsymmetry`）——一边全失时踩油门就自转，
+  两边全失推进力为 0 = 不能动。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 52 attachment files`）。
+**未进游戏实测**。
+
+**过程事故（已修复）**：本轮误用 write 覆盖了 `PackManager.java`，已用 `git show HEAD:…` 恢复，
+并用 Vineflower 反编译 `build/classes` 里上一版 class 逐项核对，重新应用了本轮的两处改动
+（`ObbDef` 的 av/health 解析、槽位级 OBB 绝对坐标修复 + 单元生成）。git diff 确认只剩本轮预期改动。
+
+**补充（同日）：轮胎也扣加速；单元分别变黑**
+- **加速**：`driveThrustFactor()` 对轮式底盘返回 `gripMultiplier`（= 1 - 失去轮胎/总轮胎 × 0.75），
+  推进力（`forwardDriveAccel` / `reverseDriveAccel`）都乘它 —— 四颗全坏只剩 25% 加速。
+  履带仍走 `(left+right)/2`（一边全失 = 半推力 + 自转偏航，两边全失 = 0）。
+- **逐单元变黑**：原来只在整组单元全灭时才黑。现在渲染层给的是**每根地基骨**的状态：
+  `VehiclePartLayer.renderPart` 把骨枢轴换算成车体局部坐标（`x/16, y/16, -z/16`，与
+  `PackManager.modelUnitsToLocal` 同规则），调 `VehicleWheelEntity.isUnitAtDown(partKey, boneLocal)`
+  —— 取该部件里**离这根骨最近的那个单元**，只黑它。于是：
+  - 轮式（每根车轮骨一个单元）：打坏哪颗轮子哪颗变黑；
+  - 履带（每段一个盒、骨不绑单元）：每根负重轮取最近的那一段，打坏的段只黑那一段附近的轮子。
+  整组全灭时仍由 `isPartDamaged` 兜底整个部件变黑。
+
+**服务端实测（临时探针，已删）**：
+```
+m12  medium wheel#0..#3  kind=STEERING_WHEEL hp=1 av=NaN bone=wheelL0Turn/wheelR0Turn/wheelL1/wheelR1  c=±1.02,0.54,±
+m808 track#0..#3        kind=TRACK hp=20 av=1  left=true,true,false,false  c=(2.5/3.0/-2.5/-3.0, 0.5, ±)
+```
+（m12 四颗都命名为 "steering wheel" → 4 个转向单元，各占 25% 转向与 25% 抓地/加速。）
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 52 attachment files`，无 TEMP-DEBUG）。
+
+**修正（同日）：统一穿透曲线、取消跨部件伤害、乘员伤害改为平分**
+- **曲线统一为 100/70**：`ArmorMath.penetrationMultiplier` = ap>av **100%** / ap=av **70%** /
+  ap<av `max(0, 5-(av-ap)×10)%`；删除 `corePenetrationMultiplier`，`hitObb` 对所有盒（配件与车体）用同一条。
+  **所有伤害都不再有 >100% 的"穿透加成"**。
+- **伤害不再跨部件转移**：命中已失效的单元（打坏的轮胎/履带段）现在**完全不造成伤害**（之前会当"破洞"穿到车体）。
+  即每个部件/单元只吃自己的命中，核心 HP 只被命中车体盒的伤害削减。
+- **乘员伤害改为平分**：只有**核心（车体盒）**受伤才牵连乘员，公式
+  `池 = max(0, 核心伤害 - 该面av × 5) × clamp(100% - 可靠度, 0, 1)`，然后是**全体成员平分**（`hurtCrew`），
+  用同一个 DamageSource 结算。新增 `hurtCore(source, amount, faceAv)` 统一入口；`hurt()` 走
+  `hurtCore(..., 0)`（无命中面信息时不减免），`HURT_EVENTS` 的一击音效也随之从 `hurt` 移到 `hurtCore`，
+  保证炮击车体也会有"被击中"反馈。
+- 文档 `docs/m12datasample.md` 的 armor / reliability 段同步。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 52 attachment files`）。**未进游戏实测**。
+
+### 2026-10-28 — 载具被击毁：概率殉爆 / 变残骸
+
+**需求（用户）**：载具损坏时按 `100% - 可靠度` 的概率爆炸（威力由重量与可靠度决定）；没爆就整台变黑、
+不可驾驶也不可乘坐、生命值保留 25%；这个残骸再被打掉时来一发威力 1、不破坏方块的爆炸。
+
+**实现**（`VehicleWheelEntity`）：
+- `setHealth` 血量归零不再直接 `discard`，改为 `onDestroyed()`：
+  - 已是残骸 → `explodeVehicle(1.0, false)`（威力 1、`ExplosionInteraction.NONE` 不破坏方块）+ 移除；
+  - 否则掷骰 `random < clamp(1 - reliability, 0, 1)`：命中 → 殉爆
+    `explodeVehicle(detonationPower(), true)`（破坏地形）+ 移除；
+  - 未爆 → 变残骸：`wrecked = true`、HP = `max(1, maxHealth * 25%)`、黑化、封车，`destructionHandled` 复位，
+    之后被打掉会走上面第一条。
+- `detonationPower()` = `clamp(sqrt(mass / 800) * (1 + 2 * clamp(1 - reliability, 0, 1)), 1, 32)`：
+  质量越大、越不可靠，殉爆越大（m12 级 ≈ 2~3，m808 级 ≈ 10~13）。
+- `destructionHandled` 防止殉爆的爆炸波把自己再打一次（递归）。
+- 先 `ejectPassengers()` 再爆（乘员会被自己的殉爆波及，符合直觉）。
+- **残骸状态同步**：`WEAPON_SELECTION` 新增 `"wreck"` 布尔（不新增同步访问器）；服务端在
+  `updateTurretState` 每 tick 重新写入，掉血那一帧由 `publishWreck()` 立刻写一次。`isWrecked()` 两端可用。
+- **封车**：`canAddPassenger` 与 `mobInteract` 的坐乘分支都加了 `!isWrecked()`，残骸不可驾驶/乘坐。
+- **黑化**：`VehicleWheelRenderer.getRenderColor` 在残骸时返回 `0xFF000000`（GeckoLib 把它乘进底盘模型每个顶点，
+  与部件黑化同一套机制），`VehiclePartLayer` 里 `damaged = isWrecked() || …` 让所有配件一起黑。
+- 残骸**不再自愈**（`updateRepair` 直接返回），并持久化到 NBT `"wreck"`。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 52 attachment files`）。**未进游戏实测**。
+
+**补充（同日）：残骸自燃 —— 每 20 tick 掉 1 血 + 浓烟/岩浆粒子**
+- `tick()` 里（仅服务端、仅残骸）调用 `updateWreckBurn()`：每 **20 tick 扣 1 点 HP**（`WRECK_TICKS_PER_HP`），
+  扣到 0 自然走 `onDestroyed` → 那发威力 1、不破坏方块的收尾爆炸。
+- 同函数每 tick 发粒子（`ServerLevel.sendParticles`，只发给看得到的人）：
+  `LARGE_SMOKE` 每 tick 5 个、`LAVA` 隔 tick 3 个、`FLAME` 每 4 tick 4 个，散布半径按车体宽度算，
+  所以是一台正在冒烟、冒火、往外崩岩浆的残骸。
+- 残骸仍然不自愈（`updateRepair` 提前返回），所以 25% HP 会一路烧到 0。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 52 attachment files`）。**未进游戏实测**。
+
+### 2026-10-29 — 新增两种流体燃料：diesel / gasoline
+
+**需求（用户）**：新增 `diesel`（深黄）与 `gasoline`（偏白淡黄）两种流体，桶装材质都用
+`assets/haloomnimotive/textures/item/tank.png`；流动性同水；碰到岩浆/火/在下界放置会爆炸；
+碰到水会把水顶掉。
+
+**注册**（`HaloOmniMotive`，新增两个 DeferredRegister + 各自 `register(modEventBus)`）：
+- `FLUID_TYPES`（`NeoForgeRegistries.Keys.FLUID_TYPES`）：`diesel` / `gasoline`，density 1000、
+  viscosity 1000、`motionScale 0.014`（与水的运动手感一致）、`canDrown(false)`。
+- `FLUIDS`（`Registries.FLUID`）：每种燃料一对 `BaseFlowingFluid.Source` / `.Flowing`，
+  `Properties` 用 **水的参数**：`slopeFindDistance(4)`、`levelDecreasePerBlock(1)`、`tickRate(5)`、
+  `explosionResistance(100)`，所以铺开/回落速度与水面完全一致。
+- `BLOCKS`：`diesel` / `gasoline` 两个 `FuelFluidBlock`（`LiquidBlock` 子类），属性
+  `replaceable/noCollission/liquid/randomTicks/pushReaction DESTROY`。
+- `ITEMS`：`diesel_bucket` / `gasoline_bucket`（`BucketItem` + `craftRemainder(BUCKET)`），
+  两个都进创造模式页签，物品模型 `layer0 = haloomnimotive:item/tank`。
+
+**行为**（`fluid/FuelFluidBlock`）：
+- `randomTick` / `onPlace` 触发一次 `react()`：邻接 **岩浆/火/灵魂火/岩浆块/营火/灵魂营火**，
+  或所在维度 `dimensionType().ultraWarm()`（下界）→ 先 `removeBlock` 再 `explode`（柴油 3.0、汽油 4.0，
+  破坏方块）+ 一撮岩浆粒子；这样一大滩燃料是"一格接一格"地炸，而不是同一 tick 连环炸成卡顿源。
+- **顶掉水**：六个方向上的 `WATER` / `FLOWING_WATER` 直接被替换成本流体（燃料比水轻、把水挤开）。
+
+**客户端**（`HaloOmniMotiveClient`）：
+- `RegisterClientExtensionsEvent` 注册两种 `IClientFluidTypeExtensions`：still/flow 复用
+  `minecraft:block/water_still|water_flow`，`getTintColor` 分别 **0xFFB08A1E（深黄）**、
+  **0xFFF7EDC0（偏白淡黄）**——不需要新贴图。
+- `FMLClientSetupEvent` 里 `ItemBlockRenderTypes.setRenderLayer(fluid, RenderType.translucent())`
+  （source 与 flowing 都设），所以像水一样半透明而不是实心块。
+
+**资源**：`models/item/{diesel,gasoline}_bucket.json`、`blockstates/{diesel,gasoline}.json`、
+`models/block/{diesel,gasoline}.json`（只需 particle）、`lang/en_us|zh_cn` 的
+`block./fluid_type./item.` 六条中英文名。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常启动（`3 bases, 52 attachment files`，无异常）。
+**未进客户端实测**（客户端渲染/贴图需进游戏确认）。
+
+**修复（同日）：燃料流体把水顶掉时栈溢出崩溃**
+崩溃报告 `crash-2026-10-29_12.36.13-server.txt`：
+```
+java.lang.StackOverflowError: Exception ticking world
+  at FuelFluidBlock.displaceWater
+  at FuelFluidBlock.react
+  at FuelFluidBlock.onPlace
+  at Level.setBlock ...
+```
+**根因**：`onPlace` 里改方块 → 新方块又触发 `onPlace` → 又改方块 …… 燃料倒进水里时，替换水的每一次
+`setBlock` 都在**同一个调用栈**上递归下去，水越多栈越深，直接爆栈。
+
+**修复（按用户要求"接触的爆炸应该清除接触的部分"）**：
+1. **`onPlace` 不再改世界**：只 `level.scheduleTick(pos, this, 1)`；所有实际工作移到
+   `tick()`（延迟 tick）与 `randomTick()`——都在正常世界 tick 阶段，安全。
+2. **爆炸前先清除接触的整片燃料**：`detonate()` 用 6 邻接洪水填充（上限 `MAX_POOL_CLEAR = 1024`）
+   收集**连通的那一滩燃料**，用 `UPDATE_CLIENTS` 一次性清空，然后在接触点**只炸一次**
+   （威力 = 基础值 + 池子大小的小幅加成）。这样一滩油是"一下炸掉"，不会再一格一格连环殉爆。
+3. **点火检测更灵敏**：新增 `neighborChanged`——旁边出现岩浆/火/岩浆块/营火，立刻 `scheduleTick`
+   （不再依赖随机 tick，加载但不 ticking 的区块也能响应）；`isHot(BlockState)` 抽成公共判定。
+4. 实测（临时探针，已删）：把 6×6 柴油铺在水上并强制区块 ticking —— 水被逐格替换成柴油、
+   **无异常无崩溃**（此前正是在这一步爆栈）；把岩浆放在边上会被 `hot=true` 命中并调度反应。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 52 attachment files`），
+临时探针与调试日志已全部移除。
+
+**补充（同日）：爆炸后在原流体覆盖区留下火**
+`FuelFluidBlock.detonate()` 在爆炸**之后**调用新增的 `igniteFootprint(level, pool)`：
+遍历洪水填充收集到的、原本被燃料覆盖的每一格，若该格现在是空气、且其**下方方块是实心**（`isSolidRender`），
+就在那里放 `minecraft:fire`（`UPDATE_CLIENTS`，不引发连锁方块更新）。
+先炸后点火，避免自己刚放的火被爆炸吹灭；只放在有支撑的位置，避免放出一片下一个 tick 就消失的悬空火。
+
+**调整（同日）：删除"顶掉水"机制**
+`FuelFluidBlock` 里的 `displaceWater` 与其调用全部删除（以及 `FluidState` / `Fluids` 两个 import 和相关注释）。
+现在燃料碰到水不会替换水，只是按正常流体规则被水挡住/共存；`tick()` / `randomTick()` 只剩点火判定，
+点火检测（`neighborChanged` + `isHot` + 下界自动引爆）、整片清除后一次爆炸、以及爆炸后按原覆盖区留火全部保留。
+（顺带说明：栈溢出崩溃的修复不依赖该机制——`onPlace` 只调度 tick 这一条是根本保障。）
+
+### 2026-10-29 — 新增地毯形方块 `studio_base`
+
+**需求（用户）**：做一个地毯模型的方块 `studio_base`，贴图用
+`assets/haloomnimotive/textures/block/studio_base.png`，硬度同石头、不可燃、可含水。
+
+**实现**：
+- 新增 `block/StudioBaseBlock`：`extends CarpetBlock`（直接复用原版地毯的 1/16 形状/碰撞/支撑判定）
+  并 `implements SimpleWaterloggedBlock`：
+  - 新增 `WATERLOGGED` 状态 + `createBlockStateDefinition`；
+  - `getFluidState`：含水时返回水源头 → 桶/流体逻辑能正常灌入与抽出；
+  - `updateShape`：含水时 `scheduleTick(WATER)` 让水继续流动更新；
+  - `propagatesSkylightDown = true`（薄块不挡光）。
+- 注册：`STUDIO_BASE_BLOCK` + `STUDIO_BASE_BLOCK_ITEM`（`registerSimpleBlockItem`），已加进创造页签。
+  属性 `.strength(1.5F, 6.0F)`（石头硬度/抗爆）、`.sound(SoundType.STONE)`、`noOcclusion`、
+  不 `isViewBlocking`/`isSuffocating`；**没有** `ignitedByLava()`，所以不可燃。
+- 资源：`blockstates/studio_base.json`（`waterlogged=false|true` 两个变体都指向同一模型）、
+  `models/block/studio_base.json`（`parent: minecraft:block/carpet`，`wool` 换成
+  `haloomnimotive:block/studio_base`）、`models/item/studio_base.json`（父块模型）、
+  `lang/en_us|zh_cn` 名称（Studio Base / 工作室底板）。
+
+**顺带修掉**：给 lang 追加条目时在最后一个条目留了逗号，导致
+`MalformedJsonException ... Expected name at line 104`；已修好并用 JSON 解析校验两种语言各 102 条。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 52 attachment files`，无 lang 报错）。
+**未进客户端实测**（模型/贴图需进游戏确认）。
+
+### 2026-10-29 — 新增 `studio_cmd`（录影棚控制台）+ 第一页 GUI
+
+**需求（用户）**：`studio_cmd` 方块：2 格高、4 面朝向、背面可接 `studio_base`；水平摆放的
+3x3~16x16（比例不限）`studio_base` 组成 studio 结构；单个 studio 能读取停在其上的载具信息；
+`studio_cmd` 可连入 studio 获得控制台功能；GUI 照抄车床（`lathe_text` → `cmd_text`），第一页
+"载具详细"，下方车床同款大按钮（`latheh5_btn.png`），依次列出底盘与改装、悬停显示细节，右上角保留小图标。
+
+**实现**：
+- `block/StudioCmdBlock`：`BaseEntityBlock`，状态 `FACING`（4 向）+ `HALF`（上下两半）。
+  放置时要求**背面**（`FACING` 的反面）贴着 `studio_base`（`hasBaseBehind` / `canSurvive`）；
+  自动放置/拆除上半；任一半消失整台消失；右键打开 GUI（锚定下半，它才持有方块实体）。
+- `block/entity/StudioCmdBlockEntity`：
+  - `scanStudio()`：从背面那格开始，在同一 Y 层做 6→4 邻接洪水填充（只走水平方向），
+    得到 min/max 与格数，`Studio.valid()` 要求 3x3~16x16 **且** `area == w*d`（实心矩形）；
+  - `parkedVehicle(studio)`：在底板范围内、底板上方 3 格内找最近的 `vehicle_wheel`；
+  - `vehicleRows()`：第一行"底盘 · id"（质量/生命/可靠性/装甲/底板尺寸），之后每个已装配件一行
+    （质量/生命/可靠性/装甲/是否损坏），行末附 `icon:<texture>` 供 GUI 取小图标。
+- `menu/StudioCmdMenu`：无槽位，只带方块坐标（`stillValid` 同车床的写法）。
+- `network/StudioInfoPayload`（服务端→客户端，行+提示）、`StudioRefreshPayload`（客户端→服务端，
+  大按钮/打开界面时请求刷新）；已在 `registerPayloads` 注册。
+- `menu/client/StudioCmdScreen`：沿用 720x405 画布：`smooth_dark_bg` 背景、`white_line_bg` 分隔线、
+  **`cmd_text.png` 标题条**、页签"载具详细"（i18n）、7 行可滚动列表（悬停 `renderComponentTooltip`）、
+  底部 `latheh5_btn.png` 大按钮（点一下重新扫描）、右上角最多 6 个配件图标。
+- 资源：`blockstates/studio_cmd.json`（8 个 half×facing 变体）、`models/block|item/studio_cmd.json`
+  （暂用 `block/studio_base` 贴图占位，等你给专属贴图）、`lang/en_us|zh_cn` 5 条（方块名/页签/刷新/提示/
+  等待文案，各 107 条 JSON 校验通过）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 52 attachment files`，无异常）。
+**未进客户端实测**：需进游戏确认 2 格高摆放、背面贴底板才能放、GUI 外观与列表/悬停/图标。
+
+**修正（同日）：studio_cmd 改名为"工作室控制台"、接上 geo 模型、修打开 GUI 崩溃**
+- **崩溃根因**：`STUDIO_CMD_MENU` 注册成了**普通 `MenuType`**，但 `player.openMenu(provider, writer)` 会把方块坐标
+  写进额外数据；客户端用普通 `MenuType::new` 建菜单时**从不读这段缓冲**，多出来的字节让打开界面直接崩。
+  改为 `IMenuTypeExtension.create((id, inv, buf) -> new StudioCmdMenu(id, inv, buf.readBlockPos()))`，
+  客户端工厂会 `readBlockPos()` 消费掉这段数据。
+- **geo 模型接入**：`StudioCmdBlockEntity` 实现 `GeoBlockEntity`（空的 controller 列表 + 动画缓存），
+  `StudioCmdBlock.getRenderShape` 改为 `ENTITYBLOCK_ANIMATED`；新增
+  `block/entity/client/StudioCmdModel`（geo `geo/studio_cmd.geo.json`、贴图 `textures/block/studio_cmd.png`）
+  与 `StudioCmdRenderer`（`GeoBlockRenderer`），并在 `EntityRenderersEvent.RegisterRenderers` 注册。
+  动画资源暂时指向 `animations/lathe.animation.json`（控制台 geo 没有动画骨，不会播放；指向不存在的文件
+  会让 GeckoLib 每帧报错）。上半格没有方块实体，因此不额外渲染，2 格高模型由下半锚点整体绘制。
+- **改名**：`block.haloomnimotive.studio_cmd` 中文改为 **"工作室控制台"**（英文 Studio Console 不变）。
+- **界面加固**：`StudioCmdScreen` 只接受**当前这台控制台**的 payload（坐标不匹配就忽略）、
+  不再重复调用 `renderBackground`/`renderTooltip`（`super.render` 已经画了），滚动/图标都走 `rows()`。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 52 attachment files`，无异常）。
+**未进客户端实测**：请再打开一次控制台 GUI 确认不再崩溃、模型是否按 geo 显示。
+
+**修正（同日）：工作室控制台 GUI 崩溃根因 + 放不下来**
+从客户端日志 `logs/2026-10-29-2.log.gz` 找到真实异常：
+```
+Failed to handle advanced open screen from server.
+java.lang.UnsupportedOperationException: Payload haloomnimotive:studio_refresh may not be sent to the server!
+  at StudioCmdScreen.init(StudioCmdScreen.java:83)
+  at Minecraft.setScreen ...
+```
+**根因**：`StudioRefreshPayload` / `StudioInfoPayload` **根本没有注册**（之前那次插入注册代码的替换因换行符没生效），
+客户端一开界面就 `sendToServer` 一个"不允许发往服务端"的负载，异常穿过 `Minecraft.setScreen` 直接把客户端带崩。
+
+**修复**：
+1. 在 `registerPayloads` 里补上注册：`StudioRefreshPayload` → `playToServer`、`StudioInfoPayload` → `playToClient`。
+2. `StudioCmdScreen.init()` 与按钮点击处都 try/catch 包住发包，网络异常只记一条 warn，绝不再拖崩界面。
+3. **放不下来**：`getStateForPlacement` 不再要求"背面必须贴 studio_base"（返回 null 导致放不下），放置永远成功；
+   `canSurvive` 只给上半格做支撑判断。新增 `StudioCmdBlock.findFloorSeed()`：扫描底板时依次尝试
+   **背面 → 下方 → 四个水平邻格**，所以无论怎么摆只要贴着底板都能识别 studio；完全没贴则在 GUI 里显示
+   "未连接 studio_base"。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 52 attachment files`）。
+**未进客户端实测**：请再试放一次控制台（应能放下）并打开 GUI（应不再崩、能显示行）。
+
+**修正（同日）：工作室控制台 GUI 全面改用车床同款卡片**
+用户指出"gui 按钮卡片要使用车床同款"。原来的自绘深色条 + 220x40 大按钮全部删掉，改为**完全复用 `LatheScreen` 的卡片体系**：
+- 卡片尺寸/间距/起始点与车床完全一致：**118x152，间距 4，起点 (58,147)**，右侧视口、滚轮**横向滚动**（带缓动），并做 scissor 裁剪。
+- **第 0 张卡片 = 车床同款大按钮**，材质 `latheh5_btn.png`（本身就是 118x152 的卡片），点击重新扫描；
+  中间大字 "重新扫描/SCAN"（i18n `haloomnimotive.studio.refresh.short`），底部 20px 名条写 "刷新"。
+- **其余卡片 = 每行一张**（先底盘，再每个配件）：正常用 `latheh5_btn_c.png`，
+  异常/已损坏用 `latheh5_btn_r.png`；图标按车床的 `iconSize()` 读真实像素尺寸**等比塞进 118x131 图标区**并居中；
+  没有图标就把标签画在图标区；底部 20px 名条按车床规则自动缩放字号（4px 内边距）。
+- 悬停仍是整卡区域显示明细 tooltip（按横向滚动偏移换算坐标）。
+- 右上角保留配件小图标（车床 selected-icons 的位置）。
+- `cmd_text.png` 标题条、`white_line_bg.png` 分隔线、`smooth_dark_bg.png` 背景、720x405 画布与 UI 缩放全部沿用。
+
+**同时修掉一个 lang 报错**：追加 `refresh.short` 时最后一条留了逗号导致 JSON 非法，已修正并校验（中英各 108 条）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 52 attachment files`，无 lang 报错）。
+
+**修正（同日）：文案统一为"工作室"**
+`haloomnimotive.studio.refresh.tip` 里的"录影棚"改为"工作室"；现已确认 `zh_cn.json` 中：
+`block.haloomnimotive.studio_base` = 工作室底板、`block.haloomnimotive.studio_cmd` = 工作室控制台、
+`haloomnimotive.studio.page.detail` = 载具详细、`refresh` = 刷新、`refresh.tip` = 重新扫描工作室底板与停在上面的载具、
+`refresh.short` = 重新扫描，全文件再无"录影棚"字样（JSON 108 条校验通过）。
+
+**补充（同日）：工作室上有多台载具时只认最早停上去的那台**
+- `StudioCmdBlockEntity` 新增 `parkedSince`（`UUID -> 首次进入底板的 gameTime`），由新增的
+  **服务端 ticker**（`StudioCmdBlock.getTicker`，每 20 tick 扫一次底板）维护：
+  车一进底板范围就盖时间戳，离开就删除条目 —— 所以"最早"是**实际停车时间**，而不是打开 GUI 的时间。
+- `parkedVehicle()` 改为在候选车中取**时间戳最小**的那台（同 tick 才用距离做平手判定），
+  不再单纯取离中心最近的。
+- 该映射写入 NBT（`parked since`），重载后停车顺序不会重排。
+- 只有**当前仍在底板上**的车参与比较：最早那台开走后，控制台自动换成剩下的最早一台。
+
+**修正（同日）：工作室控制台 GUI 五项调整**
+1. **移除"重新扫描"按钮**：卡片行的第 0 张按钮卡与它的点击逻辑删除；改为**屏幕每 2 秒自动请求刷新**
+   （`renderBg` 里计数，`AbstractContainerScreen#tick` 是 final 不能覆盖），所以数据仍然实时。
+2. **底盘显示图片**：`vehicleRows()` 给底盘行补了 `icon:<base.icon>`（`ResolvedVehicle.base().icon()`），
+   卡片按车床规则等比塞进 118x131 图标区 —— 之前底盘行没有图标所以只能退化成文字。
+3. **右上角小图标不再拉伸**：改为按 `iconSize()` 读真实尺寸、**保持宽高比**塞进 18x18 单元格居中
+   （之前直接把整张贴图缩放到 18x18，非方形图标被压扁）。
+4. **下方文字本地化恢复**：行标题与 tooltip 行改为**翻译键 + `|` 参数**（服务端只发键与数值，客户端用本地
+   语言表解析）：`haloomnimotive.studio.row.chassis|m808`、`...row.part|槽位|id`、
+   `...tip.mass|123`、`...tip.armor|16|10|10`、`...tip.damaged` 等；新增 17 条中英文（两种语言各 125 条校验通过）。
+   非键文本仍在客户端原样显示，`icon:` 行单独抽出来当图片。
+5. **卡片贴图**：所有卡片统一使用 **`gui/latheh5_btn.png`**（`_c`/`_r` 变体不再使用）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 52 attachment files`）。**未进客户端实测**。
+
+**修正（同日）：右上角图标尺寸 + 配件名本地化**
+1. **右上角图标"太小"**：我上一版把图标**同时**限制在 18x18 内（`min(18/w, 18/h)`），宽图标就被压成 18x9。
+   现在**照抄 `LatheScreen.drawSelectedIcons`**：高度固定 `SELECTED_ICON_HEIGHT = 18`，宽度按图标自身
+   宽高比算（`18 * w / h`），整排右对齐、间隔 4 —— 宽的底盘/配件图会画成宽条而不是小方块。
+2. **配件名没本地化**：配件名不在 mod 语言表里，而在**内容包**的 `name` 字段。改为在客户端用
+   `PackManager.partLocalizedName(partId, language)` 取（与 `PartAppearance.displayName()` 同一来源），
+   槽位名用 `haloomnimotive.tag.<槽位>`，底盘名用 `haloomnimotive.base.<id>`；
+   行标题改为 `part|<槽位>|<配件id>` / `chassis|<id>` 的规格串，由客户端解析成
+   "%s - %s"（`haloomnimotive.studio.row.part` / `row.chassis`）。之前直接发中文串所以切语言不生效。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 52 attachment files`）。**未进客户端实测**。
+
+**补充（同日）：右上角小图标补上悬停提示**
+- `drawTopIcons()` 现在给每个图标登记一个 `HoverArea`，提示内容是**该行翻译后的名称**
+  （`translate(row.label())`，即"槽位 - 配件名"/底盘名），与车床给 selected icons 加悬停提示的做法一致。
+- `HoverArea` 新增 `scrolled` 标记：卡片行的区域随横向滚动偏移命中，**右上角图标不随滚动**，
+  命中测试用未偏移的 `rawX`；之前只有一套坐标，加图标提示会点不到。
+
+**修正（同日）：工作室控制台只允许"背面"连接底板**
+`StudioCmdBlock.findFloorSeed()` 之前为了能放下而放宽成"背面 → 下方 → 四个水平邻格"，现在收紧为**只看背面**
+（`pos.relative(facing.getOpposite())`）：只有贴着 `studio_base` 的那个面才算连接，下方/侧面都不算。
+放置本身仍然不受限制（避免再次"放不下来"），背面没有底板时 GUI 第一行显示"未连接 studio_base"
+（提示文案已写明"控制台必须贴着 studio_base"）。
+
+### 2026-10-29 — 新增 `gas_station`（加油站）方块 + 控制台"加油站"页
+
+**需求（用户）**：三格高、有储罐/电池属性（16 桶液体 或 1600 FE）、只接受汽油/柴油/电、
+三者同时只允许存在一种（有其一即拒绝另外两者）、敲碎不保留内容、背面能连 `studio_base`；
+连接后在工作室控制台的 GUI 里多出"加油站"页，下方大按钮显示储量/容量；一个地基可连多个加油站，
+按"加油站1""加油站2"编号分页。
+
+**实现**：
+- `block/GasStationBlock`：`PART`(0..2) + `FACING` 三格高柱体；放置需上方两格空、三格同时生成，
+  任意一格被破坏整柱一起消失（`playerWillDestroy` / `updateShape`）；仅底部格持有方块实体；
+  `findFloorSeed()` 只认**背面**贴 `studio_base`；渲染 `ENTITYBLOCK_ANIMATED`（用你放的
+  `geo/gas_station.geo.json` + `textures/block/gas_station.png`，新增 `GasStationModel`/`GasStationRenderer`）。
+- `block/entity/GasStationBlockEntity`：实现 `IFluidHandler` 与 `IEnergyStorage`；
+  `Kind{NONE, DIESEL, GASOLINE, ENERGY}` 做**互斥**：
+  空罐时先到的类型锁定，之后 `fill`/`receiveEnergy` 对其它类型一律返回 0；抽空后回到 NONE 才接受另一种；
+  储量 16000 mB / 1600 FE，NBT 持久化（`kind`/`fluid`/`energy`），破坏不保留内容。
+- 能力注册：`RegisterCapabilitiesEvent` 里给 `GAS_STATION_BE` 注册
+  `Capabilities.FluidHandler.BLOCK` 与 `Capabilities.EnergyStorage.BLOCK`（管道/电缆/桶都可接入）。
+- 控制台侧：`StudioCmdBlockEntity.stationInfos()` 扫地板格的四邻，只接受**背面正对该地板格**的加油站，
+  按坐标排序（编号稳定）；`StudioInfoPayload` 增加 `stations`（kind/amount/capacity）。
+- GUI：`StudioCmdScreen` 增加**页签行**（载具详细 + 加油站1..N，可点击切换，当前页白色）；
+  加油站页左侧是加油站卡片（汽油/柴油显示对应桶图标，电显示"电力"，空显示"空"），
+  右侧"大按钮"卡片用 `latheh5_btn.png` 显示 **amount / capacity + 单位（mB / FE）**。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 52 attachment files`，无异常）。
+**未进客户端实测**：需确认三格高摆放/整柱拆除、互斥输入、控制台多页与编号。
+
+**补充（同日）：加油站用桶右键输入 / Shift 右键取出**
+`GasStationBlock.useItemOn()`：
+- 手持**柴油桶 / 汽油桶**普通右键 → 往加油站里倒 1000 mB（`IFluidHandler.fill`），桶换成空桶；
+  若加油站已存另一种燃料或已满，`fill` 返回 0，什么也不做（互斥规则在这里生效）。
+- 手持**空桶** Shift 右键 → 从加油站抽 1000 mB（`drain`），得到对应燃料桶；没有可抽的则无事发生。
+- 客户端这两个分支返回 `SUCCESS` 抢先消费交互，**避免桶把液体方块倒在地上**；其它物品（储罐、电缆、电池）
+  仍然走 capability。
+- `replaceHeld()`：生存消耗一个手持物，创造不消耗；手上还有剩就塞背包，塞不下就掉落。
+
+**修复（同日）：Shift 右键抽不出液体**
+根因在**原版**：`ServerPlayerGameMode.useItemOn` 里
+```java
+boolean flag1 = player.isSecondaryUseActive() && flag && ...;   // 潜行且手上有东西
+if (event.getUseBlock().isTrue() || (event.getUseBlock().isDefault() && !flag1)) {
+    blockstate.useItemOn(...)   // 潜行时整段被跳过
+}
+```
+**潜行 + 手上有物品时方块交互被完全跳过**，改为走物品自身的 `useOn`，所以我的 `useItemOn` 从来没被调用到。
+
+修复：
+1. `HaloOmniMotive` 新增 `PlayerInteractEvent.RightClickBlock` 处理器：目标是加油站且手上是空桶/柴油桶/汽油桶时
+   `event.setUseBlock(TriState.TRUE)`，强制走方块路径 —— 于是 **Shift 右键取液**生效。
+2. 顺带放宽：**空桶普通右键**也能取液（空桶在这里没有别的用途），不再只依赖 Shift 手势。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 52 attachment files`）。
+
+**修复（同日）：设计台 / 车床的碰撞改成整机合并形状**
+之前是"一个格子塞满 1x1 隐形方块"的笨办法：
+- 每个 footprint 格都是一个满方块 → 车床上半（模型高约 1.9 格）**完全没有碰撞**，人可以直接走进机器里；
+- 设计台的 2x1 满方块又把模型外的大片空气变成隐形墙。
+
+现在：
+- `MultiBlockHorizontalBlock` 用 `mergedShape(state)` 生成**整机一个形状**：footprint 的每个底层格贡献一根
+  `0..bodyHeight*16` 的柱子，`getShape` 与 `getCollisionShape` 都用它（形状允许超出单格，MC 支持），
+  所以选择框、碰撞都是整台机器一整块，高度覆盖到模型顶部。
+- 高度由新抽象方法 `bodyHeight()` 提供：设计台/车床都是 **1.875 格**（按 geo 实际测得的模型高度）。
+- `CollisionFillerBlock.getShape()` 改为 **`Shapes.empty()`**：它只作为"此格被占用、不可建造"的标记
+  （以及破坏/右键转发给主机），不再自带 1x1 碰撞或描边。
+
+**修复（同日）：碰撞只有一格 + 选择框巨大**
+现象反馈："碰撞只有一格，准心的框巨大"。根因是我上一版把整机做成**一个跨格的大形状**：
+- 大形状让**选择框**变成一整块（所以框巨大）✔
+- 但**实体碰撞只查询实体自身覆盖到的格子**（`BlockCollisions` 按实体 AABB 覆盖的方块位置逐个取
+  `getCollisionShape`），跨到邻格的那部分形状根本不会被查询到 → 只有主机那一格有碰撞（所以"只有一格"）。
+
+正确做法是**每个 footprint 格各自持有本格形状**（碰撞与选择框都按格），于是：
+- 恢复 `cellShape()` 抽象方法（设计台/车床都返回 `Block.box(0,0,0,16,16,16)`），`getShape` 用它，
+  `getCollisionShape` 走默认（= getShape）；删掉 `mergedShape()`。
+- `CollisionFillerBlock.getShape()` 恢复 `Shapes.block()`：占位格自己提供一格碰撞。
+- **车床** footprint 补上**第二层**（2x2x2）：模型约 1.9 格高，之前只有底层 4 格，上半永远没碰撞；
+  现在 8 格都有 filler，上半也实心。设计台本来就有两层（2x1x2）保持不动。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（`3 bases, 52 attachment files`）。
+
+**调整（同日）：车床改为 高1 × 长2 × 宽2**
+按反馈把刚才加的**第二层 filler 撤掉**：`LatheBlock.footprintOffsets()` 回到单层 2x2（4 格），
+即车床碰撞为 **1 格高、2x2 平面**；`cellShape()` 仍是 `Block.box(0,0,0,16,16,16)`，每格自带碰撞与选择框。
+设计台（2x1 两层）未动。
+
+---
+
+### 2026-10-30 — 功能：载具 GUI（维修 / 存储 / 燃料 / 成员）
+
+**需求（用户）**：给载具加 GUI，先照抄车床；四页分别为维修、存储、燃料、成员。
+（问过用户：打开方式 = **潜行右键 + 骑乘时按 E**；燃料页本轮**只显示**类型/容量/消耗，因为载具还没有真正的燃油存量；轮胎/履带**一次维修修全部**，未损坏部件 +20%，已损坏部件回到 20% 并解除损坏，且不受 <50% 限制。）
+
+**界面**（`VehicleScreen`，完全复用 `LatheScreen` 的 720x405 画布方案）：
+- 背景 `smooth_dark_bg.png`、横线 `white_line_bg.png`（y=123）、标题条 `lathe_text.png`（58,89，364x26）、
+  页签行（58,127）、卡片行（58,147，118x152、间距 4、横向滚轮滚动）、右上角载具部件图标条。
+- 四页页签：**维修 / 存储 / 燃料 / 成员**；卡片底部 20px 名称带写部件名，图标按真实像素等比缩放。
+- 维修页卡片：图标 + 名称 + 生命值文本；右上角文字区（89,3)-(111,25) 平时显示百分比；
+  **冷却时整页卡片材质切到 `latheh5_btn_r.png`**，该区域显示剩余秒数；可维修时文字转红、悬停提示"点击维修"。
+- 存储页：每个带 `storage` 的部件一张卡（底盘也算一张），显示格数与已用格数，点击打开原版容器。
+- 燃料页：燃料类型卡（柴油/汽油桶图标 + 本地化名称，无引擎则"无燃料"）+ 油箱容量卡（容量 mB / 最大消耗 mB/t）。
+- 成员页：每位乘员一张卡——头像（`PlayerFaceRenderer` 画 uuid 对应皮肤）、名称、职务（驾驶员/炮手/乘员）、生命值。
+
+**数据流**：屏幕完全不自己读世界——服务端 `VehicleWheelEntity.buildVehicleInfo()` 打包
+`VehicleInfoPayload`（部件 HP/损坏/单元数、货舱格数、燃料、乘员），名称仍走**本地化 spec**
+（`chassis|<id>` / `part|<槽位>|<配件id>`，客户端 `SpecText` 解析），与影棚控制台同一套约定。
+按钮动作统一走 `VehicleActionPayload`（`refresh` / `repair` / `open` / `storage`），服务端校验距离后执行并总是回传新面板。
+
+**维修规则**（`VehicleWheelEntity.tryRepair`）：
+- 未损坏部件：HP < 50% 上限可修，恢复 **+20% 上限**；
+- 已损坏（打穿一次）部件：**不受 50% 限制**，修复后解除损坏状态并回到 **20% 上限生命值**；
+- 轮胎/履带这类**按单元计血**的部件：一次维修把该部件**所有**损坏单元全部复原；
+- 底盘车体也有一张卡（用载具自己的 HP，同样 50% / +20% 规则），修车体会清掉碰撞衰减池；
+- 任何一次成功维修都让**全车**进入 **60 秒**冷却（`repairReadyAt` 存绝对游戏时间，随存档持久化，客户端据此平滑倒数）。
+
+**存储**（`storage` 字段落实）：
+- `BaseVehicleData` / `PartAppearance` 新增 `storage`；`PackManager.parseStorage` 只接受
+  `mini` / `medium` / `large`（写错会记一条数据问题并当作没有），`PackManager.storageSlots` → **9 / 27 / 54**。
+- 新增 `storage/PartStorage`（继承 `SimpleContainer`）：货舱**挂在载具实体上**，随载具存档/移动；
+  `stillValid` 用"实体还活着 + 玩家 8 格内"，所以载具没了或玩家走远，原版界面自己会关。
+- 打开时按格数选择**原版**菜单/界面：9 格 → `DispenserMenu`（发射器 3x3）、27 格 → `ChestMenu.threeRows`、
+  54 格 → `ChestMenu.sixRows`；标题用槽位/底盘名的翻译键（客户端解析）。
+- 持久化：`addAdditionalSaveData` 把每个货舱写进 `part storage` 复合标签；读取时先放在
+  `pendingStorageTag`（格数要等配件解析完才知道），首次访问时再装填——没碰过的货舱内容原样保留。
+- 掉落：配件被打掉时该货舱原地掉落；载具被摧毁/被车钥匙收走（`remove` 且 `shouldDestroy`）时**所有**货舱一起掉落，物品不会凭空消失。
+
+**打开方式**：
+1. **潜行 + 右键载具**（`interact` 里，排在车钥匙之后，所以钥匙行为不变；载具未解析/残骸不开）；
+2. **骑乘时按 E**：新增 mixin 注入 `Minecraft.setScreen` —— 原版 `E` 会 `setScreen(new InventoryScreen(...))`，
+   玩家在载具上时改为请求服务端打开载具 GUI。**没有**注册第二个占用 E 的按键（否则一次按键会同时开两个界面）。
+
+**验证**：`./gradlew compileJava` / `./gradlew build` BUILD SUCCESSFUL；专用服务器启动正常
+（`3 bases, 52 attachment files`，`storage` 字段解析通过）。**未做游戏内验证**（界面像素位置、原版货舱界面、
+按 E 的拦截都需要客户端确认）。
+**文档**：`m12datasample.md` 与 `attachmentsdatasample.md` 新增 `storage` 字段说明。
+
+---
+
+### 2026-10-30 — 调整：载具 GUI / 工作室控制台的按钮文字改为白色
+
+**需求（用户）**："除了大按钮下方显示的字之外将按钮上字的颜色改为白色，工作室 cmd 也一样"。
+
+- `VehicleScreen`：卡片上的全部文字（部件名占位、生命值、格数/已用、燃料类型/容量/消耗、成员名/职务/生命值）
+  统一为 `TEXT_ON_CARD = 0xFFFFFFFF`；冷却秒数与百分比（`topRightText`）本来就是白色。原来"可维修部件生命值转红"
+  的高亮取消（统一白色），可维修性改为由悬停提示说明。
+- `StudioCmdScreen`：行卡片的名称占位、"电力"/"空"、`amount / capacity` 与单位全部改白（`TEXT_ON_CARD`）。
+- **唯一保留深色的地方**是卡片底部 20px 名称带（`nameBand` / `drawNameBand`）：那是卡片贴图里一条不透明的浅色
+  条带，白字会看不见，所以用 `TEXT_ON_BAND = 0xFF1A1A1A`。
+- 卡片上的白字全部带**投影**（`drawString(..., true)`），否则白字压在很浅的卡片底色上几乎看不出字形。
+- 页签行（维修/存储/…、载具详细/加油站N）不是按钮，配色未动。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未做游戏内目视验证**（重点看白字 + 投影在 `latheh5_btn` 浅底上的
+可读性，以及名称带仍是深色）。
+
+---
+
+### 2026-10-30 — 修复：残骸不掉货 / 手动维修后再也不自动回血
+
+**反馈（用户）**："当载具损坏但未发生殉爆时应将存储的武器掉落，并且由于碰撞造成伤害使用修复后载具不再自动回血了"。
+
+**问题 1：残骸吞掉货舱内容**
+`onDestroyed()` 只有殉爆分支会 `discard()`（→ `remove()` → `dropStorages()`）；**变成残骸**的分支不销毁实体，
+所以货舱里的东西（武器/弹药等）全被锁在"密封、不可再打开"的残骸里，只能等残骸烧完自爆时才掉（或者永远不掉）。
+修复：残骸分支在设置 25% 生命值之前先 `dropStorages()`，车体被打穿的那一刻货舱原地洒落；
+**殉爆分支相反**——先 `discardStorages()` 再炸，装载随爆炸一起烧掉（这正是"未发生殉爆"这个前提的意义）；
+被车钥匙收走（`discard` 但不殉爆）仍走 `remove()` 掉落，物品不会凭空消失。
+
+**问题 2：手动维修后不再自动回血（真因）**
+`tryRepair` 修车体时写的是 `this.repairPool = 0.0f`（"付费维修覆盖免费碰撞修复"）。但 `repairPool` 是**碰撞/坠落
+伤害的存根**，`updateRepair()` 每 tick 只从这个池子里回血——把池子清零等于**把这部分伤害永久变成不可恢复伤害**：
+车体还剩 40% 缺口时，其中那部分碰撞伤害再也不会自己回来了。这就是"修过之后就不回血"。
+修复：新增 `repairChassis(amount)`，**先赔付永久伤害（弹伤/爆炸/近战），剩下的才从碰撞池里扣**：
+```
+missing    = maxHealth - health
+permanent  = max(0, missing - repairPool)     // 不会自己恢复的那部分
+fromPool   = max(0, healed - permanent)       // 维修真正吃掉的可恢复伤害
+repairPool = max(0, repairPool - fromPool)
+```
+于是修完之后，**没被修到的那部分碰撞伤害仍然会照常回血**。
+
+**顺带修掉的第二个真因**：`repair pool` 一直被写进 NBT（`addAdditionalSaveData`）却**从来没有读回来**
+（`readAdditionalSaveData` 里没有这一项）。也就是说任何一次存档/重载（包括退出重进游戏）都会把碰撞存根清零，
+一辆受过碰撞伤的车重载后同样永远停在残血。现在读回来并钳到 `>= 0`（上限留给 `updateRepair` 按缺失值截断，
+因为读档时 `maxHealth` 还没随配件解析出来，此时按 max 钳会把值错误地清零）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未做游戏内验证**（重点：撞墙掉血→撞墙后再手动修车→剩余部分应继续回血；
+修车后退出重进→碰撞伤仍继续回血；把车打到 0 且未殉爆→货舱内容原地掉落）。
+
+---
+
+### 2026-10-30 — 载具 GUI：标题条换成 `vehicle_text.png`，去掉叠画的底盘名
+
+**需求（用户）**："将载具 GUI 左上角的 lathe_text 换成 vehicle_text 并且删除在同样位置的黑色载具名称"。
+
+- `VehicleScreen.TITLE_TEXTURE` 由 `lathe_text.png` 改为 `textures/gui/vehicle_text.png`（364x26，与原来同样的
+  绘制位置 (58,89)，1:1 不缩放）。
+- 删除 `chassisName()` 方法及其调用：之前会在标题条上叠一行 1.4 倍的深色底盘名（如"M808"），现在标题条只画贴图本身。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未做游戏内目视验证**（重点看标题条只剩贴图、没有任何文字叠加）。
+
+---
+
+### 2026-10-30 — 功能：维修方向指令（绝地潜兵式）+ 冷却改为分部件
+
+**需求（用户）**：按下维修按钮后弹出 `fixing_title.png` 横条，上面用 `arrow_up/down/left/right.png` 组成方向指令；
+随机方向，**每组 5~7 个、共 4 组**；输入正确一组后才显示下一组；**输错就打乱、要求重输 4 组**；4 组全对才真正维修并进入冷却；
+同时**冷却时间改为分部件计算**。
+
+**服务端（权威）** —— `VehicleWheelEntity`：
+- `startRepairCode(player, key)`：校验"该部件确实可修 + 不在该部件冷却中"，然后**现摇 4 组**（每组 `5 + rand(0..2)` 个方向，
+  方向从 up/down/left/right 里随机）并只把**当前组**放进面板。
+- `stepRepairCode(player, dir)`：逐键判定。**错一个** → `repairCodeGroup/Step` 归零、`nonce++`、**整 4 组重新摇**；
+  对 → 前进一步，组满则换下一组；**第 4 组完成**才调用 `tryRepair(key)`（此刻才真的回血/复活单元，并给**该部件**上冷却）。
+- 会话只在发起者身上有效（`repairCodePlayer`），并随 GUI 关闭取消（`VehicleMenu.removed` → `cancelRepairCode`），
+  所以关掉界面或走去开箱子不会带着半套指令回来。
+- 客户端只上报"我按了哪个方向"，**判定全在服务端**——改客户端无法跳过指令白嫖维修。
+
+**冷却分部件**：原来的单个 `repairReadyAt` 换成 `Map<String, Long> partRepairReadyAt`（键 = 槽位标签 / `$chassis`），
+`tryRepair` 只给修好的那个部件上 60 秒冷却，并随存档持久化（`part repair ready` 复合标签）。
+
+**面板协议**：`VehicleInfoPayload` 改为每个 `Part` 自带 `readyAt`（该部件冷却到什么时候），并新增可空的
+`Code(active, partKey, group, groups, entered, arrows, nonce)`；`nonce` 只用来让客户端区分"进度前进"和
+"输错被重摇"。`VehicleInfoPayload` 布局变了，载荷 registrar 版本从 3 升到 **4**（旧客户端握手直接失败，
+不会错读面板）。`VehicleActionPayload` 的 `repair` 拆成 `repair_start` / `repair_step`。
+
+**客户端（`VehicleScreen`）**：
+- 点可修部件 → 发 `repair_start`（不再直接修）；面板带回 `code` 后，在卡片行下方（120,305）画 480x64 的
+  `fixing_title.png` 横条，横条上按当前组画 26px 的箭头（64x64 贴图缩放），**已输入过的用半透明黑块压暗**，
+  左上角一行小字"第 X / 4 组 · 按 W A S D 或方向键输入"。
+- `keyPressed`：`code` 存在时把 **W/↑、S/↓、A/←、D/→** 转成方向发 `repair_step` 并吃掉按键；其余按键（E 关界面、ESC）照常。
+  原版 `KeyboardHandler` 对 **PRESS 和 REPEAT 都会调 `keyPressed`**，所以按住的键会重复触发——用 `heldDirections`
+  （`keyReleased` 里移除）保证**一次物理按键只发一步**。
+- 指令进行中所有维修卡片暂时不可点（避免中途重开一套）；横条**在任何页都显示**，切页不会让正在监听按键的指令"隐身"。
+- 每张维修卡改为**自己的冷却**：`part.readyAt` 与当前游戏时间比较，冷却中的卡才变红并显示自己的剩余秒数。
+- 输错反馈：`nonce` 变化（且不是第一次看到这条指令）时，横条底部红字"指令错误，已打乱，从第 1 组重来"停留约 2 秒。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未做游戏内验证**（重点：横条位置/箭头是否清晰、按错是否立刻重摇并回到第 1 组、
+第 4 组完成后才回血且只有该部件进冷却、切页时按键是否仍生效、关界面后重开是否没有残留指令）。
+
+**修正（同日，用户反馈）**："输入错误将全部按钮颜色变红 0.5 秒后再打乱，不要错误和输入的文字提示，不要方向键输入，
+并且箭头图片没显示全，未输入的箭头亮度 -50%（灰色），正确输入的箭头变回原来颜色，不要现在的一块变暗。"
+
+1. **箭头被裁掉的真因**：用了 9 参数 `GuiGraphics.blit`，那个重载把**目标宽高同时当作源 UV 尺寸**，所以 64x64 的箭头只采样了
+   左上 32x32 一块。改用 **11 参数重载**：`blit(rl, x, y, w, h, u, v, uW, vH, texW, texH)`，目标 32x32、源 64x64，整张箭头完整显示。
+   箭头也从 26px 放大到 **32px**（间距 8），5~7 个都居中放得下。
+2. **亮度逻辑反过来**：未输入的箭头用 `RenderSystem.setShaderColor(0.5,0.5,0.5,1)` 画成灰色，已正确输入的用 1.0 原色；
+   删掉原来那块半透明黑遮罩（画在箭头上面、整块变暗的那段）。
+3. **去掉所有文字**：横条上不再画"第 X / 4 组"和"指令错误…"，对应的两个语言键一并删除（`haloomnimotive.vehicle.code.hint` / `.wrong`）。
+4. **只接受 WASD**：`directionOf` 去掉 ↑↓←→（GLFW_KEY_UP/DOWN/LEFT/RIGHT）。
+5. **输错 → 全部卡片先红 0.5 秒再换新指令**：服务端仍然立刻重摇（判定不变），**客户端负责这半秒的呈现**——
+   `nonce` 一变就把上一帧显示的箭头冻结成 `flashArrows`、`wrongFlashUntil = now + 10 tick`，期间：
+   维修页**所有卡片都画成 `latheh5_btn_r`**、横条继续显示**旧箭头**；0.5 秒后才显示重摇后的新箭头。
+   这半秒内**方向键被吞掉**（否则玩家会照着还没换的旧箭头继续按，被判错再重摇一次）。
+
+**修正（同日，用户再反馈）**："变红是箭头变红不是卡片变红"。
+→ 上面第 5 条里的**卡片变红撤掉**：卡片只在"该部件冷却中"才换 `latheh5_btn_r`；输错的 0.5 秒里改成
+**横条上的箭头整体变红**（箭头是白色贴图，用 `RenderSystem.setShaderColor(1.0, 0.15, 0.15, 1)` 着色），
+旧箭头仍然保持不动，0.5 秒后才换成重摇后的新箭头。
+
+**微调（同日）**：可维修卡片的提示文字 `haloomnimotive.vehicle.repair_hint` 从"点击开始维修指令（共 4 组方向）"
+改为 **"部件受损，可以维修"**（en_us: "Part damaged - repair available"）。
+
+---
+
+### 2026-10-30 — 引擎油耗以 V8 为基准重算
+
+**需求（用户）**："以 v8 为准调整引擎的耗油参数"。
+
+**基准**：`carengine_v8` 满负荷 `max fuel consumption` = **0.020 mB/t**（保持不动）。
+用**峰值功率**做唯一尺度：`torqueAt(rpm) × rpm` 在 `[idle, redline]` 上按 25 rpm 采样取最大 —— 这和游戏里
+`EngineCurve.powerPeakRpm()` / 自动换挡用的是**同一个模型**（曲线两端钳制），所以算出来的"功率"就是载具实际得到的功率。
+
+`carengine_v8` = **241.9 kW @7000**，于是 **1 kW ≈ 8.27e-5 mB/t**，其余引擎按同一系数折算：
+
+| 引擎 | 峰值扭矩 | 峰值功率 | 旧值 | 新值 | 相对 V8 |
+| --- | --- | --- | --- | --- | --- |
+| heavy_dieselengine_v12 | 2500 N·m @1600 | 676.5 kW @3400 | 0.03 | **0.0559** | 2.80× |
+| carengine_v12 | 560 @4500 | 359.3 kW @7300 | 0.048 | **0.0297** | 1.49× |
+| dieselengine_v12 | 1050 @1800 | 355.2 kW @5300 | 0.02 | **0.0294** | 1.47× |
+| dieselengine_v8 | 780 @2000 | 266.8 kW @5200 | 0.02 / 0.013 | **0.0221** | 1.10× |
+| **carengine_v8（基准）** | 420 @4000 | **241.9 kW @7000** | 0.02 | **0.02** | 1.00× |
+| dieselengine_l6 | 620 @1900 | 190.3 kW @4675 | 0.011 | **0.0157** | 0.79× |
+| carengine_l6 | 330 @4000 | 163.4 kW @6000 | 0.017 | **0.0135** | 0.68× |
+| dieselengine_v6 | 520 @2100 | 163.3 kW @4650 | 0.011 | **0.0135** | 0.68× |
+| carengine_v6 | 290 @3800 | 142.8 kW @6200 | 0.02 | **0.0118** | 0.59× |
+| dieselengine_l4 | 430 @2000 | 123.5 kW @4175 | 0.01 | **0.0102** | 0.51× |
+| carengine_l4 | 210 @3400 | 100.2 kW @5800 | 0.012 | **0.0083** | 0.41× |
+| electricmotor | 900 @5000 | 567.5 kW @8500 | 0.03 | **0.03（不动）** | — |
+
+- **电动机不参与**：它是 `electric`，单位是 FE 而不是 mB，按"每 kW 多少 mB"折算没有意义，保持原值。
+- **说明：`run/config` 那份是镜像，不是另一套数据**。`ensureBundledPacksOnDisk` 每次启动都会用 build/resources 里的
+  打包内容覆盖"内容不同"的文件（`filesMatch` 不一就重写），所以之前 run 里 V8 汽油 0.017 / V8 柴油 0.013 只是
+  **上次启动时的旧镜像**（改完 src 还没启动过客户端）。这次除了改 src，也直接把 run 副本写成新值，两份立刻一致，
+  下次启动的同步就是 no-op。
+- 数据模型没动：`max fuel consumption` 仍是"满负荷、最高速时的 mB/t"，运行时依然只被聚合/显示，不扣油。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；11 个引擎 JSON 全部通过 JSON 解析校验，src 与 run 两份取值一致。
+**未做游戏内验证**（燃料面板里每个引擎的"最大消耗"应显示上表新值）。
+
+---
+
+### 2026-10-30 — 功能：燃油系统（耗油 / 见底熄火 / 工作室加油站自动加油 / 创造不耗油）
+
+**需求（用户）**："落实燃油系统，载具停在连接有对应加油站的工作室地基上时自动加油，创造模式不消耗燃油"。
+
+**载具侧（`VehicleWheelEntity`）**
+- 新增 `fuelLevel`（引擎单位：液体 mB，`electric` 为 FE）+ `fuelInitialised`。**新车油箱是满的**，
+  之后按 NBT 的 `fuel` 续存（旧的存档没有这个标签 → 也按满油处理，不会因为更新把所有车变成没油）。
+- `usesFuel()` = `tankSize > 0 && maxFuelConsumption > 0 && fuel 非空`；不满足就是**没有燃料系统**，
+  永不耗油（所有没写 `tank size` 的旧包行为不变）。
+- 消耗：每 tick `maxFuelConsumption × min(1, |speed| / maxSpeed)` —— 数据里 `max fuel consumption` 的注释
+  本来就是"从 0 到最高速线性增长到最大"，所以没有再造一套"转速 × 负载"；静止不耗油。
+- 见底：`isEngineRunning()` 增加 `&& hasFuel()` → 没油就没有推力/转速/增压，循环音也停；耗尽那一刻给司机发一次
+  action bar「燃油耗尽，引擎熄火」。
+- 创造：`isCreativeDriver()`（`getControllingPassenger()` 的 `instabuild`）为真时不扣油。
+- **同步不新增 `SynchedEntityData`**：油量（向上取整）写进既有 `WEAPON_SELECTION` 复合标签的 `fuel` 键，
+  由 `updateTurretState` 每 tick 顺带发布——向上取整是为了让"没油"在服务端与司机客户端**同一 tick** 成立，
+  否则客户端预测会继续给推力。第一次同步前键不存在 → 客户端按"有油"处理。
+- `buildVehicleInfo` 增加 `fuelAmount`，燃料页显示 `当前 / 容量`。
+
+**加油站侧（`GasStationBlockEntity` + `GasStationBlock.getTicker`）**
+- 加油站底部段现在**有服务端 ticker**（之前 `getTicker` 返回 null）：每 20 tick 一次。
+- 每次：自己的**背面贴着 `studio_base`** → 洪泛扫出这层工作室地板（必须是合法的 3x3~16x16 实心矩形）→
+  取出地板上**所有**载具 → 对引擎 `fuel` 与站里油种匹配的载具加 **400（mB 或 FE）/次**，
+  只从站里抽走"油箱还装得下"的量（`floor(fuelSpace())`），不会把油抽出来丢掉。
+- 这条线**不依赖工作室控制台**：加油站自己会 tick，所以只要地板 + 加油站就能加油（控制台只是显示）。
+- 匹配表：`diesel → 柴油`、`gasoline → 汽油`、`electric → 电力(FE)`；残骸不加油。
+
+**顺带重构**：`StudioCmdBlockEntity` 的洪泛扫描与"地板上的载具"抽成 `public static scanFloor(level, seed)` /
+`vehiclesOn(level, studio)`，控制台与加油站共用同一套判定（消除两处各写一遍的风险）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常启动（`3 bases, 52 attachment files`，无异常）。
+**未做游戏内验证**（重点：燃料页数值随行驶下降；停在加油站地板上数值回升；柴油车不吃汽油；
+油表到 0 时熄火并提示；创造模式油量不动；重新召唤的车是满油）。
+
+
+
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；**未做游戏内验证**（重点：箭头是否完整显示、未输入灰色/已输入原色、
+按错后是否红 0.5 秒且旧箭头不动、0.5 秒后箭头整组变化、方向键无效）。
+
+
+
+
+
+
+
+---
+
+### 2026-10-30 — 功能：载具随机功能受损系统（随机故障：着火 / 漏油 / 电子 / 传动）
+
+**需求（用户）**：核心单次受到 >= `总生命值 × 可靠度` 的伤害时，从四种失效里**随机抽取**一个：
+电子设备损坏（炮塔不能转向；引擎燃料为电时还不能移动）、传动系统损坏（不能移动）、
+燃油泄漏（汽油/柴油快速掉油，再受 `总生命值 × 可靠度 × 0.25` 的伤害时着火；电力载具直接着火）、
+载具着火（载具带火、乘员灼烧，**水/雨/任何方式都无法自然熄灭**，其他原因引起的着火同样如此）。
+异常可同时存在，**只能在载具 GUI 的修复里修**；有异常时打开 GUI **默认就显示箭头组**（同样 4 组、**无冷却**）；
+多个异常只能一个个修，顺序 着火 → 燃油 → 电子设备 → 传动；异常图标竖排显示。
+
+**确认过的口径（用户答复）**：图标 = 屏幕左侧中央竖排、**所有乘员可见**；伤害来源 = 炮弹/爆炸/近战
+**+ 高速碰撞与坠落**；着火 = 乘员 **1 点/秒** + 载具本体 **最大生命 1%/秒**；漏油 = 油箱容量 **1%/秒**
+（约 100 秒漏空），电载具抽到该异常**即直接着火**；修完一个异常**只消异常不回血**，仍有异常则**立刻重新洗牌
+继续**（不关界面、无冷却），部件卡修血流程不变。
+
+**实体侧（`VehicleWheelEntity`）**
+- `enum Malfunction { FIRE, FUEL_LEAK, ELECTRONICS, DRIVETRAIN }`：**声明顺序 = 修复优先级**；
+  `id()` 同时是语言键后缀、HUD 贴图名（`textures/hud/fault/<id>.png`）与载荷标识，`bit() = 1 << ordinal`。
+- 状态是 `int faultMask`（可并存）。**不新增 `SynchedEntityData`**：掩码写进既有 `WEAPON_SELECTION` 的 `malf`
+  键，由 `updateTurretState` 每 tick 发布；客户端 `malfunctionMask()` 读同步值，服务端读字段（残骸/未同步 = 0）。
+- 判定 `faultThreshold() = maxHealth × clamp(reliability, 0, 1)`（**就是用户给的式子**；钳到 [0,1] 是为了让
+  reliable 为负的拼装车不至于需要"负数伤害"才坏，代价是 0 可靠度 = 挨打就坏）。
+- `onCoreDamage(amount)`：**唯一入口**，从 `hurtCore`（炮弹/爆炸/近战/火焰）与 `damageRecoverably`
+  （撞墙/坠落，本来绕过 hurt）两处调用；已漏油时 `>= 门槛 × 0.25` 直接加点 FIRE（一次伤害只判一条），
+  否则 `>= 门槛` 走 `rollFault()`。
+- `rollFault()`：只在**尚未存在**的异常里等概率抽；`!usesFuel() || fuel == "electric"` 时把 FUEL_LEAK 从池里
+  去掉 —— 电力车本来就没有油路，FIRE 已在池里，这就是"电载具抽到漏油 → 直接着火"的实现。
+- 着火：伤害自己算（乘员 `1 HP/s` 走 `damageSources().onFire()`，本体 `maxHealth × 1%/s` 走 `setHealth`，
+  这部分**不进 repairPool**，所以烧掉的不会自愈）；视觉用原版火焰 + 每 2 tick 的 FLAME/LARGE_SMOKE 粒子。
+  - **无法熄灭**：覆写 `setRemainingFireTicks(int)`，着火时钉死在 `FIRE_TICKS_KEEP = 101`。选 101 不是随手的值：
+    原版只在自己 `remainingFireTicks % 20 == 0` 时造成 1 点 `onFire` 伤害，且水/雨/细雪/`clearFire()` 全都
+    最终调这个 setter，钉住 101 同时做到"浇不灭"和"不会在原版伤害上再叠一层"。
+  - 任何 `DamageTypeTags.IS_FIRE` 的伤害（岩浆、着火的箭等）在 `hurtCore` 里**直接点亮 FIRE** —— 这就是
+    "其他方式引起的着火也一样"。
+- 漏油：每秒 `fuelLevel -= tankSize × 1%`（没人坐也漏；漏到 0 引擎自然就停），同步沿用既有的 `fuel` 键。
+- 电子设备：`updateTurretState` 里每台炮塔在 slewing 前**快照** `yaw/pitch`、slewing 后**还原** —— 炮塔被焊在
+  当时的车体相对角度上（车体转它跟着转），不跟炮手；**开火不受影响**（坏的是转向驱动）。
+- 不能移动：`drivetrainFrozen() = DRIVETRAIN || (ELECTRONICS && fuel == "electric")`；`forwardDriveAccel()`、
+  `trackSteerOmega()`、`trackDriveAsymmetry()` 直接返 0，所以是"没有推力"，滑行/刹车仍在；两侧读同一掩码，
+  司机端预测与服务端同一 tick 生效。
+- 持久化：NBT `faults`（int 掩码）。残骸 `onDestroyed` 的 wreck 分支清空异常（残骸有自己的烧毁逻辑）。
+
+**修复流程（复用既有箭头组，不另写一套）**
+- 修复指令的 key 增加特殊值 `FAULT_KEY = "$fault"`：`startRepairCode` 走无冷却的 `beginFaultCode`（不查
+  `canRepair` / 冷却，只看是否真的有异常）。
+- **默认显示**：`requestPanel()`（GUI 的 refresh，开界面即发、之后每 2 秒）与 `openVehicleMenu` 都会
+  `ensureFaultCode` —— 没在跑指令 + 有异常就自动起 4 组箭头，玩家不用点任何卡片。
+- 完成 4 组 → `completeFaultCode`：清掉**优先级最高**的那个异常；若还有异常，**不换界面、不加冷却**直接
+  重摇 4 组继续（**故意不 bump nonce**，否则客户端会把"进度"当成"按错了"闪红 0.5 秒）。
+- 部件卡片的修血流程完全没动（有异常时卡片是只读的，因为箭头组一直占着）。
+
+**界面**
+- 新增 4 张 32×32 图标 `textures/hud/fault/{fire,fuel_leak,electronics,drivetrain}.png`（火焰/油滴/闪电/裂齿轮）。
+- HUD：`onRenderFaultHud`（独立于司机 HUD，**所有骑乘者**都画）——屏幕**左边缘、垂直居中**竖排，
+  顺序即修复顺序，32px 图标 + 6px 间距，贴图在 `preloadHudTextures` 里预载（不会闪紫黑格）。
+- GUI：箭头条左侧显示"正在修的那个异常"的图标 + 名称（`haloomnimotive.fault.<id>`），因为条上依旧不写任何字。
+- 载荷 `VehicleInfoPayload` 增加 `faultMask`；注册版本 `"4"` → `"5"`（载荷布局变了）。
+
+**语言**：`haloomnimotive.fault.{fire,fuel_leak,electronics,drivetrain}`（zh_cn / en_us，其余语言按惯例缺失回退）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 启动无异常（见当次日志）。
+**未做游戏内验证**（重点：抽异常的门槛/概率、着火不能用水浇灭且每秒掉血、漏油速度、电载具抽到漏油直接着火、
+炮塔锁死但能开火、传到/电载具开不动、打开 GUI 直接出现箭头组、连续修多个异常时旧 bug 的"闪红"没有出现、
+左侧图标列对乘客也可见）。
+---
+
+### 2026-10-30 — 随机受损系统：无客户端实机功能验证（RCON 驱动）+ 顺带修掉两个旧 bug
+
+客户端没法自动化，就用**专用服务器 + RCON** 做功能验证：`enable-rcon` + 一个小 Python RCON 客户端，
+用 `/summon`、`/damage`、`/data get entity`、`/save-all` 真刀真枪跑。验证完已把 `run/server.properties`
+的 rcon 恢复成关闭，测试载具与 forceload 区块也清掉了。
+
+**结果（m12 = 100 HP、可靠度 0.5 → 门槛 50）**
+- 40 点伤害：`health 100 → 60`，**不抽异常** ✓（低于门槛）
+- 恰好 50 点伤害：抽出 `electronics` ✓（`>=` 边界成立，日志 `malfunction 'electronics'`）
+- `minecraft:in_fire` 1 点：`faults = 1`（着火）✓，NBT `Fire` **恒为 101**（7 秒后仍是 101，钉住生效、不会倒计时）✓，
+  本体随后以 ~1%/s 掉血 ✓（实测 7 秒约 7 点 + 载具自身物理的零头）
+- `/save-all` + 重启服务器：`faults`、`Fire`、`health` 全部保留 ✓（NBT 读写正常，着火重启后继续烧）
+
+**测试环境注意**：**没有玩家在线时区块不 tick** —— 不 `/forceload add` 的话载具连 `updateTurretState` 都不跑，
+既不会 resolve 也不会烧血，只有 `/damage` 的同步调用会走。这也直接暴露了下面第 2 个 bug。
+
+**顺带修掉的两个旧 bug**
+1. **`hurt()` 的自伤判断把无来源伤害全挡了**：`source.getEntity() == this.getControllingPassenger()` 在
+   "伤害没有来源实体"时是 `null == null` → 真 → 直接返回 false。于是魔法 / 岩浆 / 火焰 / 虚空 / `/damage`
+   这类没有攻击者的伤害对**无人载具**完全无效（有司机时反而有效，因为两边的 null 只有一边成立）。
+   现在写成 `attacker != null && attacker == 司机`。（这是 `/damage` 一开始报 "Target is invulnerable" 的原因。）
+2. **首次 resolve 的"满血"会吃掉先落下的伤害**：`resolveVehicle()` 的 `firstResolve` 分支会把
+   `health = maxHealth`（新车满血）。如果第一次结算发生在一发命中之后（未 tick 的载具、刚生成的载具），
+   这发伤害会被覆盖回满血；而且结算前 `reliability` 还是 0 → 门槛 0 → **任何伤害都必抽异常**。
+   现在 `hurt()` 与 `damageRecoverably()` 都在扣血**之前**先 `getResolvedVehicle()`。
+
+**最终验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 无异常启动（`3 bases, 52 attachment files`）。
+**未做游戏内验证**（仍需真人客户端确认）：左边缘图标列的实际观感与位置、GUI 里箭头组是否"打开即有"、
+连续修多个异常时不会闪红、炮塔锁死但仍能开火、传到/电载具开不动、着火时的火焰与粒子。---
+
+### 2026-10-30 — 调整：随机受损门槛改用"受伤前血量"，不再用总生命值
+
+**需求（用户）**："将触发逻辑改为受到伤害大于等于（受到伤害前血量*可靠度）%，从漏油到点燃也从总生命值改为受伤前血量"。
+
+- `faultThreshold(healthBefore) = max(0, healthBefore) × clamp(reliability, 0, 1)` —— 系数从 `maxHealth` 换成
+  **这一发伤害落下之前**的当前血量。漏油→点燃的第二个门槛同样改为 `× 0.25` 的同一基数。
+- 实现上 `onCoreDamage(amount, healthBefore)` 多带一个"伤害前血量"参数，由两个调用点各自在 `setHealth` **之前**
+  采集（`hurtCore` 与 `damageRecoverably`），避免"先扣血再算门槛"导致基数被这一发本身影响。
+- 效果：越残的车越容易再坏（半血车挨半血门槛就坏），一场拉锯战会逐步堆叠异常，而不是只有第一发大炮弹才有意义。
+
+**实测（RCON，m12 100HP / 可靠度 0.5）**
+- 100 HP 时打 45（门槛 50）→ `health 55`、**不抽异常** ✓
+- 55 HP 时再打 45（门槛 55×0.5 = 27.5）→ **抽出 `electronics`** ✓
+- 同一秒后一次落地伤害 9.72 打在 ~10 HP 上（门槛 5）→ 又抽出 `drivetrain` ✓ —— 顺带证明"基数确实跟着当前血量走"。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 启动无异常。文档同步：`design.md` 的 `reliability` 说明。---
+
+### 2026-10-30 — 功能：载具之间的碰撞（原来两辆车会直接互相穿过）
+
+**需求（用户）**："载具之间应该有碰撞"。
+
+**问题根因**：载具没有原版实体碰撞 —— `isPushable()` 是 false，而且每辆车跑的是**自己的积分器**（不是
+`Entity.move` 的实体碰撞列表），OBB 那一层又**显式把 `VehicleWheelEntity` 排除**在推挤目标之外
+（`collideEntitiesWithObbs` 的谓词里有 `!(e instanceof VehicleWheelEntity)`）。所以两辆车可以停在同一个格子里。
+
+**做法：每辆车只解算"自己"**
+- 在自己 tick 的末尾（`updateObbState`，服务端 + 司机的本地预测）对附近每辆别的载具做
+  **OBB vs OBB 分离轴**（新增 `OrientedBox.pushOutObb`，15 轴：双方 3 个面轴 + 9 个叉积），取最深的穿透，
+  把**自己**沿最小平移向量推出去。这样两辆车各自解算自己，天然对称，不会互相抢位置；
+  也不用把 vanilla 推挤打开（那会和自定义积分器打架）。
+- 推出量按**质量**分摊：`自己移动 = 穿透 × 对方质量 / (双方质量和)` —— 坦克几乎不动，吉普被弹开；
+  单 tick 上限 `MAX_CONTACT_PUSH = 0.6` 格，避免传送/生成时的重叠瞬间把车弹飞。
+- 只做**水平**推挤（一辆车不会把另一辆往侧面挤着"爬"上去），基本垂直的重叠留给下一 tick。
+- **速度吸收**：把打进接触面的法向分量从 `(speed, velocityYaw)` 上扣掉，保留切向 —— 正面撞停、斜撞擦着滑走，
+  和撞墙的手感一致。
+- **伤害**：沿用撞墙公式 `applyCollisionDamage(相对撞击速度)`，按对方质量占比加权（吉普撞坦克自己吃 ~2×），
+  每对车 `VEHICLE_CONTACT_COOLDOWN = 4` tick 一次，rising edge 才响 —— 一次碰撞不会每 tick 掉血。
+  撞击音复用 `VehicleImpactEventPayload`，只在 **entity id 较小**的那辆车发，避免一次碰撞播两遍。
+- **广域搜索**：碰撞盒是粗的 AABB（m12 车长 ~4.6 m，AABB 只有 2.5 见方），所以用 `inflate(4.0)` 搜别的载具，
+  真正的判定交给 OBB —— 1 格的膨胀会把"车头已经贴上但 AABB 还差 1.2 格"的情况整个漏掉（第一版就是这么漏的）。
+
+**实测（RCON，m12 对 m12，石台地面）**
+- 车头对车头、初始相距 3.7 格（已经重叠）：稳定停在 **5.0 格**（车头贴车头），3 秒后位置完全不变 ✓
+- 并排、初始相距 1.0 格：稳定停在 **2.5 格**（车侧贴车侧）✓
+- 两车静止相贴：两辆 health 都是 **100**、无 `faults` ✓ —— 静止接触不会刷碰撞伤害
+- （第一版用 AABB 判定 + 1 格膨胀：车头对车头只推开 3.27 格、并排也推太远 —— 换成 OBB 判定 + 4 格膨胀后
+  正好是车身尺寸）
+
+**未验证**：真人驾驶撞击的手感（撞停/推走/掉血/音效）、与故障系统叠加时"高速撞车把变速箱撞坏"、
+多车连环相撞、以及乘客视角是否同步（推挤在客户端预测里跑，远端车以服务端位置插值）。---
+
+### 2026-10-30 — 调整：异常提示改成纯文字（去掉图标）
+
+**需求（用户）**："异常提示只需要文字不需要图标"。
+
+- HUD：左边缘那列不再是 32×32 图标，改成**竖排文字**（每行 `haloomnimotive.fault.<id>`，1.5 倍字号、
+  `FAULT_TEXT_GAP = 4` 像素间距、整体垂直居中、带阴影以便压在世界上也看得清），所有乘员依旧都能看到，
+  顺序仍是修复顺序（着火 → 燃油泄漏 → 电子设备 → 传动）。
+- GUI：箭头条左侧的"正在修的异常"同样只剩文字（居中于那条 104 像素的空白带，长名字自动缩小而不是被裁）。
+- 删掉 4 张 `textures/hud/fault/{fire,fuel_leak,electronics,drivetrain}.png`，以及客户端的预载与
+  `faultIcon` 查表 —— 已确认打出来的 jar 里不再包含这些资源，代码里也没有残留引用。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL（资源同步后 jar 内无 `textures/hud/fault`）；`runServer` 启动无异常。
+**未做游戏内验证**（文字列的位置/字号/可读性、GUI 里长名字是否合适）。---
+
+### 2026-10-30 — 调整：维修 / 解除异常只要输入一组指令
+
+**需求（用户）**："维修和解除异常只需要输入一组指令"。
+
+- `REPAIR_CODE_GROUPS` 从 **4 → 1**：现在一次维修（或清一个异常）只要求完成**一组 5~7 个方向**。
+  其余规则不变：按键仍只认 W/A/S/D、按错整组重摇并闪红 0.5 秒、完成后才真正回血 / 清异常、部件仍进 60 秒冷却
+  （异常维修依旧无冷却）、有异常时打开 GUI 仍会自动弹出这一组箭头。
+- 载荷不动：`Code` 里的 `group` / `groups` 字段保留（现在恒为 0 / 1），所以**不需要**再升注册版本。
+- 注释与文案同步：`VehicleWheelEntity` / `VehicleActionPayload` / `VehicleInfoPayload` / `VehicleScreen` 里
+  所有"4 组 / 下一组"的说法都改掉了；语言文件里没有提到组数的键（`repair_hint` 早就是"部件受损，可以维修"）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 启动无异常。
+**未做游戏内验证**（重点：一组箭头输完就生效、按错整组变化、异常与部件两条流程都只要一组）。---
+
+### 2026-10-30 — 修复：传动系统损坏后 m808 仍能倒车
+
+**现象（用户）**："传动系统损坏为什么 m808 还能倒车"。
+
+**根因**：前进和倒车用的是**两个不同的函数**，而我第一版只在一个上加了门。
+- 前进：`updateLongitudinal` 的 `w` 分支 → `applyTractionLimit(this.forwardDriveAccel(), …)` （**已加** `drivetrainFrozen()` 门）
+- 倒车：同一段的 `reversing && s` 分支 → `applyTractionLimit(this.reverseDriveAccel(), …)` （**漏了**）
+  → `reverseDriveAccel()` 照常从 `powertrain.driveAccelReverse(...)`（无变速箱时 `massScaled(REVERSE_ACCEL)`）取扭矩，
+  于是传动坏了还能一路倒着开。
+m808 本身和这个 bug 无关 —— 只是它倒挡扭矩大、`reverse ratio` 也长，最容易看出来。
+
+**改动**：`reverseDriveAccel()` 里加同一个 `drivetrainFrozen()` 门（和 `forwardDriveAccel` 一致），
+所以现在 传动系统损坏 = **前后都没有推力**（滑行、刹车、转向仍在）；电子设备损坏 + 电力驱动同理。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 启动无异常。
+**未做游戏内验证**（需要司机按键，无法在专用服务器上自动化）：重点是挂"传动系统损坏"后 W 和 S 都不再有推力、
+但松手后仍能滑行/刹车，以及电力载具挂"电子设备损坏"后同样前后都不动。---
+
+### 2026-10-30 — 修复：载具里成员的摔落伤害不享受任何减免（原版把整份摔落伤害直接转发给乘客）
+
+**需求（用户）**："玩家在载具里收到的摔落伤害应该和其他伤害一样计算减免"。
+
+**根因（原版行为）**：载具是**非生物实体**，落地的摔落结算走的是 `Entity.checkFallDamage` → `Entity.causeFallDamage`，
+而这个基类实现是：
+
+```java
+public boolean causeFallDamage(float fallDistance, float multiplier, DamageSource source) {
+    if (this.type.is(EntityTypeTags.FALL_DAMAGE_IMMUNE)) return false;
+    if (this.isVehicle()) {                                   // ← 把整份摔落伤害原封不动发给每个乘客
+        for (Entity entity : this.getPassengers()) entity.causeFallDamage(fallDistance, multiplier, source);
+    }
+    return false;
+}
+```
+
+所以硬着陆时，**每个乘客都按"自己从这么高摔下来"吃满伤害**：没有车体装甲、没有可靠度、不按人数分摊 ——
+和从炮弹打穿车体时走 `hurtCrew` 的减免完全不是一条路。20 血的生物从 27 格高坐车落地会直接摔死（实测消失）。
+
+**改动**：覆写 `VehicleWheelEntity.causeFallDamage`，不再走原版转发，而是把落地当成一次**核心伤害**交给
+`hurtCrew(source, (fallDistance - 3) × multiplier, 腹部装甲 AV)`：
+- `faceAv` 取**底盘 `armor.bottom`**（车底那层板，落地时受力的是它），先扣掉 `AV × 5`；
+- 再乘 `clamp(1 - reliability)`，最后**在乘员之间平均分**；
+- 伤害源仍是 `fall`（死亡信息/统计不变），载具本体自己那份摔落伤害照旧由 `onLanded` 结算。
+- 顺带：落在干草/粘液块上原版传的 `multiplier`（0.2 / 0.0）依旧生效 —— 缓冲块对乘员也有效。
+- 注：走这条路之后，乘客自己的**摔落保护附魔不再额外生效**（伤害已经不是"他自己摔的"）—— 这正是
+  "和载具其他伤害一样"的代价，若要保留附魔得另做一层个人减免。
+
+**实测（RCON，m12 底装甲 AV=2 / 可靠度 0.5，僵尸乘客 20 血，从 27 格高坐车落地）**
+- 修复前：僵尸**直接摔死**（实体消失）
+- 修复后：僵尸 **20 → 13.30**（≈6.7 伤害；按公式 (27-3-10)×0.5 ≈ 7 ✓），载具本体同时掉 7.7 ✓
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 启动无异常。
+**未做游戏内验证**：真人客户端的手感（普通跳跃落地应几乎无感、高层坠落明显但远小于徒手摔）、
+空车与满员车的分摊、以及"落在粘液块上乘员完全不受伤"。---
+
+### 2026-10-30 — 调整：载具互撞的伤害也走成员伤害管线
+
+**需求（用户）**："撞车的伤害也这样走"（承接上一条：摔落伤害按"和其他伤害一样"的减免给成员）。
+
+- 之前载具互撞只扣**车体**（`applyCollisionDamage`，可自愈的碰撞伤害），成员完全没事；现在车体那份照旧，
+  同时把**同一次撞击**交给 `hurtCrew(source, coreDamage, 撞击面装甲)`：
+  - `coreDamage` 就是这个撞击实际算给车体的伤害 `(有效撞击速度 - 4) × 2`（有效撞击速度已按对方质量占比加权）；
+  - `faceAv` 取**被撞的那一面**：由接触法线反推（法线从对方指向我方，所以受力面朝 `-normal`），
+    投影到车体本地轴，|右分量| ≥ |前分量| 取 `RIGHT/LEFT`，否则 `FRONT/REAR`；
+  - 之后就是既有规则：先扣 `AV × 5`，再乘 `clamp(1 - reliability)`，最后在乘员之间平均分。
+- 伤害源用模组自己的 `haloomnimotive:vehicle_crush`，直接实体是**对方载具**、原因是**对方司机**，
+  所以死亡信息是"X 被 Y 碾碎"（对方司机），而不是模糊的"死亡"。
+- 两辆车各在自己的 tick 里给自己这边算，所以两边乘员都会被伤到，各自用自己的装甲和可靠度；
+  已有的 4 tick 每对车冷却照旧，一次碰撞不会每 tick 结算。
+- **撞墙没改**：`applyCollisionDamage` 的墙体分支仍然只掉车体血、不伤成员（用户这次说的是"撞车"）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 启动无异常。
+**未做游戏内验证**（专服无法给载具施加速度）：真人对撞时乘员的伤害数值需要游戏里看；
+理论值举例 —— 吉普撞坦克约 30 km/h：相对速度 8.3 m/s，吉普侧有效 16 → 车体 24 伤害，
+成员池 = (24 − 底/侧装甲 AV×5) × (1 − 可靠度)，再按人数分摊。
+---
+
+### 2026-11-03 — 材质：m808 `dressboard` 西侧按东侧镜像补齐
+
+**需求（用户）**："我将 m808 的 dressboard 东边的材质做好了，帮我将 dressboard 西边的材质照东边对称过来。"
+
+**现状勘察（先量再动手）**
+- `dressboard` 骨共 **238 个 cube**，全部落在中线两侧：`origin.x >= 0` 的 **118** 个（+X 侧）与
+  `origin.x + size.x <= 0` 的 **120** 个（-X 侧），**没有任何 cube 跨越 x=0**。
+- 按"x→-x 镜像 = origin.x' = -(origin.x+size.x)、rotation' = (rx, -ry, -rz)、pivot' = (-px, py, pz)"
+  配对，118 个 +X cube **全部**找到 -X 孪生，只剩 `[112]`/`[114]` 两个 -X cube 没有 +X 对应
+  （`114` 与 `127` 的 origin/size/rotation/pivot 完全相同 = 旧遗留重复体，`112` 是 `128` 里的一段子板）。
+- 两侧的 UV 岛互不重叠，也不与其它骨（base / wheel / decal / hanger / turret2_base …）的岛重叠，
+  `up`/`down` 面在两侧都用**同号**的负 `uv_size`，即 atlas 里**没有**任何"已编码的镜像"。
+- 逐面统计岛的**空间方差**（每通道 std，沿 y/x 而不是沿颜色通道）定位"哪边是画过的"：
+  **+X 侧 118 个 cube 全部是纯色块（0 个有细节）**，**-X 侧有 61 个 cube 带细节**——
+  所以画好的是 **-X 侧**，要补的是 **+X 侧**（注意：模型空间 -X 经渲染链路 `Ry(180−yaw)` + x/z 镜像后
+  在游戏里落在东边，和用户口中的"东边"一致；工具里以"细节多的一侧"自动判定，不依赖叫法）。
+
+**做法：只沿 u 翻转，不沿 v**
+每个面按通常约定 —— uv 矩形原点 = **从外面看**的左上角，u 向屏幕右、v 向屏幕下。船体镜像
+`x→-x` 把 +X 面上的点映到 -X 面上**屏幕横坐标取反、纵坐标不变**的点，所以
+`dst(s, t) = src(1 - s, t)`，即**在 (s,t) 参数空间沿 u 翻转、不沿 v**。这条对六个面都成立
+（north/south、up/down 是 u↔x；east/west 是 u↔z，但两张脸的"屏幕右"方向相反，结论同样是 1−s），
+也**与 `uv_size` 的正负无关**（翻转在矩形内部做）——所以 `up`/`down` 的负尺寸不用特殊处理。
+
+**工具** `tools/mirror_m808_dressboard.py`（可重复执行、幂等）
+- 自动配对（origin/size/rotation/pivot 全等 + 镜像键），报告没有孪生的 cube。
+- `--from auto|plus|minus` 选源（默认 auto = 空间方差大的那侧），`--mode flip|copy`
+  （`copy` = 不翻转的直拷，若最终要"两侧一模一样"就用它），`--dry-run` 只报告。
+- 备份写到 `tools/m808_before_dressboard_mirror.png`（**故意不放在资源包目录**，否则会被打进 jar）。
+
+**结果**：708 个面的矩形全部重写，净改动 **2811 px**（+X 侧原本就是各岛的底色，镜像只把细节补上）；
+改动全部落在 +X 侧 dressboard 岛内、alpha 通道一字未动。再跑一次 `--dry-run` 显示
+`changed pixels: 0`，两侧空间方差 `+X=611.0 / -X=611.0` 完全相等 = **已严格互为镜像**（708/708 面
+`np.array_equal(A, B[:, ::-1])` 成立；镜像前有 82 个面不成立）。
+
+**验证**：脚本断言 + 3D 预览（`tools/m808_dressboard_mirror_3d.png`、`tools/m808_dressboard_mirror_tiles.png`）。
+**未做游戏内验证**（需重新构建后进游戏看两侧裙板是否对称）。
+**遗留**：`[112]` 与 `[114]` 两个 -X cube 没有对应体（`114` 还是 `127` 的完全重复），这次没动它们；
+要彻底对称得删掉 `114`、给 `112` 补一个 +X 孪生。

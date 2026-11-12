@@ -51,7 +51,7 @@
     ]
   },
   "fuel": "gasoline",
-  "max fuel consumption": 0.02,
+  "max fuel consumption": 0.0118,
   "recipe": [
     "minecraft:iron_block 2",
     "minecraft:iron_ingot 6",

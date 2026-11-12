@@ -16,13 +16,22 @@
   "wheel locators": [[-1.345, 0, 2.315], [1.345, 0, 2.315], [-1.345, 0, -2.315], [1.345, 0, -2.315]],
   "turning wheel locators": [[-1.345, 0, 2.315], [1.345, 0, 2.315], [-1.345, 0, -2.315], [1.345, 0, -2.315]],
   "visual wheel radius": 0.7,
+  "storage":"medium",
+    "armor":{
+    "front": 3,
+    "rear": 2,
+    "left": 2,
+    "right": 2,
+    "top": 2,
+    "bottom": 2
+  },
   "sound": {
     "fall":  "default_vehicle:sounds/appearance/fall",
     "crash": "default_vehicle:sounds/appearance/crash",
     "hurt":  "default_vehicle:sounds/appearance/hit"
   },
   "obb":[
-    {"position":[0,1.25,0],"size":[3.0,2.5,5.0]}
+    {"position":[0,1.25,0],"size":[2.5,2.5,5.0]}
   ],
   "hitbox":[
     {"height":2,"size":2.5}

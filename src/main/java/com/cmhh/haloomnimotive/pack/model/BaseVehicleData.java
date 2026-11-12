@@ -22,6 +22,10 @@ public record BaseVehicleData(
         double mass,
         double health,
         double reliability,
+        // `storage`: how much cargo the CHASSIS itself carries, "" (none) / "mini" (9 slots) / "medium"
+        // (27, a chest) / "large" (54, a large chest). The vehicle GUI's 存储 page lists the chassis and
+        // every part that authors a `storage` field; see VehicleWheelEntity's per-part containers.
+        String storage,
         String physics,
         double turningRadius,
         double tankSize,

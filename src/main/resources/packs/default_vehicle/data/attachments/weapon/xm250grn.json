@@ -2,7 +2,7 @@
   "id": "xm250grn",
   "tag": "light weapon",
   "model": "default_vehicle:geo/appearance/weapon/xm250grn.json",
-  "texture": "default_vehicle:textures/weapon/xm250grn.png",
+  "texture": "default_vehicle:textures/appearance/vertical_turret.png",
   "crosshair": "default_vehicle:textures/hud/crosshair_grn.png",
   "crosshair center dot": "default_vehicle:textures/hud/center_dot2.png",
   "icon":"default_vehicle:textures/hud/grn.png",
@@ -10,6 +10,14 @@
   "mass": 20,
   "health": 10,
   "reliability": -0.1,
+  "armor":{
+    "front": 2,
+    "rear": 1,
+    "left": 2,
+    "right": 2,
+    "top": 2,
+    "bottom": 2
+  },
   "obb":[
     {"position":[0,0,0],"size":[0.5,0.25,0.5]}
   ],

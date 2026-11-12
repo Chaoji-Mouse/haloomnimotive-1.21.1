@@ -53,6 +53,10 @@ public record PartAppearance(
         double mass,
         double health,
         double reliability,
+        // `storage`: this part's own cargo hold, "" (none) / "mini" (9 slots) / "medium" (27, a chest) /
+        // "large" (54, a large chest). Its contents live on the vehicle entity, not in the part data; the
+        // GUI's 存储 page opens the vanilla container for the matching size.
+        String storage,
         // `armor`: this part's protection PER FACE, in AV (1 AV = 50 mm, see ArmorSet / ArmorMath). It
         // sets both the damage multiplier for hits on the matching face of this part's OBBs (ap vs av)
         // and the maximum a single hit may take out of the part (`av * 10`); the overflow goes to the

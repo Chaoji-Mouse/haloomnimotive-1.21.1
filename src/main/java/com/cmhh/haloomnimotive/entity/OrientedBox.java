@@ -263,6 +263,56 @@ public final class OrientedBox {
         return bestAxis; // pushes the entity box away from this box's centre
     }
 
+    // Separating-axis test against ANOTHER OBB: the minimal vector that pushes THIS box out of `other`, or
+    // null when they do not overlap. The 15-axis set (this box's three axes, the other's three, and their
+    // nine crosses) is the exact OBB-vs-OBB test - which is what a vehicle needs to stop hull-to-hull against
+    // another vehicle, instead of at the coarse vanilla AABB the entity itself uses against blocks.
+    public Vec3 pushOutObb(OrientedBox other) {
+        Vec3 rel = other.center.subtract(this.center);
+        Vec3 bestAxis = null;
+        double bestOverlap = Double.MAX_VALUE;
+        for (Vec3 a : satAxesWith(other)) {
+            double lenSq = a.lengthSqr();
+            if (lenSq < 1.0e-8) {
+                continue; // near-parallel cross pair: degenerate axis, carries no separation info
+            }
+            a = a.scale(1.0 / Math.sqrt(lenSq));
+            double dist = rel.dot(a);
+            double rThis = this.half.x * Math.abs(this.ax.dot(a)) + this.half.y * Math.abs(this.ay.dot(a))
+                    + this.half.z * Math.abs(this.az.dot(a));
+            double rOther = other.half.x * Math.abs(other.ax.dot(a)) + other.half.y * Math.abs(other.ay.dot(a))
+                    + other.half.z * Math.abs(other.az.dot(a));
+            double overlap = rThis + rOther - Math.abs(dist);
+            if (overlap <= 0.0) {
+                return null; // separated on this axis: no overlap at all
+            }
+            if (overlap < bestOverlap) {
+                bestOverlap = overlap;
+                // `dist` is OTHER's centre relative to THIS one: when the other box sits on the +a side,
+                // this box has to move along -a to get out of it.
+                bestAxis = dist > 0.0 ? a.scale(-overlap) : a.scale(overlap);
+            }
+        }
+        return bestAxis;
+    }
+
+    private Vec3[] satAxesWith(OrientedBox other) {
+        Vec3[] axes = new Vec3[15];
+        axes[0] = this.ax;
+        axes[1] = this.ay;
+        axes[2] = this.az;
+        axes[3] = other.ax;
+        axes[4] = other.ay;
+        axes[5] = other.az;
+        int i = 6;
+        for (Vec3 a : new Vec3[]{this.ax, this.ay, this.az}) {
+            for (Vec3 b : new Vec3[]{other.ax, other.ay, other.az}) {
+                axes[i++] = a.cross(b);
+            }
+        }
+        return axes;
+    }
+
     private Vec3[] satAxes() {
         Vec3 wx = new Vec3(1, 0, 0), wy = new Vec3(0, 1, 0), wz = new Vec3(0, 0, 1);
         return new Vec3[]{

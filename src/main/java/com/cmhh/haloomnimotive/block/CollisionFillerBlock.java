@@ -36,6 +36,8 @@ public class CollisionFillerBlock extends Block {
         return RenderShape.INVISIBLE;
     }
 
+    // A SOLID cube: every footprint cell has to carry its own collision, because entity collision only queries
+    // the cells the entity overlaps (a shape reaching over from the master cell is simply not seen).
     @Override
     public VoxelShape getShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext context) {
         return Shapes.block();

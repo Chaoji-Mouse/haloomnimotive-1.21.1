@@ -63,7 +63,7 @@ public class DesignDeskBlock extends MultiBlockHorizontalBlock {
 
     @Override
     protected VoxelShape cellShape() {
-        return Block.box(0, 0, 0, 16, 16, 16); // single cell; the second layer is a separate filler
+        return Block.box(0, 0, 0, 16, 16, 16);
     }
 
     @Override

@@ -1,9 +1,14 @@
 package com.cmhh.haloomnimotive.mixin;
 
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
+import com.cmhh.haloomnimotive.network.VehicleActionPayload;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.inventory.InventoryScreen;
 import net.minecraft.client.player.LocalPlayer;
+
+import net.neoforged.neoforge.network.PacketDistributor;
 
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -43,6 +48,20 @@ public abstract class MinecraftVehicleInputMixin {
     private void hmCancelStartUseItem(CallbackInfo ci) {
         if (this.hmVehicleBlocked()) {
             ci.cancel();
+        }
+    }
+
+    // E while riding opens the VEHICLE GUI instead of the player inventory (the user asked for exactly that).
+    // A competing KeyMapping on E would open BOTH screens on one press, so the vanilla inventory screen is
+    // simply replaced here and the server is asked for its own menu. Any other setScreen call is untouched.
+    @Inject(method = "setScreen", at = @At("HEAD"), cancellable = true)
+    private void hmVehicleGuiInsteadOfInventory(Screen screen, CallbackInfo ci) {
+        Minecraft mc = (Minecraft) (Object) this;
+        if (screen instanceof InventoryScreen && mc.player != null && mc.level != null
+                && mc.player.getVehicle() instanceof VehicleWheelEntity vehicle) {
+            ci.cancel();
+            PacketDistributor.sendToServer(
+                    new VehicleActionPayload(vehicle.getId(), VehicleActionPayload.OPEN, ""));
         }
     }
 }

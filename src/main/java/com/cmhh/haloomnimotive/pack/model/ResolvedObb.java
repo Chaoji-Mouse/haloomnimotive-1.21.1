@@ -29,32 +29,40 @@ import net.minecraft.world.phys.Vec3;
 // (see ArmorSet / ArmorMath): the hit's ap-vs-av multiplier comes from the struck FACE of THIS value, and
 // the box may soak at most `av * 10` points of one hit before the rest lands on the hull and the part.
 public record ResolvedObb(Vec3 center, Vec3 size, @Nullable Vec3 turretPivot, @Nullable Vec3 barrelPivot,
-        int stationIndex, @Nullable String partKey, ArmorSet armor) {
+        int stationIndex, @Nullable String partKey, ArmorSet armor, @Nullable ObbUnit unit) {
 
     // No joint: used by chassis-body boxes and by part boxes with no `bone` key. The caller has already
     // baked the bone anchor into `center`, and must attach the part identity with part(...) below.
     public static ResolvedObb plain(Vec3 center, Vec3 size) {
-        return new ResolvedObb(center, size, null, null, -1, null, ArmorSet.NONE);
+        return new ResolvedObb(center, size, null, null, -1, null, ArmorSet.NONE, null);
     }
 
     // Follows the turret ring (JSON `"bone":"turret"`); `anchor` is the part's binding-bone pivot,
     // which is also the turret's rotation centre (the render layer aligns the part root pivot onto it).
     public static ResolvedObb turretJoint(ObbDef def, Vec3 anchor, int stationIndex) {
-        return new ResolvedObb(anchor.add(def.center()), def.size(), anchor, null, stationIndex, null, ArmorSet.NONE);
+        return new ResolvedObb(anchor.add(def.center()), def.size(), anchor, null, stationIndex, null, ArmorSet.NONE,
+                null);
     }
 
     // Follows the barrel (JSON `"bone":"barrel"`): pitch about `barrelPivot`, then the turret's yaw
     // about `anchor`.
     public static ResolvedObb barrelJoint(ObbDef def, Vec3 anchor, Vec3 barrelPivot, int stationIndex) {
         return new ResolvedObb(anchor.add(def.center()), def.size(), anchor, barrelPivot, stationIndex,
-                null, ArmorSet.NONE);
+                null, ArmorSet.NONE, null);
     }
 
     // Attach the owning part (null = the bare hull) and its armour. Chained by PackManager so the many
     // construction paths do not have to thread two more arguments through every factory.
     public ResolvedObb part(@Nullable String partKey, ArmorSet armor) {
         return new ResolvedObb(this.center, this.size, this.turretPivot, this.barrelPivot, this.stationIndex,
-                partKey, armor == null ? ArmorSet.NONE : armor);
+                partKey, armor == null ? ArmorSet.NONE : armor, this.unit);
+    }
+
+    // Attach the armour UNIT this box belongs to (a tire, a tread segment); null = an ordinary box that
+    // shares its part's single HP pool. See ObbUnit.
+    public ResolvedObb unit(@Nullable ObbUnit newUnit) {
+        return new ResolvedObb(this.center, this.size, this.turretPivot, this.barrelPivot, this.stationIndex,
+                this.partKey, this.armor, newUnit);
     }
 
     public Vec3 halfExtents() {

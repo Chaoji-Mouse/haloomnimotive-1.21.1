@@ -8,12 +8,10 @@ package com.cmhh.haloomnimotive.pack.model;
 //
 // A hit's damage is scaled by two independent factors:
 //
-//   1. PENETRATION, from ap vs av. Two curves, because a bolted-on plate and the vehicle itself are not
-//      the same thing:
-//        PART box      CORE box (bare hull)
-//        ap >  av   -> 130%          100%   (overmatches: punches through the plate / just does its damage)
-//        ap == av   -> 100%           70%   (just enough)
-//        ap <  av   -> clamp(5 - (av - ap) * 10, 0, ...) percent, identical for both
+//   1. PENETRATION, from ap vs av (one curve, every box):
+//        ap >  av   -> 100%   (does its damage; nothing ever exceeds it - no "penetration bonus")
+//        ap == av   ->  70%
+//        ap <  av   -> clamp(5 - (av - ap) * 10, 0, ...) percent
 //                      i.e. the round barely marks the plate and, half an AV short, does nothing at all
 //                      (`5 - 0.5 * 10 = 0`) - the "cannot penetrate" case.
 //   2. IMPACT ANGLE, measured FROM THE SURFACE NORMAL (0 = dead-on, 90 = grazing), piecewise linear over
@@ -47,24 +45,12 @@ public final class ArmorMath {
     }
 
     // Damage multiplier from penetration alone (1.0 = no change). `ap` and `av` are in the units above.
-    // This is the curve for a PART's armour box: an overmatching round punches through the plate.
+    // ONE curve for every box - a part and the hull alike, because the vehicle is now a set of independent
+    // parts and a hit never "penetrates" from one into another:
+    //     ap > av  -> 100% (does its damage, never more)
+    //     ap = av  ->  70%
+    //     ap < av  -> clamp(5 - (av - ap) * 10, 0, ...) percent (nothing once it is half an AV short)
     public static double penetrationMultiplier(double ap, double av) {
-        if (ap > av) {
-            return 1.3;
-        }
-        if (Math.abs(ap - av) < 1.0e-6) {
-            return 1.0;
-        }
-        // Short by `gap` AV: 5% per hit at the boundary, gone at half an AV short.
-        double percent = 5.0 - (av - ap) * 10.0;
-        return Math.max(0.0, percent) / 100.0;
-    }
-
-    // The same idea for the vehicle CORE (the bare-hull box, i.e. the vehicle itself rather than a
-    // bolted-on plate): overmatch 100% instead of 130%, parity 70% instead of 100%. A round that gets
-    // through the hull simply does its damage - it does not "shred a plate". Below parity the falloff is
-    // identical (5% at the boundary, nothing once it is half an AV short).
-    public static double corePenetrationMultiplier(double ap, double av) {
         if (ap > av) {
             return 1.0;
         }

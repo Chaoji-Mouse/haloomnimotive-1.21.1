@@ -5,6 +5,15 @@
   "mass": 5,
   "health": 10,
   "reliability": -0.05,
+  "storage":"medium",
+  "armor":{
+    "front": 2,
+    "rear": 1,
+    "left": 2,
+    "right": 2,
+    "top": 2,
+    "bottom": 2
+  },
   "attachments":{
     "light weapon":{
       "bone":"barrel",

@@ -2,7 +2,7 @@
   "id": "vertical_turret",
   "tag": "vertical turret",
   "model": "default_vehicle:geo/appearance/vertical_turret.json",
-  "texture": "default_vehicle:textures/appearance/turret_hmg.png",
+  "texture": "default_vehicle:textures/appearance/vertical_turret.png",
   "animation": "default_vehicle:animations/turret_hmg.animation.json",
   "icon":"default_vehicle:textures/hud/wheel.png",
   "mass": 15,
@@ -12,6 +12,15 @@
   "pitchspeed":180,
   "yawlimits":[-180,180],
   "pitchlimits":[-30,60],
+  "storage":"medium",
+  "armor":{
+    "front": 2,
+    "rear": 1,
+    "left": 2,
+    "right": 2,
+    "top": 2,
+    "bottom": 2
+  },
   "obb":[
     {"position":[0,1,0],"size":[1.5,2.5,1.5]}
   ],
@@ -21,6 +30,10 @@
       "visibility":true,
       "nonessential":true
     }
+  },
+    "animation info": {
+    "roll yaw": true,
+    "idle": "idle"
   },
   "recipe":[
     "minecraft:iron_ingot 27",

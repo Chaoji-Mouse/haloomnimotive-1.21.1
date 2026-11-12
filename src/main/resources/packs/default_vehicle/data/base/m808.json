@@ -14,6 +14,7 @@
   "breaking efficiency":50,
   "visual wheel radius": 0.45,
   "track locators": [[-3, 0, 4], [3, 0, 4], [-3, 0, -4], [3, 0, -4]],
+  "storage":"medium",
   "armor":{
     "front": 16,
     "rear": 10,
@@ -58,6 +59,10 @@
     "extra seats":{
       "bone":"turret2",
       "appearance cover":"turret2_base",
+      "animation info":{
+        "roll yaw": true,
+        "idle": "idle"
+      },
       "visibility":false,
       "nonessential":true,
       "obb":[
@@ -75,7 +80,7 @@
             "cover":{
                 "yawspeed":180,
                 "pitchspeed":180,
-                "yawlimits":[-120,120],
+                "yawlimits":[-150,150],
                 "pitchlimits":[-15,60],
                 "first-person offset":{
                   "view":{
@@ -117,7 +122,10 @@
       "visibility":false,
       "nonessential":true,
       "obb":[
-        {"position":[0,2,-2],"size":[3,2.5,5]}
+        {"position":[2.5,0.5,2],"size":[2.5,1.5,4.5]}, 
+        {"position":[3,0.5,-2.5],"size":[2.5,1.5,4.5]},
+        {"position":[-2.5,0.5,2],"size":[2.5,1.5,4.5]},
+        {"position":[-3,0.5,-2.5],"size":[2.5,1.5,4.5]}
       ]
     }
   },
@@ -152,7 +160,54 @@
         "anchor":[-0.7, 3, 1],
         "distance":1
       },
+      "prerequisites":[
+        "extra seats"
+      ],
       "turret index":1
+    },
+    {
+      "position":[-2, 1.5, 1.5],
+      "advanced third-person":true,
+      "advanced third-person offset":{
+        "anchor":[-2, 3, 1.5],
+        "distance":1
+      },
+      "prerequisites":[
+        "extra armor"
+      ]
+    },
+    {
+      "position":[2, 1.5, 1.5],
+      "advanced third-person":true,
+      "advanced third-person offset":{
+        "anchor":[2, 3, 1.5],
+        "distance":1
+      },
+      "prerequisites":[
+        "extra armor"
+      ]
+    },
+    {
+      "position":[-2, 1.5, -2.5],
+      "advanced third-person":true,
+      "advanced third-person offset":{
+        "anchor":[-2, 3, -2.5],
+        "distance":1
+      },
+      "prerequisites":[
+        "extra armor"
+      ]
+    },
+    {
+      "position":[2, 1.5, -2.5],
+      "advanced third-person":true,
+      "advanced third-person offset":{
+        "anchor":[2, 3, -2.5],
+        "distance":1
+      },
+      "prerequisites":[
+        "extra armor"
+      ]
     }
   ],
   "light_bloom":[
@@ -174,7 +229,7 @@
       }
     },
     {
-      "bone":["light7","light8","light9"],
+      "bone":["light7","light8"],
       "size":1.5,
       "texture":"default_vehicle:textures/bloom/red_bloom.png",
       "pitch angle range":90,
@@ -184,19 +239,6 @@
       "distance":64,
       "condition":{
         "breaking":true
-      }
-    },
-    {
-      "bone":["light10","light11"],
-      "size":1.5,
-      "texture":"default_vehicle:textures/bloom/white_bloom.png",
-      "pitch angle range":90,
-      "yaw angle range":90,
-      "line direction":180,
-      "line pitch":0,
-      "distance":64,
-      "condition":{
-        "reversing":true
       }
     }
   ]

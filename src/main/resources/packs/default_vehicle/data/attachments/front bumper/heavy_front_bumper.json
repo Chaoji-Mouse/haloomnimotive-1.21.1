@@ -5,6 +5,14 @@
   "mass": 30,
   "health": 70,
   "reliability": 0.2,
+  "armor":{
+    "front": 4,
+    "rear": 4,
+    "left": 4,
+    "right": 4,
+    "top": 4,
+    "bottom": 4
+  },
   "recipe":[
     "minecraft:iron_block 2"
   ]

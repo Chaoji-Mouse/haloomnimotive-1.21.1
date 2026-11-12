@@ -15,6 +15,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.StateDefinition;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.shapes.CollisionContext;
+import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 import java.util.List;
@@ -33,7 +34,9 @@ public abstract class MultiBlockHorizontalBlock extends HorizontalDirectionalBlo
     // The invisible collision filler block used for the non-master cells.
     protected abstract Block fillerBlock();
 
-    // The full-cell collision shape (block height varies per machine).
+    // The collision/outline shape of ONE cell. Every footprint cell (this block and each filler) owns its own
+    // cube: entity collision only looks at the cells the entity overlaps, so a shape reaching into a neighbour
+    // is missed entirely - which is exactly why the merged-shape attempt left only one cell solid.
     protected abstract VoxelShape cellShape();
 
     // Placement facing (lathe faces away from the player, design desk follows the player).
@@ -106,8 +109,6 @@ public abstract class MultiBlockHorizontalBlock extends HorizontalDirectionalBlo
 
     @Override
     public VoxelShape getShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext context) {
-        // The master's own cell collision is a single cell; the other footprint cells (and stacked
-        // layers for tall machines) are covered by 1x1 filler blocks.
         return this.cellShape();
     }
 

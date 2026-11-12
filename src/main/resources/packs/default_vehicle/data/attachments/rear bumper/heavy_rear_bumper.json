@@ -5,6 +5,14 @@
   "mass": 30,
   "health": 50,
   "reliability": 0.15,
+  "armor":{
+    "front": 4,
+    "rear": 4,
+    "left": 4,
+    "right": 4,
+    "top": 4,
+    "bottom": 4
+  },
   "recipe":[
     "minecraft:iron_ingot 7"
   ]

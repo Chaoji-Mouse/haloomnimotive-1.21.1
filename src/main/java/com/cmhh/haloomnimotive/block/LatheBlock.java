@@ -45,6 +45,8 @@ public class LatheBlock extends MultiBlockHorizontalBlock {
         Direction right = facing.getOpposite().getClockWise();
         Direction back = facing;
 
+        // 2x2 footprint, ONE layer only: the lathe is 1 block tall, 2 long and 2 wide (per the model), so
+        // there is no second layer of filler cells.
         return List.of(
             BlockPos.ZERO,
             new BlockPos(right.getStepX(), 0, right.getStepZ()),
@@ -60,7 +62,7 @@ public class LatheBlock extends MultiBlockHorizontalBlock {
 
     @Override
     protected VoxelShape cellShape() {
-        return Block.box(0, 0, 0, 16, 16, 16); // 1 block high
+        return Block.box(0, 0, 0, 16, 16, 16);
     }
 
     @Override

@@ -10,6 +10,14 @@
   "mass": 100,
   "health": 20,
   "reliability": -0.1,
+  "armor":{
+    "front": 2,
+    "rear": 1,
+    "left": 2,
+    "right": 2,
+    "top": 2,
+    "bottom": 2
+  },
   "weapon":[
     {
       "ammo":"large_caliber_bullet",
@@ -20,7 +28,7 @@
       "heat per shot": 4,
       "heat": 100,
       "cooldown": 1,
-      "damage": 6,
+      "damage": 10,
       "initial speed":250,
       "spread": 1,
       "range": 128,
@@ -74,6 +82,11 @@
     "axial rotation":true,
     "axial yaw":[0,0,0],
     "axial pitch":[0,1.25,1]
+  },
+  "animation info": {
+    "roll pitch": true,
+    "idle": "idle",
+    "fire":"fire"
   },
   "recipe":[
     "minecraft:iron_ingot 27",

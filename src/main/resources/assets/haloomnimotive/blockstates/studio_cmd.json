@@ -1,0 +1,12 @@
+{
+  "variants": {
+    "half=lower,facing=north": { "model": "haloomnimotive:block/studio_cmd" },
+    "half=lower,facing=east": { "model": "haloomnimotive:block/studio_cmd", "y": 90 },
+    "half=lower,facing=south": { "model": "haloomnimotive:block/studio_cmd", "y": 180 },
+    "half=lower,facing=west": { "model": "haloomnimotive:block/studio_cmd", "y": 270 },
+    "half=upper,facing=north": { "model": "haloomnimotive:block/studio_cmd" },
+    "half=upper,facing=east": { "model": "haloomnimotive:block/studio_cmd", "y": 90 },
+    "half=upper,facing=south": { "model": "haloomnimotive:block/studio_cmd", "y": 180 },
+    "half=upper,facing=west": { "model": "haloomnimotive:block/studio_cmd", "y": 270 }
+  }
+}

@@ -97,6 +97,11 @@ com.cmhh.haloomnimotive
   ```
   - `mass/health/reliability` 是**底盘基础值**，最终 = 底盘 + 已装配配件之和（reliability 钳 ≤100%）。
   - `reliability` 伤害减免率（比例，可为负），按伤害类型 × 系数：远程/未知 ×1、近战 ×0.8、爆炸 ×0.2。
+    同时是**随机功能受损**的门槛系数：核心单次受伤 ≥ `受伤前血量 × reliability` 时随机抽一个异常
+    （着火 / 燃油泄漏 / 电子设备损坏 / 传动系统损坏），见 [devlog.md](devlog.md) 的"载具随机功能受损系统"
+    与 `VehicleWheelEntity.Malfunction`；`reliability` 被钳到 [0,1] 参与该判定，所以 0 或负值 = 挨打就坏。
+    门槛用的是**受伤前**的当前血量而不是最大值，所以越残的车越容易再坏。该值还决定殉爆概率
+    （`1 - reliability`）与殉爆威力。
   - `attachments` 是此底盘**允许的配件标签目录**：`bone`（字符串=单骨；对象=轮子 6 骨：`left/right front/rear steering wheel` + `left/right wheel`）、`appearance cover`（恒显示的外观覆盖骨，配 `visibility:false` 隐藏配件模型）、`incompatible`（不兼容的**标签**列表）。无 `bone` 的标签默认 `visibility:false`。
   - `passenger` 座位数组（可选）：`[{"position":[x,y,z], "is driver":bool, "incompatible":[标签], "prerequisites":[标签], "turret index":槽位号, "yaw min":度, "yaw max":度, "advanced first-person":bool, "advanced first-person offset":{position:[x,y,z], bone:"骨"}, "advanced third-person":bool, "advanced third-person offset":{anchor:[x,y,z], distance:格, bone:"骨"}}]`——`position` 为座位相对载具原点的本地偏移（格）；`is driver` 驾驶座（须为第一个）；`incompatible` 为装配后使该座失效的配件标签（如炮塔占位）；`prerequisites` 为必须全部装配该座才可用的配件标签（如后保险杠）；`turret index`（可选）为该座可操作的炮塔槽位号，对应炮塔标签的 `index`，缺省 -1 = 非炮手；`yaw min`/`yaw max`（可选）把骑手视线钳到该区间，`yaw max < yaw min` 时为"后半圈"反向弧；`advanced first-person`+`advanced first-person offset` 开启后该座第一人称把镜头绑到车体指定骨偏移处并随车倾斜（旧名 `use advanced first-person` 仍兼容，新数据请用新名）；`advanced third-person`+`advanced third-person offset`（anchor 旋转中心 + distance 退后距离）仅影响第三人称背面视角。载具可载人数 = 可用座位数；缺省 → 单驾驶座。格式详见 [m12datasample.md](m12datasample.md)。
 - **配件** `data/attachments/<part>/<id>.json`：

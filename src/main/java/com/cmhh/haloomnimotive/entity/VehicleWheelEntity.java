@@ -2,9 +2,11 @@ package com.cmhh.haloomnimotive.entity;
 
 import com.cmhh.haloomnimotive.HaloOmniMotive;
 import com.cmhh.haloomnimotive.item.CarKeyItem;
+import com.cmhh.haloomnimotive.menu.VehicleMenu;
 import com.cmhh.haloomnimotive.mixin.LivingEntityJumpingAccessor;
 import com.cmhh.haloomnimotive.network.VehicleBrakeStatePayload;
 import com.cmhh.haloomnimotive.network.VehicleImpactEventPayload;
+import com.cmhh.haloomnimotive.network.VehicleInfoPayload;
 import com.cmhh.haloomnimotive.network.VehicleMotionStatePayload;
 import com.cmhh.haloomnimotive.pack.PackManager;
 import com.cmhh.haloomnimotive.pack.model.AccelPhase;
@@ -13,7 +15,9 @@ import com.cmhh.haloomnimotive.pack.model.ArmorSet;
 import com.cmhh.haloomnimotive.pack.model.AttachmentBinding;
 import com.cmhh.haloomnimotive.pack.model.AttachmentDef;
 import com.cmhh.haloomnimotive.pack.model.Ballistics;
+import com.cmhh.haloomnimotive.pack.model.BaseVehicleData;
 import com.cmhh.haloomnimotive.pack.model.ChassisSoundSpec;
+import com.cmhh.haloomnimotive.pack.model.ObbUnit;
 import com.cmhh.haloomnimotive.pack.model.EngineSoundSpec;
 import com.cmhh.haloomnimotive.pack.model.GradePhysics;
 import com.cmhh.haloomnimotive.pack.model.HitboxDef;
@@ -29,21 +33,30 @@ import com.cmhh.haloomnimotive.pack.model.TurretView;
 import com.cmhh.haloomnimotive.pack.model.WeaponDef;
 import com.cmhh.haloomnimotive.pack.model.WeaponEntry;
 import com.cmhh.haloomnimotive.pack.model.WeaponMount;
+import com.cmhh.haloomnimotive.storage.PartStorage;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.HolderLookup;
 import net.minecraft.core.particles.BlockParticleOption;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.Tag;
+import net.minecraft.network.chat.Component;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.EntityDataSerializers;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.DamageTypeTags;
 import net.minecraft.util.Mth;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.Containers;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.SimpleMenuProvider;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.damagesource.DamageTypes;
 import net.minecraft.world.entity.Entity;
@@ -55,6 +68,8 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.MoverType;
 import net.minecraft.world.ContainerHelper;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.inventory.ChestMenu;
+import net.minecraft.world.inventory.DispenserMenu;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -164,6 +179,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private static final double TRACK_SCRUB = 1.0;             // m/s^2 of speed lost per rad/s of yaw (tracks scrub sideways)
     private static final double TRACK_BRAKE_STEER_DECEL = 3.5; // m/s^2 extra drag while brake-steering (no dual flow)
     private static final double TRACK_STEER_POWER_SPLIT = 0.35; // fraction of drive thrust the steering pumps take at full yaw
+    // rad/s of yaw a FULL thrust imbalance produces (one side driving, the other gone): see trackDriveAsymmetry.
+    private static final double TRACK_ASYM_OMEGA = 0.9;
     private static final double TRACK_LONGITUDINAL_GRIP_SCALE = 1.30; // tracks pass ~30% more thrust than the tyre figure
     private static final double TRACK_DEFAULT_GAUGE = 2.7;     // blocks, fallback when the chassis declares no track locators
 
@@ -249,6 +266,13 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private List<AccelPhase> accelerationPhases = List.of(new AccelPhase(0, 2.5), new AccelPhase(100, 0));
     private String fuel = "";                  // engine fuel type
     private double maxFuelConsumption;         // engine max fuel use (mb/tick)
+    // --- Fuel system ---------------------------------------------------------------------------------
+    // The tank holds `fuelLevel` in the engine's unit: mB for diesel/gasoline, FE for `electric`. Capacity is
+    // `tankSize` (base + attachments). A vehicle with no tank, no consumption or no fuel type simply has no fuel
+    // system and runs forever - which is exactly what every pack authored before this existed gets.
+    private double fuelLevel;
+    // A fresh vehicle comes with a FULL tank; after that the level is saved/loaded (`fuel` tag).
+    private boolean fuelInitialised;
     private double maxSpeed = MAX_SPEED;       // m/s, engine curve top speed
     // Chassis braking efficiency ("breaking efficiency", >= 0, default 1 = no change). It multiplies
     // the coast-down and braking forces, and is deliberately SEPARATE from `engine efficiency`, which
@@ -770,6 +794,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // station). The per-station aim/heat/firing values live under "y<n>" / "p<n>" / "f<n>" / "h<n>" in the
     // same tag - this class may not define another SynchedEntityData value.
     private static final String AIM_SLOT_KEY = "aim";
+    // Reserved key inside the same tag: the WRECK flag (see onDestroyed). A wreck is a burnt-out vehicle -
+    // black, sealed, unboardable - and it rides here because no new SynchedEntityData accessor may be added.
+    private static final String WRECK_KEY = "wreck";
+    // Reserved key inside the same tag: the FUEL level (rounded up), so the driver's client can cut the engine
+    // on the same tick the server does without a new SynchedEntityData accessor.
+    private static final String FUEL_KEY = "fuel";
 
     // --- OBB collision boxes (docs: obb layer) ---
     // The resolved vehicle's obbs (ResolvedObb, vehicle-local) rebuilt into world space every tick
@@ -854,6 +884,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.savedHealth = tag.getFloat("health");
             this.hasSavedHealth = true;
         }
+        // A wreck stays a wreck across a reload.
+        this.wrecked = tag.getBoolean("wreck");
         // Per-part structural damage: {partKey: {hp, damaged}}. Deliberately NOT in the synced PARTS tag
         // (only the server simulates damage), so a reloaded vehicle keeps its knocked-out parts.
         this.partDamage.clear();
@@ -864,6 +896,32 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 this.partDamage.put(key, new PartDamage(entry.getFloat("hp"), entry.getBoolean("damaged")));
             }
         }
+        // Per-part cargo. Kept as the raw tag until a hold is first touched, because a hold's size is only
+        // known once the pack data has resolved (see storage / PartStorage).
+        this.partStorages.clear();
+        this.pendingStorageTag = tag.contains("part storage", Tag.TAG_COMPOUND)
+                ? tag.getCompound("part storage").copy() : null;
+        // Per-part repair cooldowns (the GUI counts each one down on its own card).
+        this.partRepairReadyAt.clear();
+        if (tag.contains("part repair ready", Tag.TAG_COMPOUND)) {
+            CompoundTag cooldowns = tag.getCompound("part repair ready");
+            for (String key : cooldowns.getAllKeys()) {
+                this.partRepairReadyAt.put(key, cooldowns.getLong(key));
+            }
+        }
+        // Banked COLLISION damage has to survive a reload as well: it is what keeps healing back (see
+        // updateRepair), so dropping it here made a saved, damaged vehicle stop regenerating for good. Not
+        // clamped to maxHealth on purpose - maxHealth is only known once the pack data resolves, and
+        // updateRepair caps the heal at the missing HP anyway.
+        this.repairPool = Math.max(0.0f, tag.getFloat("repair pool"));
+        // Fuel level: a vehicle saved before the fuel system existed has no tag and therefore starts full.
+        if (tag.contains("fuel")) {
+            this.fuelLevel = Math.max(0.0, tag.getDouble("fuel"));
+            this.fuelInitialised = true;
+        }
+        // Broken parts of the random malfunction system: they are a condition of the hull, so they survive a
+        // reload exactly like knocked-out parts do.
+        this.faultMask = tag.getInt("faults") & this.allFaultBits();
     }
 
     @Override
@@ -885,9 +943,35 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             }
             tag.put("part damage", damage);
         }
+        if (this.wrecked) {
+            tag.putBoolean("wreck", true);
+        }
+        // Per-part cargo holds. A hold that was never materialised keeps its saved tag untouched (see
+        // `pendingStorageTag`), so untouched contents survive a save/load cycle verbatim.
+        HolderLookup.Provider registries = this.registryAccess();
+        CompoundTag stores = this.pendingStorageTag == null ? new CompoundTag() : this.pendingStorageTag.copy();
+        for (Map.Entry<String, PartStorage> e : this.partStorages.entrySet()) {
+            PartStorage hold = e.getValue();
+            stores.put(e.getKey(), hold.save(registries));
+        }
+        if (!stores.isEmpty()) {
+            tag.put("part storage", stores);
+        }
+        // Per-part repair cooldowns survive a reload, so re-logging does not hand out free repairs.
+        if (!this.partRepairReadyAt.isEmpty()) {
+            CompoundTag cooldowns = new CompoundTag();
+            for (Map.Entry<String, Long> e : this.partRepairReadyAt.entrySet()) {
+                cooldowns.putLong(e.getKey(), e.getValue());
+            }
+            tag.put("part repair ready", cooldowns);
+        }
         tag.putFloat("health", this.health);
         if (this.repairPool > 0.0f) {
             tag.putFloat("repair pool", this.repairPool);
+        }
+        tag.putDouble("fuel", this.fuelLevel);
+        if (this.faultMask != 0) {
+            tag.putInt("faults", this.faultMask);
         }
     }
 
@@ -960,6 +1044,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.lockMaxRatio = v.lockMaxRatio();
         this.reliability = v.reliability();
         this.tankSize = v.tankSize();
+        if (this.fuelLevel > this.tankSize) {
+            this.fuelLevel = Math.max(0.0, this.tankSize); // the pack shrank the tank
+        }
         this.maxLateralG = Math.max(0.1, v.maxLateralG());
         this.overcomingHeights = Math.max(0.1, v.overcomingHeights());
         this.startupTicksTotal = Math.max(0, v.startupTicks());
@@ -1178,7 +1265,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // drift's lateral speed bleed. Tuned a bit stronger than the old flat 8.0 for the m12 (its
     // 0.8g / 2865kg config: ~9.2 vs ~8.4 m/s^2). Docs: new-physics.md §7.
     private double brakeAccel() {
-        return this.brakingEfficiencyScaled(massScaled(BRAKE_REF * (this.maxLateralG / REF_GRIP)));
+        return this.brakingEfficiencyScaled(massScaled(BRAKE_REF * (this.gripLimit() / REF_GRIP)));
     }
 
     // Apply the chassis `breaking efficiency` to a coast/brake acceleration. 1.0 = unchanged. This is
@@ -1216,12 +1303,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private double tractionLimitAccel() {
         double gripScale = this.trackPhysics ? TRACK_LONGITUDINAL_GRIP_SCALE : LONGITUDINAL_GRIP_SCALE;
         if (!this.terrainPitchValid) {
-            return this.maxLateralG * GRAVITY * gripScale; // no slope measured yet: assume flat
+            return this.gripLimit() * GRAVITY * gripScale; // no slope measured yet: assume flat
         }
         double clamped = Math.max(-GradePhysics.MAX_GRADE_DEG,
                 Math.min(GradePhysics.MAX_GRADE_DEG, this.terrainPitch));
         double cos = Math.cos(Math.toRadians(clamped));
-        return this.maxLateralG * GRAVITY * gripScale * cos;
+        return this.gripLimit() * GRAVITY * gripScale * cos;
     }
 
     // Whether the tires can pass what is being asked of them, and the drive force they actually deliver.
@@ -1387,12 +1474,15 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         if (!this.isEngineRunning()) {
             return 0.0; // cranking: the starter motor turns the engine, it does not drive the wheels
         }
+        if (this.drivetrainFrozen()) {
+            return 0.0; // transmission / electronics failure: the engine may rev, nothing reaches the wheels
+        }
         if (this.powertrain == null) {
-            return massScaled(this.getAcceleration(this.speed)) * this.trackDriveEfficiency();
+            return massScaled(this.getAcceleration(this.speed)) * this.trackDriveEfficiency() * this.driveThrustFactor();
         }
         double cut = this.shiftTimer > 0 ? Powertrain.SHIFT_TORQUE_SCALE : 1.0;
         return this.powertrain.driveAccel(this.speed, this.gear, this.mass, this.boost)
-                * cut * this.trackDriveEfficiency();
+                * cut * this.trackDriveEfficiency() * this.driveThrustFactor();
     }
 
     // Advance the engine's crank, and start it when a driver arrives. Run once per tick, on BOTH sides.
@@ -1419,17 +1509,121 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.hadDriverLastTick = hasDriver;
     }
 
-    // Whether the engine is RUNNING: a driver is aboard and the crank has finished. Everything the engine
-    // produces is gated on this - torque, rpm, boost, and the loop audio (the `start` one-shot is not, since
-    // it IS the cranking sound). A vehicle with no `startup time` is running the moment a driver sits down.
+    // Whether the engine is RUNNING: a driver is aboard, the crank has finished and there is fuel in the tank.
+    // Everything the engine produces is gated on this - torque, rpm, boost, and the loop audio (the `start`
+    // one-shot is not, since it IS the cranking sound). A vehicle with no `startup time` is running the moment a
+    // driver sits down.
     public boolean isEngineRunning() {
         // A knocked-out engine (see the armour model) produces nothing: the crank cannot complete.
-        return this.hasDriver() && this.startupTicksLeft <= 0 && !this.isEngineDamaged();
+        return this.hasDriver() && this.startupTicksLeft <= 0 && !this.isEngineDamaged() && this.hasFuel();
     }
 
     // Whether the engine is cranking right now (driver aboard, startup time still counting).
     public boolean isEngineCranking() {
         return this.hasDriver() && this.startupTicksLeft > 0;
+    }
+
+    // --- Fuel system ---------------------------------------------------------------------------------
+    // The tank holds `fuelLevel` in the engine's unit: mB for diesel / gasoline, FE for `electric`. The capacity
+    // is `tankSize` (base + attachments). A vehicle with no tank, no consumption or no fuel type simply has no
+    // fuel system and runs forever - which is exactly what every pack authored before this existed gets.
+    //
+    // Consumption: the pack documents it as "linear from 0 at a standstill to `max fuel consumption` at top
+    // speed", so the burn is `maxFuelConsumption * |speed| / maxSpeed` per tick. It is deliberately NOT
+    // throttle-based: the number then depends only on how fast the vehicle is actually travelling, which is what
+    // the data author writes down (and it keeps the tank honest while coasting).
+    //
+    // Refuelling is the studio's job: a gas station bolted to the same studio_base floor fills any vehicle
+    // parked on it (see GasStationBlockEntity.serverTick). Creative drivers never burn fuel.
+
+    // True when this vehicle actually burns fuel: a real tank, an engine that consumes, and a fuel type.
+    public boolean usesFuel() {
+        return this.tankSize > 0.0 && this.maxFuelConsumption > 0.0 && !this.fuel.isEmpty();
+    }
+
+    // The fuel type the engine wants ("gasoline" / "diesel" / "electric"), or "" when it declares none.
+    public String fuelType() {
+        return this.fuel;
+    }
+
+    public double getTankSize() {
+        return Math.max(0.0, this.tankSize);
+    }
+
+    // Current fuel level. The SERVER owns the number; the CLIENT reads the synced copy inside WEAPON_SELECTION
+    // (rounded UP, so both sides agree about exactly when the tank runs dry). Before the first sync the key is
+    // absent and the client assumes "fuelled" - that is what lets the driver's prediction run from tick one.
+    public double getFuelLevel() {
+        if (!this.level().isClientSide) {
+            return this.fuelLevel;
+        }
+        CompoundTag tag = this.entityData.get(WEAPON_SELECTION);
+        return tag.contains("fuel") ? tag.getFloat("fuel") : Double.MAX_VALUE;
+    }
+
+    // How much more the tank can take right now.
+    public double fuelSpace() {
+        return this.usesFuel() ? Math.max(0.0, this.tankSize - this.fuelLevel) : 0.0;
+    }
+
+    // Server-only: pump `amount` into the tank, returning what actually went in (never more than the free space).
+    public double addFuel(double amount) {
+        if (this.level().isClientSide || amount <= 0.0 || !this.usesFuel()) {
+            return 0.0;
+        }
+        double added = Math.min(amount, this.fuelSpace());
+        if (added <= 0.0) {
+            return 0.0;
+        }
+        this.fuelLevel += added;
+        return added;
+    }
+
+    // Can this vehicle be filled from a station holding `kind` ("diesel" / "gasoline" / "electric")?
+    public boolean acceptsFuel(@Nullable String kind) {
+        return this.usesFuel() && kind != null && !kind.isEmpty() && kind.equals(this.fuel);
+    }
+
+    // No fuel means no combustion: the engine cuts (see isEngineRunning). A vehicle without a fuel system always
+    // has fuel.
+    public boolean hasFuel() {
+        return !this.usesFuel() || this.getFuelLevel() > 0.0;
+    }
+
+    // A creative driver never burns fuel (the tank simply stays as it is).
+    private boolean isCreativeDriver() {
+        return this.getControllingPassenger() instanceof Player player && player.getAbilities().instabuild;
+    }
+
+    // Server-only, once per tick AFTER the physics: burn the fuel for the distance covered this tick.
+    private void updateFuel() {
+        if (!this.usesFuel() || this.isCreativeDriver() || !this.isEngineRunning()) {
+            return;
+        }
+        double load = Math.min(1.0, Math.abs(this.speed) / Math.max(1.0, this.maxSpeed));
+        if (load <= 0.0) {
+            return; // standing still burns nothing (the authored model is speed-linear)
+        }
+        double before = this.fuelLevel;
+        this.fuelLevel = Math.max(0.0, this.fuelLevel - this.maxFuelConsumption * load);
+        if (before > 0.0 && this.fuelLevel <= 0.0) {
+            // Ran dry: the engine cuts on the next tick. Tell the driver once, on the action bar.
+            if (this.getControllingPassenger() instanceof ServerPlayer serverPlayer) {
+                serverPlayer.displayClientMessage(Component.translatable("haloomnimotive.vehicle.out_of_fuel"), true);
+            }
+        }
+    }
+
+    // A fresh vehicle comes with a FULL tank; a saved one keeps whatever `readAdditionalSaveData` restored.
+    private void ensureFuel() {
+        if (this.fuelInitialised || this.level().isClientSide) {
+            return;
+        }
+        if (this.getResolvedVehicle() == null) {
+            return; // not resolved yet: try again next tick
+        }
+        this.fuelInitialised = true;
+        this.fuelLevel = Math.max(0.0, this.tankSize);
     }
 
     // Reverse thrust (m/s^2, applied backwards by the caller): the same engine through the reverse
@@ -1439,12 +1633,15 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         if (!this.isEngineRunning()) {
             return 0.0; // cranking: no combustion, so no torque in either direction
         }
+        if (this.drivetrainFrozen()) {
+            return 0.0; // transmission / electronics failure: reverse is gone too, not just forward
+        }
         if (this.powertrain == null) {
             return massScaled(REVERSE_ACCEL);
         }
         double cut = this.shiftTimer > 0 ? Powertrain.SHIFT_TORQUE_SCALE : 1.0;
         return this.powertrain.driveAccelReverse(this.speed, this.mass, this.boost, this.reverseGear)
-                * cut * this.trackDriveEfficiency();
+                * cut * this.trackDriveEfficiency() * this.driveThrustFactor();
     }
 
     // Advance the engine speed the tacho and the turbo see, and step the boost towards its target.
@@ -1955,7 +2152,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     @Override
     protected boolean canAddPassenger(Entity passenger) {
         // Only a vehicle with driving physics can be ridden, by players, and only while a seat is free.
-        return this.hasPhysics() && passenger instanceof Player && this.hasFreeSeat();
+        // A WRECK (see onDestroyed) is sealed: nobody can board it.
+        return this.hasPhysics() && passenger instanceof Player && this.hasFreeSeat() && !this.isWrecked();
     }
 
     @Override
@@ -2098,10 +2296,20 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             }
             // bare placeholder (no configured chassis): fall through to the normal mount behaviour.
         }
+        // Sneak + right-click opens the vehicle GUI (维修 / 存储 / 燃料 / 成员). Sneaking is also what stops
+        // the vanilla mount below, so this can never steal a normal board - and it is checked AFTER the car
+        // key, which keeps its own right-click.
+        if (player.isShiftKeyDown() && !held.is(HaloOmniMotive.CAR_KEY.get()) && this.hasPhysics()
+                && !this.isWrecked()) {
+            if (player instanceof ServerPlayer serverPlayer) {
+                this.openVehicleMenu(serverPlayer);
+            }
+            return InteractionResult.CONSUME;
+        }
         // Mount a free seat (the empty vehicle's first rider becomes the driver at seat 0; further
         // riders take the next available passenger seat). A bare placeholder has no physics, so it is
         // never ridable. Sneaking is blocked (vanilla) - riders exit via the hold-J dismount instead.
-        if (!this.level().isClientSide && this.hasPhysics()
+        if (!this.level().isClientSide && this.hasPhysics() && !this.isWrecked()
                 && this.hasFreeSeat() && !player.isShiftKeyDown()) {
             return player.startRiding(this) ? InteractionResult.CONSUME : InteractionResult.PASS;
         }
@@ -2115,6 +2323,16 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     @Override
     public InteractionResult interactAt(Player player, Vec3 location, InteractionHand hand) {
         return this.interact(player, hand);
+    }
+
+    // Every cargo hold this vehicle carries is dropped where it dies, so contents can never disappear with a
+    // vehicle that is blown up or despawned by a car key. Vehicle chunks unloading are NOT a destruction.
+    @Override
+    public void remove(Entity.RemovalReason reason) {
+        if (!this.level().isClientSide && reason != null && reason.shouldDestroy()) {
+            this.dropStorages();
+        }
+        super.remove(reason);
     }
 
     // The seat a rider is bound to (or the nearest fallback while a fresh binding syncs), or null when
@@ -2901,6 +3119,79 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private record PartDamage(float hp, boolean damaged) {
     }
 
+    // --- Drive integrity (wheels lose grip/steering, tracks lose their side) ------------------------
+    // Derived from the knocked-out ARMOUR UNITS every tick (see updateDriveIntegrity), so a vehicle that has
+    // lost tires still drives - badly. 1.0 = everything intact.
+    //   gripMultiplier    = 1 - lostWheels / totalWheels * 0.75      (all tires gone -> 25% grip)
+    //   steerMultiplier   = 1 - lostSteering / totalSteering * 0.75  (all steering tires gone -> 25%)
+    //   trackLeftFactor   = 1 - lostLeftTreads / totalLeftTreads     (0 = that side cannot drive at all)
+    //   trackRightFactor  = same for the right side
+    private double gripMultiplier = 1.0;
+    private double steerMultiplier = 1.0;
+    private double trackLeftFactor = 1.0;
+    private double trackRightFactor = 1.0;
+
+    // The grip the tires can actually put down: the authored `maximum lateral g` scaled by how many of them
+    // are still turning. Everything that asks "can the contact patch hold this?" goes through here.
+    private double gripLimit() {
+        return this.maxLateralG * this.gripMultiplier;
+    }
+
+    // Fraction of the drive thrust that still reaches the ground. A tracked chassis splits it between
+    // its two sides (a side with no treads makes none); a wheeled chassis loses the same share of its
+    // acceleration as it loses of its grip - a car with two of four tires shot out cannot put the power
+    // down either.
+    private double driveThrustFactor() {
+        return this.trackPhysics
+                ? Math.max(0.0, (this.trackLeftFactor + this.trackRightFactor) * 0.5)
+                : this.gripMultiplier;
+    }
+
+    // Recompute the four factors above from the armour units. Cheap (a handful of boxes), runs on both sides
+    // each tick before the physics so the driver's client predicts exactly what the server simulates.
+    private void updateDriveIntegrity() {
+        int totalWheels = 0, lostWheels = 0, totalSteer = 0, lostSteer = 0;
+        int totalLeft = 0, lostLeft = 0, totalRight = 0, lostRight = 0;
+        ResolvedVehicle v = this.getResolvedVehicle();
+        if (v != null) {
+            for (ResolvedObb obb : v.obbs()) {
+                ObbUnit unit = obb.unit();
+                if (unit == null) {
+                    continue;
+                }
+                boolean down = this.isUnitDown(unit);
+                if (unit.countsForGrip()) {
+                    totalWheels++;
+                    if (down) {
+                        lostWheels++;
+                    }
+                }
+                if (unit.countsForSteering()) {
+                    totalSteer++;
+                    if (down) {
+                        lostSteer++;
+                    }
+                }
+                if (unit.countsForTrackDrive()) {
+                    if (unit.left()) {
+                        totalLeft++;
+                        if (down) {
+                            lostLeft++;
+                        }
+                    } else {
+                        totalRight++;
+                        if (down) {
+                            lostRight++;
+                        }
+                    }
+                }
+            }
+        }
+        this.gripMultiplier = totalWheels == 0 ? 1.0 : 1.0 - (lostWheels / (double) totalWheels) * 0.75;
+        this.steerMultiplier = totalSteer == 0 ? 1.0 : 1.0 - (lostSteer / (double) totalSteer) * 0.75;
+        this.trackLeftFactor = totalLeft == 0 ? 1.0 : 1.0 - lostLeft / (double) totalLeft;
+        this.trackRightFactor = totalRight == 0 ? 1.0 : 1.0 - lostRight / (double) totalRight;
+    }
     private static float partMaxHp(PartAppearance part) {
         return (float) Math.max(1.0, part.health());
     }
@@ -2910,18 +3201,122 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return this.partDamage.computeIfAbsent(key, k -> new PartDamage(partMaxHp(part), false));
     }
 
-    // True when this part has already been knocked out once (50% HP, no AV, no function). The server
-    // keeps the structural state locally; every other side reads the synced set of knocked-out parts, so
-    // the renderer can darken exactly those models.
+    // True when this part is fully knocked out. For a part made of ARMOUR UNITS (a wheel set, a track) that
+    // means EVERY unit is down - a tank with two of four road wheels dead still "has" its wheels. The server
+    // keeps the structural state locally; every other side reads the synced per-part unit states, so the
+    // renderer can darken exactly the parts that are gone.
     public boolean isPartDamaged(@Nullable String key) {
         if (key == null) {
             return false;
+        }
+        List<ObbUnit> units = this.unitsOf(key);
+        if (!units.isEmpty()) {
+            for (ObbUnit unit : units) {
+                if (!this.isUnitDown(unit)) {
+                    return false;
+                }
+            }
+            return true;
         }
         PartDamage state = this.partDamage.get(key);
         if (state != null) {
             return state.damaged();
         }
-        return this.entityData.get(WEAPON_SELECTION).getCompound("dmg").getBoolean(key);
+        return this.entityData.get(WEAPON_SELECTION).getCompound("dmg").getString(key).contains("1");
+    }
+
+    // The armour units of one part (empty when it is a plain single-pool part).
+    private List<ObbUnit> unitsOf(String key) {
+        ResolvedVehicle v = this.getResolvedVehicle();
+        if (v == null) {
+            return List.of();
+        }
+        List<ObbUnit> out = new ArrayList<>();
+        for (ResolvedObb obb : v.obbs()) {
+            ObbUnit unit = obb.unit();
+            if (unit != null && key.equals(obb.partKey())) {
+                out.add(unit);
+            }
+        }
+        return out;
+    }
+
+    // Is this single unit (a tire, a tread segment) knocked out? Server: the local structural state. Client:
+    // the synced per-part string of unit states, whose character index is the unit's `#n` suffix.
+    public boolean isUnitDown(@Nullable ObbUnit unit) {
+        if (unit == null) {
+            return false;
+        }
+        PartDamage local = this.partDamage.get(unit.key());
+        if (local != null) {
+            return local.damaged();
+        }
+        String states = this.entityData.get(WEAPON_SELECTION).getCompound("dmg")
+                .getString(partKeyOfUnit(unit.key()));
+        int index = unitIndexOf(unit.key());
+        return index >= 0 && index < states.length() && states.charAt(index) == '1';
+    }
+
+    private static String partKeyOfUnit(String unitKey) {
+        int hash = unitKey.lastIndexOf('#');
+        return hash < 0 ? unitKey : unitKey.substring(0, hash);
+    }
+
+    private static int unitIndexOf(String unitKey) {
+        int hash = unitKey.lastIndexOf('#');
+        if (hash < 0 || hash + 1 >= unitKey.length()) {
+            return -1;
+        }
+        try {
+            return Integer.parseInt(unitKey.substring(hash + 1));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    // Is the ARMOUR UNIT nearest to this chassis bone knocked out? Wheels are drawn PER BONE, so the render
+    // layer passes the bone's vehicle-local pivot and this answers "does the tire at this position still
+    // exist". Matching by POSITION rather than by bone name makes it work for both shapes of unit data:
+    //   - a tire per bone (one box anchored on each wheel bone) matches its own bone exactly;
+    //   - a tracked chassis, whose segment boxes are spread along a side, gives every road wheel the
+    //     segment it sits in, so one segment dying darkens that piece of track instead of the whole side.
+    public boolean isUnitAtDown(@Nullable String partKey, Vec3 boneLocal) {
+        if (partKey == null || boneLocal == null) {
+            return false;
+        }
+        ResolvedVehicle v = this.getResolvedVehicle();
+        if (v == null) {
+            return false;
+        }
+        ObbUnit nearest = null;
+        double nearestDist = Double.MAX_VALUE;
+        for (ResolvedObb obb : v.obbs()) {
+            ObbUnit unit = obb.unit();
+            if (unit == null || !partKey.equals(obb.partKey())) {
+                continue;
+            }
+            double d = obb.center().distanceToSqr(boneLocal);
+            if (d < nearestDist) {
+                nearestDist = d;
+                nearest = unit;
+            }
+        }
+        return nearest != null && this.isUnitDown(nearest);
+    }
+
+    // How many of a part's units are down (server: local state; client: the synced string).
+    public int lostUnitCount(String key) {
+        List<ObbUnit> units = this.unitsOf(key);
+        if (units.isEmpty()) {
+            return this.isPartDamaged(key) ? 1 : 0;
+        }
+        int lost = 0;
+        for (ObbUnit unit : units) {
+            if (this.isUnitDown(unit)) {
+                lost++;
+            }
+        }
+        return lost;
     }
 
     // Current HP of a part, for callers that want to show progress (0 when it has broken off).
@@ -2932,6 +3327,785 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
         PartAppearance part = key == null ? null : this.getEquippedParts().get(key);
         return part == null ? 0.0f : partMaxHp(part);
+    }
+
+    // --- Vehicle GUI: per-part cargo, repair, and the panel the screen draws -------------------------
+    // The chassis is addressable as a "part" by the vehicle GUI - it owns a cargo hold (`storage` on the
+    // chassis) and the hull's own HP. The key is deliberately not a valid attachment tag, so it can never
+    // collide with a real part slot.
+    public static final String CHASSIS_KEY = "$chassis";
+
+    private static final int REPAIR_COOLDOWN_TICKS = 20 * 60; // 60 s, PER PART (see partRepairReadyAt)
+    private static final float REPAIR_FRACTION = 0.2f;        // +20% of max HP per repair
+    private static final float REPAIR_THRESHOLD = 0.5f;       // a worn part is repairable below 50% HP
+
+    // part key -> absolute game time from which THAT part may be repaired again. Absolute rather than a
+    // countdown, so the screen can interpolate the remaining seconds smoothly from the value the server sent.
+    // Cooldowns are PER PART: fixing the engine never locks the turret.
+    private final Map<String, Long> partRepairReadyAt = new HashMap<>();
+
+    // part key -> cargo hold (see PartStorage). Holds are created lazily: a hold's SIZE comes from the pack
+    // data, which may not be resolved yet right after a load, so saved contents wait in
+    // `pendingStorageTag` until the hold is first touched.
+    private final Map<String, PartStorage> partStorages = new HashMap<>();
+    @Nullable
+    private CompoundTag pendingStorageTag;
+
+    // The `storage` value of one part ("" = none), read from the resolved pack data.
+    public String storageKind(@Nullable String key) {
+        ResolvedVehicle v = this.getResolvedVehicle();
+        if (v == null || key == null) {
+            return "";
+        }
+        if (CHASSIS_KEY.equals(key)) {
+            return v.base().storage();
+        }
+        PartAppearance part = v.equippedParts().get(key);
+        return part == null ? "" : part.storage();
+    }
+
+    // Slot count of one part's cargo hold (0 = it has none).
+    public int storageSlots(@Nullable String key) {
+        return PackManager.storageSlots(this.storageKind(key));
+    }
+
+    // Server-only: the cargo hold of one part (or of the chassis), created on first use.
+    @Nullable
+    public PartStorage storage(@Nullable String key) {
+        if (key == null) {
+            return null;
+        }
+        int slots = this.storageSlots(key);
+        if (slots <= 0) {
+            return null;
+        }
+        PartStorage existing = this.partStorages.get(key);
+        if (existing != null && (existing.getContainerSize() == slots || !existing.isEmpty())) {
+            // A hold that already carries something is never thrown away just because a pack edited the
+            // part's `storage` size - the player's items win over the new number.
+            return existing;
+        }
+        PartStorage created = new PartStorage(this, key, slots);
+        if (this.pendingStorageTag != null && this.pendingStorageTag.contains(key, Tag.TAG_COMPOUND)) {
+            created.load(this.pendingStorageTag.getCompound(key), this.registryAccess());
+        }
+        this.partStorages.put(key, created);
+        return created;
+    }
+
+    // How many slots of one hold are occupied (the GUI shows it, so an empty hold is not a surprise).
+    private int storageUsed(@Nullable String key) {
+        PartStorage hold = this.storage(key);
+        if (hold == null) {
+            return 0;
+        }
+        int used = 0;
+        for (int i = 0; i < hold.getContainerSize(); i++) {
+            if (!hold.getItem(i).isEmpty()) {
+                used++;
+            }
+        }
+        return used;
+    }
+
+    // Open one cargo hold of this vehicle as the matching VANILLA container: mini (9) uses the dispenser
+    // screen, medium (27) the chest, large (54) the large chest. The hold itself lives on this entity, so
+    // the vanilla menu only borrows it (see PartStorage.stillValid).
+    public void openPartStorage(ServerPlayer player, @Nullable String key) {
+        PartStorage hold = this.storage(key);
+        if (hold == null) {
+            return;
+        }
+        Component title = Component.translatableWithFallback(this.storageTitleKey(key), this.storageTitleFallback(key));
+        int slots = hold.getContainerSize();
+        if (slots <= 9) {
+            player.openMenu(new SimpleMenuProvider((id, inv, p) -> new DispenserMenu(id, inv, hold), title));
+        } else if (slots <= 27) {
+            player.openMenu(new SimpleMenuProvider((id, inv, p) -> ChestMenu.threeRows(id, inv, hold), title));
+        } else {
+            player.openMenu(new SimpleMenuProvider((id, inv, p) -> ChestMenu.sixRows(id, inv, hold), title));
+        }
+    }
+
+    private String storageTitleKey(@Nullable String key) {
+        if (CHASSIS_KEY.equals(key)) {
+            ResolvedVehicle v = this.getResolvedVehicle();
+            return "haloomnimotive.base." + (v == null ? "" : v.base().id());
+        }
+        return "haloomnimotive.tag." + key;
+    }
+
+    private String storageTitleFallback(@Nullable String key) {
+        if (CHASSIS_KEY.equals(key)) {
+            ResolvedVehicle v = this.getResolvedVehicle();
+            return v == null ? CHASSIS_KEY : v.base().id();
+        }
+        return key == null ? "" : key;
+    }
+
+    // Open the vehicle GUI (see VehicleMenu / VehicleScreen) and push the first panel to it. The entity id
+    // has to be written into the open-screen buffer: VehicleMenu's client-side factory reads it back.
+    public void openVehicleMenu(ServerPlayer player) {
+        SimpleMenuProvider provider = new SimpleMenuProvider(
+                (id, inv, p) -> new VehicleMenu(id, inv, this.getId()),
+                Component.translatable("haloomnimotive.vehicle.title"));
+        player.openMenu(provider, buffer -> buffer.writeVarInt(this.getId()));
+        this.ensureFaultCode(player);
+        this.sendVehicleInfo(player);
+    }
+
+    public void sendVehicleInfo(ServerPlayer player) {
+        PacketDistributor.sendToPlayer(player, this.buildVehicleInfo());
+    }
+
+    // A panel refresh (on open and every two seconds): re-send the panel, and arm the fault-repair code if
+    // something is broken and no code is running. This is what makes the arrows show up by default - without
+    // a click - and what re-arms them for the NEXT fault after one is fixed.
+    public void requestPanel(ServerPlayer player) {
+        this.ensureFaultCode(player);
+        this.sendVehicleInfo(player);
+    }
+
+    // Absolute game time from which `key` may be repaired again (0 = ready now).
+    public long partRepairReadyAt(@Nullable String key) {
+        return key == null ? 0L : this.partRepairReadyAt.getOrDefault(key, 0L);
+    }
+
+    public boolean partRepairReady(@Nullable String key) {
+        return key != null && this.level().getGameTime() >= this.partRepairReadyAt(key);
+    }
+
+    private void startPartRepairCooldown(String key) {
+        this.partRepairReadyAt.put(key, this.level().getGameTime() + REPAIR_COOLDOWN_TICKS);
+    }
+
+    // Whether this part is in a repairable state right now, IGNORING its cooldown: a knocked-out part and a
+    // part with a downed armour unit are repairable whatever their HP says, while a plain part has to be
+    // under 50% of its maximum.
+    public boolean canRepair(@Nullable String key) {
+        if (key == null || this.getResolvedVehicle() == null) {
+            return false;
+        }
+        if (CHASSIS_KEY.equals(key)) {
+            return this.health < this.maxHealth * REPAIR_THRESHOLD;
+        }
+        PartAppearance part = this.getEquippedParts().get(key);
+        if (part == null) {
+            return false;
+        }
+        List<ObbUnit> units = this.unitsOf(key);
+        if (!units.isEmpty()) {
+            // Armour units (tires / treads) have no shared HP pool: the part is repairable as soon as ONE of
+            // them is down, and the repair puts them all back at once.
+            for (ObbUnit unit : units) {
+                if (this.isUnitDown(unit)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        PartDamage state = this.partDamage.get(key);
+        return state != null && (state.damaged() || state.hp() < partMaxHp(part) * REPAIR_THRESHOLD);
+    }
+
+    // Server-only: one repair, on one part.
+    //   - a part made of ARMOUR UNITS (tires / tread segments) has no shared HP pool, so a repair puts every
+    //     knocked-out unit of that part back in service at once;
+    //   - a KNOCKED-OUT part comes back to service at 20% HP (the 50% threshold does NOT apply to it - it is
+    //     already dead steel);
+    //   - a merely WORN part (below 50% HP) gains 20% of its max HP, capped;
+    //   - the chassis hull follows the worn rule on the vehicle's own HP, paying off the PERMANENT damage
+    //     before the banked collision damage (see repairChassis, which is what keeps the auto-heal alive).
+    // A successful repair starts THAT PART's 60 s cooldown only. Returns true only on success.
+    public boolean tryRepair(@Nullable String key) {
+        if (this.level().isClientSide || key == null || !this.partRepairReady(key) || !this.canRepair(key)) {
+            return false;
+        }
+        boolean repaired;
+        if (CHASSIS_KEY.equals(key)) {
+            this.repairChassis(this.maxHealth * REPAIR_FRACTION);
+            repaired = true;
+        } else {
+            PartAppearance part = this.getEquippedParts().get(key);
+            if (part == null) {
+                return false;
+            }
+            List<ObbUnit> units = this.unitsOf(key);
+            if (!units.isEmpty()) {
+                repaired = false;
+                for (ObbUnit unit : units) {
+                    if (this.partDamage.remove(unit.key()) != null) {
+                        repaired = true;
+                    }
+                }
+            } else {
+                PartDamage state = this.partDamageState(key, part);
+                float max = partMaxHp(part);
+                if (state.damaged()) {
+                    this.partDamage.put(key, new PartDamage(Math.max(1.0f, max * REPAIR_FRACTION), false));
+                    repaired = true;
+                } else if (state.hp() < max * REPAIR_THRESHOLD) {
+                    this.partDamage.put(key, new PartDamage(Math.min(max, state.hp() + max * REPAIR_FRACTION), false));
+                    repaired = true;
+                } else {
+                    repaired = false;
+                }
+            }
+        }
+        if (!repaired) {
+            return false;
+        }
+        this.startPartRepairCooldown(key);
+        return true;
+    }
+
+    // --- Repair direction code ("stratagem") ---------------------------------------------------------
+    // A repair is not a button press any more: clicking a repairable part starts a direction code of ONE
+    // group (5..7 arrows) - the same code clears one malfunction from the vehicle GUI. A single wrong arrow
+    // reshuffles it and sends the player back to the start. All of it is server-authoritative: the client only
+    // reports each key press, so a modified client cannot skip the code and repair for free.
+    private static final int REPAIR_CODE_GROUPS = 1;
+    private static final int REPAIR_CODE_MIN = 5;
+    private static final int REPAIR_CODE_MAX = 7;
+    private static final String[] REPAIR_CODE_DIRECTIONS = {"up", "down", "left", "right"};
+
+    @Nullable
+    private String repairCodeKey;      // part being repaired; null = no code running
+    @Nullable
+    private UUID repairCodePlayer;     // who started it - only that player's input counts
+    private List<List<String>> repairCodeGroups = List.of();
+    private int repairCodeGroup;
+    private int repairCodeStep;
+    // Goes up on every roll / reshuffle, so the screen can tell "you made progress" from "you got one wrong,
+    // everything was reshuffled, start over".
+    private int repairCodeNonce;
+
+    @Nullable
+    public String repairCodeKey() {
+        return this.repairCodeKey;
+    }
+
+    // Server-only: start (or restart) the code for one part.
+    public void startRepairCode(ServerPlayer player, @Nullable String key) {
+        if (this.level().isClientSide || key == null) {
+            return;
+        }
+        if (FAULT_KEY.equals(key)) {
+            // A fault code has no cooldown at all; it is only refused when nothing is broken (or one is
+            // already running, which would throw away the player's progress).
+            if (this.faultMask != 0 && !this.isWrecked() && this.repairCodeKey == null) {
+                this.beginFaultCode(player);
+            }
+            this.sendVehicleInfo(player);
+            return;
+        }
+        if (this.isWrecked() || !this.canRepair(key) || !this.partRepairReady(key)) {
+            this.sendVehicleInfo(player);
+            return;
+        }
+        this.repairCodeKey = key;
+        this.repairCodePlayer = player.getUUID();
+        this.repairCodeGroup = 0;
+        this.repairCodeStep = 0;
+        this.repairCodeNonce++;
+        this.rollRepairCode();
+        this.sendVehicleInfo(player);
+    }
+
+    // Server-only: one direction key. Wrong = reshuffle and start over; right = advance, and completing the
+    // (single) group is what actually repairs the part (and starts ITS cooldown).
+    public void stepRepairCode(ServerPlayer player, String direction) {
+        if (this.level().isClientSide) {
+            return;
+        }
+        if (this.repairCodeKey == null || this.repairCodePlayer == null
+                || !this.repairCodePlayer.equals(player.getUUID())) {
+            this.sendVehicleInfo(player);
+            return;
+        }
+        String key = this.repairCodeKey;
+        List<String> group = this.repairCodeGroup < this.repairCodeGroups.size()
+                ? this.repairCodeGroups.get(this.repairCodeGroup) : List.of();
+        boolean wrong = this.repairCodeStep >= group.size()
+                || !group.get(this.repairCodeStep).equals(direction);
+        if (wrong) {
+            this.repairCodeGroup = 0;
+            this.repairCodeStep = 0;
+            this.repairCodeNonce++;
+            this.rollRepairCode();
+            this.sendVehicleInfo(player);
+            return;
+        }
+        this.repairCodeStep++;
+        if (this.repairCodeStep >= group.size()) {
+            this.repairCodeGroup++;
+            this.repairCodeStep = 0;
+            if (this.repairCodeGroup >= this.repairCodeGroups.size()) {
+                // Code complete: THIS is the repair.
+                if (FAULT_KEY.equals(key)) {
+                    this.completeFaultCode(player);
+                } else {
+                    this.tryRepair(key);
+                    this.clearRepairCode();
+                }
+                this.sendVehicleInfo(player);
+                return;
+            }
+        }
+        this.sendVehicleInfo(player);
+    }
+
+    // Drop the running code (the GUI closed, the vehicle died, ...).
+    public void cancelRepairCode() {
+        if (this.repairCodeKey != null) {
+            this.clearRepairCode();
+        }
+    }
+
+    private void clearRepairCode() {
+        this.repairCodeKey = null;
+        this.repairCodePlayer = null;
+        this.repairCodeGroups = List.of();
+        this.repairCodeGroup = 0;
+        this.repairCodeStep = 0;
+    }
+
+    private void rollRepairCode() {
+        List<List<String>> groups = new ArrayList<>(REPAIR_CODE_GROUPS);
+        for (int g = 0; g < REPAIR_CODE_GROUPS; g++) {
+            int length = REPAIR_CODE_MIN + this.random.nextInt(REPAIR_CODE_MAX - REPAIR_CODE_MIN + 1);
+            List<String> arrows = new ArrayList<>(length);
+            for (int i = 0; i < length; i++) {
+                arrows.add(REPAIR_CODE_DIRECTIONS[this.random.nextInt(REPAIR_CODE_DIRECTIONS.length)]);
+            }
+            groups.add(List.copyOf(arrows));
+        }
+        this.repairCodeGroups = List.copyOf(groups);
+    }
+
+    // --- Random malfunctions ("faults") --------------------------------------------------------------
+    // A hard enough hit on the CORE can break something. The threshold is `reliability` x the health the hull
+    // had BEFORE that hit (not its maximum), so a more reliable vehicle needs a bigger hit and a hull that is
+    // already half gone breaks twice as easily. The failure is drawn at random from the ones that are not
+    // already present, and all four can be present at once. They never wear off on their own: only the vehicle
+    // GUI's direction code repairs them, ONE per completed code, in the order below (fire first) - and that
+    // code has no cooldown, unlike a part's.
+    public enum Malfunction {
+        // Burning: the crew takes 1 HP/s, the hull 1% of its maximum per second, and NOTHING puts it out
+        // (see updateFaults / clearFire).
+        FIRE("fire"),
+        // Gasoline / diesel only: the tank drains fast and the next hit sets the vehicle alight. An electric
+        // drivetrain has no fuel line, so it catches fire instead (see rollFault).
+        FUEL_LEAK("fuel_leak"),
+        // The traverse drive is dead: no turret can be aimed, and an ELECTRIC vehicle cannot move either.
+        ELECTRONICS("electronics"),
+        // No thrust at all: the vehicle can only coast (and brake).
+        DRIVETRAIN("drivetrain");
+
+        private final String id;
+
+        Malfunction(String id) {
+            this.id = id;
+        }
+
+        // Localization suffix and payload/GUI id: haloomnimotive.fault.<id>. The HUD and the repair page show
+        // this as TEXT only (no icons).
+        public String id() {
+            return this.id;
+        }
+
+        public int bit() {
+            return 1 << this.ordinal();
+        }
+    }
+
+    // The mask rides in WEAPON_SELECTION (no new SynchedEntityData accessor may be defined) - one bit per
+    // Malfunction.ordinal(), so both sides agree on the bits without a per-fault key.
+    private static final String MALFUNCTION_KEY = "malf";
+    // Repair-code key that means "repair one FAULT" instead of a part. Not a slot tag, so nothing in the parts
+    // map can ever collide with it.
+    public static final String FAULT_KEY = "$fault";
+    private static final float FIRE_HULL_DAMAGE = 0.01f; // fraction of max HP lost per second
+    private static final float FIRE_CREW_DAMAGE = 1.0f;  // HP per second, each rider
+    private static final double LEAK_FRACTION = 0.01;    // fraction of the tank lost per second
+    // Fire ticks re-applied every tick. Deliberately NOT a multiple of 20: the vanilla fire tick only applies
+    // its own `onFire` damage when `remainingFireTicks % 20 == 0`, so holding the value at 101 shows the
+    // flames without double-burning the hull on top of FIRE_HULL_DAMAGE.
+    private static final int FIRE_TICKS_KEEP = 101;
+
+    private int faultMask;
+    private int faultBurnTicks;
+    private int faultLeakTicks;
+
+    // Server: the field. Client: the synced copy (absent = no faults).
+    public int malfunctionMask() {
+        if (this.level() != null && !this.level().isClientSide) {
+            return this.faultMask;
+        }
+        return this.entityData.get(WEAPON_SELECTION).getInt(MALFUNCTION_KEY);
+    }
+
+    public boolean hasFault(Malfunction fault) {
+        return fault != null && (this.malfunctionMask() & fault.bit()) != 0;
+    }
+
+    private static int allFaultBits() {
+        int bits = 0;
+        for (Malfunction fault : Malfunction.values()) {
+            bits |= fault.bit();
+        }
+        return bits;
+    }
+
+    // The fault the next completed repair code fixes: the first one present, in declaration order.
+    @Nullable
+    public Malfunction highestFault() {
+        for (Malfunction fault : Malfunction.values()) {
+            if (this.hasFault(fault)) {
+                return fault;
+            }
+        }
+        return null;
+    }
+
+    // Server-only: add one failure (no-op when it is already there).
+    public void addFault(Malfunction fault) {
+        if (this.level().isClientSide || fault == null || this.hasFault(fault)) {
+            return;
+        }
+        this.faultMask |= fault.bit();
+        if (fault == Malfunction.FIRE) {
+            this.setRemainingFireTicks(FIRE_TICKS_KEEP);
+        }
+        HaloOmniMotive.LOGGER.info("Vehicle '{}' ({}): malfunction '{}'",
+                this.getId(), this.entityData.get(VEHICLE), fault.id());
+    }
+
+    private void clearFault(@Nullable Malfunction fault) {
+        if (fault == null || (this.faultMask & fault.bit()) == 0) {
+            return;
+        }
+        this.faultMask &= ~fault.bit();
+        if (fault == Malfunction.FIRE) {
+            this.faultBurnTicks = 0;
+            this.setRemainingFireTicks(0);
+        }
+        if (fault == Malfunction.FUEL_LEAK) {
+            this.faultLeakTicks = 0;
+        }
+        HaloOmniMotive.LOGGER.info("Vehicle '{}' ({}): malfunction '{}' repaired",
+                this.getId(), this.entityData.get(VEHICLE), fault.id());
+    }
+
+    private void clearFaults() {
+        this.faultMask = 0;
+        this.faultBurnTicks = 0;
+        this.faultLeakTicks = 0;
+        this.setRemainingFireTicks(0);
+    }
+
+    // A burning hull cannot be extinguished. `Entity` douses fire from a dozen places (water, rain, powder
+    // snow, a fluid that can extinguish, `clearFire`), and every one of them goes through this setter - so
+    // this is the ONE place that has to refuse, rather than a per-cause chase. The value is pinned at
+    // FIRE_TICKS_KEEP, which also means the burn never counts DOWN, so vanilla's own
+    // `remainingFireTicks % 20 == 0` damage never fires on top of ours (see updateFaults).
+    @Override
+    public void setRemainingFireTicks(int ticks) {
+        super.setRemainingFireTicks(this.hasFault(Malfunction.FIRE) ? FIRE_TICKS_KEEP : ticks);
+    }
+
+    // Damage in ONE hit that starts breaking things: `reliability` x the health the hull had BEFORE that hit
+    // (not its maximum). A half-wrecked vehicle therefore breaks on half the hit, which is what makes a
+    // drawn-out fight escalate instead of only the first big shell mattering. Reliability is clamped to [0, 1],
+    // so an unreliable build cannot need a NEGATIVE hit (it fails on any damage instead).
+    private double faultThreshold(float healthBefore) {
+        return Math.max(0.0f, healthBefore) * Mth.clamp(this.reliability, 0.0, 1.0);
+    }
+
+    // Server-only: every hit on the CORE lands here - attacks (hurt -> hurtCore) as well as the crash and
+    // fall damage that reaches HP without going through hurt() (damageRecoverably). `healthBefore` is the HP
+    // from just before this hit was applied: both thresholds are fractions of THAT, not of maxHealth.
+    private void onCoreDamage(float amount, float healthBefore) {
+        if (this.level().isClientSide || amount <= 0.0f || this.isRemoved() || this.isWrecked()) {
+            return;
+        }
+        double threshold = this.faultThreshold(healthBefore);
+        if (this.hasFault(Malfunction.FUEL_LEAK) && amount >= threshold * 0.25) {
+            // A leaking tank that takes another hit goes up. (An electric vehicle never has a leak: it
+            // catches fire the moment this fault would have been drawn - see rollFault.)
+            this.addFault(Malfunction.FIRE);
+            return;
+        }
+        if (amount >= threshold) {
+            this.rollFault();
+        }
+    }
+
+    // Server-only: draw ONE failure at random from those that can still happen.
+    private void rollFault() {
+        List<Malfunction> pool = new ArrayList<>();
+        for (Malfunction fault : Malfunction.values()) {
+            if (!this.hasFault(fault)) {
+                pool.add(fault);
+            }
+        }
+        // No tank of liquid fuel = no fuel line to leak: an electric (or fuelless) vehicle simply cannot get
+        // this fault. For an electric one FIRE is already in the pool, which IS the substitution.
+        if (!this.usesFuel() || "electric".equals(this.fuel)) {
+            pool.remove(Malfunction.FUEL_LEAK);
+        }
+        if (pool.isEmpty()) {
+            return;
+        }
+        this.addFault(pool.get(this.random.nextInt(pool.size())));
+    }
+
+    // Server-only, once per tick: what the failures DO while they are there.
+    private void updateFaults() {
+        if (this.level().isClientSide) {
+            return;
+        }
+        if (this.isWrecked()) {
+            // A wreck has its own burn-down (updateWreckBurn); the fault list dies with the hull.
+            if (this.faultMask != 0) {
+                this.clearFaults();
+            }
+            return;
+        }
+        if (this.hasFault(Malfunction.FIRE)) {
+            this.faultBurnTicks++;
+            if ((this.faultBurnTicks & 1) == 0) {
+                this.spawnFireParticles();
+            }
+            if (this.faultBurnTicks >= 20) {
+                this.faultBurnTicks = 0;
+                this.burnTick();
+            }
+        } else {
+            this.faultBurnTicks = 0;
+        }
+        if (this.hasFault(Malfunction.FUEL_LEAK)) {
+            if (++this.faultLeakTicks >= 20) {
+                this.faultLeakTicks = 0;
+                // The tank drains whether or not anyone is aboard: a hole does not wait for a driver.
+                this.fuelLevel = Math.max(0.0, this.fuelLevel - this.tankSize * LEAK_FRACTION);
+            }
+        } else {
+            this.faultLeakTicks = 0;
+        }
+    }
+
+    // One second of burning: the crew first (so a hull that gives out this tick still burned them), then the
+    // hull. Fire damage is PERMANENT (it does not enter repairPool), so a burnt vehicle stays burnt.
+    private void burnTick() {
+        List<LivingEntity> crew = new ArrayList<>();
+        for (Entity rider : this.getPassengers()) {
+            if (rider instanceof LivingEntity living && living.isAlive()) {
+                crew.add(living);
+            }
+        }
+        for (LivingEntity member : crew) {
+            member.hurt(this.damageSources().onFire(), FIRE_CREW_DAMAGE);
+        }
+        if (this.isRemoved()) {
+            return;
+        }
+        this.setHealth(this.health - this.maxHealth * FIRE_HULL_DAMAGE);
+    }
+
+    private void spawnFireParticles() {
+        if (!(this.level() instanceof ServerLevel level)) {
+            return;
+        }
+        double spread = Math.max(0.5, this.getBbWidth() * 0.45);
+        double x = this.getX();
+        double z = this.getZ();
+        double y = this.getY(0.6) + 0.15;
+        level.sendParticles(ParticleTypes.FLAME, x, y, z, 3, spread, 0.3, spread, 0.012);
+        level.sendParticles(ParticleTypes.LARGE_SMOKE, x, y + 0.35, z, 1, spread * 0.8, 0.25, spread * 0.8, 0.008);
+    }
+
+    // No thrust: the transmission is broken, or the electronics are and this is an ELECTRIC vehicle (its motor
+    // controller lives in the electronics). Both sides read the same synced mask, so the driver's client cuts
+    // the drive on the same tick the server does.
+    public boolean drivetrainFrozen() {
+        return this.hasFault(Malfunction.DRIVETRAIN)
+                || (this.hasFault(Malfunction.ELECTRONICS) && "electric".equals(this.fuel));
+    }
+
+    // Server-only: start the fault-repair code for `player` if a fault is waiting and no code runs yet.
+    // Called when the GUI opens AND on every panel refresh, which is what makes the arrows appear by default.
+    public void ensureFaultCode(ServerPlayer player) {
+        if (this.level().isClientSide || this.repairCodeKey != null || this.faultMask == 0 || this.isWrecked()) {
+            return;
+        }
+        this.beginFaultCode(player);
+    }
+
+    private void beginFaultCode(ServerPlayer player) {
+        this.repairCodeKey = FAULT_KEY;
+        this.repairCodePlayer = player.getUUID();
+        this.repairCodeGroup = 0;
+        this.repairCodeStep = 0;
+        this.repairCodeNonce++;
+        this.rollRepairCode();
+    }
+
+    // One completed fault code: repair the highest-priority fault, and either arm the next code straight away
+    // (no cooldown, no GUI reopen) or drop the code when nothing is left.
+    private void completeFaultCode(ServerPlayer player) {
+        this.clearFault(this.highestFault());
+        if (this.faultMask != 0) {
+            // Same player, fresh groups. The NONCE is deliberately not bumped: the screen uses a nonce change
+            // to flash "you got one wrong", and this is progress, not a mistake.
+            this.repairCodeKey = FAULT_KEY;
+            this.repairCodePlayer = player.getUUID();
+            this.repairCodeGroup = 0;
+            this.repairCodeStep = 0;
+            this.rollRepairCode();
+        } else {
+            this.clearRepairCode();
+        }
+    }
+
+    // Give the HULL `amount` HP back, the way a manual repair does it.
+    //
+    // The manual repair pays off the PERMANENT damage (bullets, blasts, melee) FIRST and only eats into the
+    // banked COLLISION damage (repairPool) with whatever is left over. That ordering matters: collision damage
+    // heals back on its own (updateRepair), so a repair that simply wiped the whole pool - which is what this
+    // used to do - left the hull permanently stuck below max with nothing left to regenerate. That was the
+    // "repaired vehicle never auto-heals again" bug.
+    private void repairChassis(float amount) {
+        float missing = Math.max(0.0f, this.maxHealth - this.health);
+        if (missing <= 0.0f || amount <= 0.0f) {
+            return;
+        }
+        float healed = Math.min(amount, missing);
+        float permanent = Math.max(0.0f, missing - this.repairPool);
+        float fromPool = Math.max(0.0f, healed - permanent);
+        this.repairPool = Math.max(0.0f, this.repairPool - fromPool);
+        this.setHealth(this.health + healed);
+    }
+
+    // It cooked off: the blast consumed the cargo. Clearing WITHOUT dropping is the whole point - a WRECK
+    // spills its holds (see onDestroyed), an exploding vehicle takes them with it.
+    private void discardStorages() {
+        this.partStorages.clear();
+        this.pendingStorageTag = null;
+    }
+
+    // Drop every cargo hold where the vehicle dies (see remove): a hold's contents must never vanish with it.
+    private void dropStorages() {
+        if (this.level().isClientSide) {
+            return;
+        }
+        List<ItemStack> drops = new ArrayList<>();
+        for (PartStorage hold : this.partStorages.values()) {
+            drops.addAll(hold.removeAllItems());
+        }
+        // Holds that were never touched still have their saved contents in the pending tag: materialise them
+        // just to empty them, so nothing is lost by a vehicle that is destroyed before its GUI is opened.
+        if (this.pendingStorageTag != null) {
+            for (String key : this.pendingStorageTag.getAllKeys()) {
+                int slots = this.storageSlots(key);
+                if (slots <= 0 || this.partStorages.containsKey(key)) {
+                    continue;
+                }
+                SimpleContainer temp = new SimpleContainer(slots);
+                temp.fromTag(this.pendingStorageTag.getCompound(key).getList("items", Tag.TAG_COMPOUND),
+                        this.registryAccess());
+                drops.addAll(temp.removeAllItems());
+            }
+            this.pendingStorageTag = null;
+        }
+        this.partStorages.clear();
+        this.dropStacks(drops);
+    }
+
+    private void dropStacks(List<ItemStack> stacks) {
+        for (ItemStack stack : stacks) {
+            if (!stack.isEmpty()) {
+                Containers.dropItemStack(this.level(), this.getX(), this.getY(0.5), this.getZ(), stack);
+            }
+        }
+    }
+
+    // The panel the vehicle GUI draws. Server-only (it reads the unsynced per-part HP and the holds), and
+    // deliberately spec-based: names travel as localization specs and are resolved on the client.
+    public VehicleInfoPayload buildVehicleInfo() {
+        ResolvedVehicle v = this.getResolvedVehicle();
+        List<VehicleInfoPayload.Part> parts = new ArrayList<>();
+        List<VehicleInfoPayload.StorageRow> storages = new ArrayList<>();
+        if (v != null) {
+            BaseVehicleData base = v.base();
+            String chassisLabel = "chassis|" + base.id();
+            String chassisIcon = base.icon() == null ? "" : base.icon().toString();
+            parts.add(new VehicleInfoPayload.Part(CHASSIS_KEY, chassisLabel, chassisIcon,
+                    this.health, this.maxHealth, false, 0, 0, this.partRepairReadyAt(CHASSIS_KEY)));
+            int chassisSlots = PackManager.storageSlots(base.storage());
+            if (chassisSlots > 0) {
+                storages.add(new VehicleInfoPayload.StorageRow(CHASSIS_KEY, chassisLabel, chassisIcon,
+                        base.storage(), chassisSlots, this.storageUsed(CHASSIS_KEY)));
+            }
+            for (Map.Entry<String, PartAppearance> e : v.equippedParts().entrySet()) {
+                String key = e.getKey();
+                PartAppearance part = e.getValue();
+                String label = "part|" + key + "|" + part.id();
+                String icon = part.icon() == null ? "" : part.icon().toString();
+                float max = partMaxHp(part);
+                List<ObbUnit> units = this.unitsOf(key);
+                if (!units.isEmpty()) {
+                    int alive = 0;
+                    for (ObbUnit unit : units) {
+                        if (!this.isUnitDown(unit)) {
+                            alive++;
+                        }
+                    }
+                    parts.add(new VehicleInfoPayload.Part(key, label, icon, max * alive / units.size(), max,
+                            alive == 0, units.size(), alive, this.partRepairReadyAt(key)));
+                } else {
+                    PartDamage state = this.partDamage.get(key);
+                    parts.add(new VehicleInfoPayload.Part(key, label, icon,
+                            state == null ? max : state.hp(), max,
+                            state != null && state.damaged(), 0, 0, this.partRepairReadyAt(key)));
+                }
+                int slots = PackManager.storageSlots(part.storage());
+                if (slots > 0) {
+                    storages.add(new VehicleInfoPayload.StorageRow(key, label, icon, part.storage(), slots,
+                            this.storageUsed(key)));
+                }
+            }
+        }
+        List<VehicleInfoPayload.Crew> crew = new ArrayList<>();
+        for (Entity rider : this.getPassengers()) {
+            if (!(rider instanceof LivingEntity living)) {
+                continue;
+            }
+            SeatDef seat = this.riderSeat(rider);
+            String role = seat == null ? "passenger"
+                    : (seat.driver() ? "driver" : (seat.turretIndex() >= 0 ? "gunner" : "passenger"));
+            crew.add(new VehicleInfoPayload.Crew(living.getStringUUID(), living.getName().getString(),
+                    living.getHealth(), living.getMaxHealth(), role));
+        }
+        // The running repair code, if any: the group's arrows (there is exactly one group now, but the payload
+        // keeps the group index so the wire format did not have to change).
+        VehicleInfoPayload.Code code = null;
+        if (this.repairCodeKey != null) {
+            List<String> arrows = this.repairCodeGroup < this.repairCodeGroups.size()
+                    ? this.repairCodeGroups.get(this.repairCodeGroup)
+                    : List.of();
+            code = new VehicleInfoPayload.Code(true, this.repairCodeKey, this.repairCodeGroup,
+                    REPAIR_CODE_GROUPS, this.repairCodeStep, arrows, this.repairCodeNonce);
+        }
+        return new VehicleInfoPayload(this.getId(), List.copyOf(parts),
+                List.copyOf(storages),
+                v == null ? "" : v.fuel(),
+                (float) (v == null ? 0.0 : v.tankSize()),
+                (float) this.fuelLevel,
+                (float) (v == null ? 0.0 : v.maxFuelConsumption()),
+                List.copyOf(crew),
+                this.faultMask,
+                code);
     }
 
     // Is the engine knocked out? A damaged engine produces nothing (see isEngineRunning).
@@ -3008,14 +4182,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
         double av = this.armorValue(def, face);
         double ap = ArmorMath.ap(damage);
-        // A PART box uses the hard 200/170 penetration curve (the round has to break a plate); the CORE
-        // box - the bare hull, which IS the vehicle - uses 100/70 instead. The angle bands and the
-        // av * 10 cap are the same for both.
-        double penetration = def.partKey() == null
-                ? ArmorMath.corePenetrationMultiplier(ap, av)
-                : ArmorMath.penetrationMultiplier(ap, av);
+        // ONE penetration curve for every box (part or hull): 100% when the round overmatches, 70% at
+        // parity, and the "cannot penetrate" falloff below. Nothing ever exceeds 100% - a hit does its
+        // damage, it never gets a penetration bonus.
+        double penetration = ArmorMath.penetrationMultiplier(ap, av);
         float scaled = (float) (damage * penetration * ArmorMath.angleMultiplier(angle));
-        return this.applyArmorDamage(obbIndex, scaled, source, angle, normal);
+        return this.applyArmorDamage(obbIndex, scaled, av, source, angle, normal);
     }
 
     // Server-only: an EXPLOSION discharging into the vehicle. A blast is not a kinetic penetrator, so it
@@ -3043,12 +4215,17 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         ArmorSet.Face face = this.worldObbs.get(best).localFace(center);
         double av = def == null ? 0.0 : this.armorValue(def, face);
         float scaled = av > 0.0 ? (float) Math.min(amount, av * 10.0) : amount;
-        this.applyArmorDamage(best, scaled, source, 0.0, Vec3.ZERO);
+        this.applyArmorDamage(best, scaled, av, source, 0.0, Vec3.ZERO);
     }
 
     // Armour VALUE of the struck face of `def`: 0 once the part is knocked out (it has lost its plating),
-    // the chassis's own per-face `armor` for the bare hull.
+    // the chassis's own per-face `armor` for the bare hull. A box with its own `av` (a tread segment) uses
+    // that instead of the part's block.
     private double armorValue(ResolvedObb def, ArmorSet.Face face) {
+        ObbUnit unit = def.unit();
+        if (unit != null && unit.hasOwnArmor()) {
+            return this.isUnitDown(unit) ? 0.0 : Math.max(0.0, unit.av());
+        }
         String key = def.partKey();
         ResolvedVehicle v = this.getResolvedVehicle();
         PartAppearance part = key == null || v == null ? null : v.equippedParts().get(key);
@@ -3058,23 +4235,48 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return armor.av(face);
     }
 
-    // The one place damage lands on a box: a PART box spends the part's HP (knocked out at zero, gone at
-    // the second zero, together with its children); the HULL box spends the vehicle's own HP. Anything the
-    // plate could not pass was already trimmed off by the caller - it is deliberately NOT carried over.
-    private ObbImpact applyArmorDamage(int obbIndex, float damage, DamageSource source, double angleDeg,
-            Vec3 normal) {
+    // The one place damage lands on a box. Three kinds of box:
+    //   1. an ARMOUR UNIT (a tire, a tread segment): its own HP, knocked out at zero, and it NEVER breaks
+    //      off - a tank does not shed its road wheels. A knocked-out unit is a hole, so later hits on it
+    //      pass into the hull instead of being swallowed by dead steel;
+    //   2. an ordinary PART box: the part's HP, knocked out at zero, gone at the second zero (with its
+    //      children);
+    //   3. the HULL box: the vehicle's own HP (the core).
+    // Whatever a plate could not pass was already trimmed off by the caller - it is NOT carried over.
+    private ObbImpact applyArmorDamage(int obbIndex, float damage, double faceAv, DamageSource source,
+            double angleDeg, Vec3 normal) {
         ResolvedVehicle v = this.getResolvedVehicle();
         List<ResolvedObb> defs = v == null ? List.of() : v.obbs();
         if (obbIndex < 0 || obbIndex >= defs.size() || damage <= 0.0f) {
             return new ObbImpact(false, Math.max(0.0f, damage), 0.0f, 0.0f, null, false, false, angleDeg, normal);
         }
-        String key = defs.get(obbIndex).partKey();
+        ResolvedObb def = defs.get(obbIndex);
+        String key = def.partKey();
         PartAppearance part = key == null || v == null ? null : v.equippedParts().get(key);
+        ObbUnit unit = def.unit();
         boolean damagedNow = false;
         boolean destroyedNow = false;
         float toPart = 0.0f;
         float toHull = 0.0f;
-        if (part != null) {
+        if (unit != null) {
+            if (this.isUnitDown(unit)) {
+                // Already dead, and a hit on it does NOTHING: damage never travels from a part into the
+                // vehicle body - every part pays for its own hits only.
+                return new ObbImpact(false, 0.0f, 0.0f, 0.0f, key, false, false, angleDeg, normal);
+            }
+            toPart = damage;
+            PartDamage state = this.partDamage.computeIfAbsent(unit.key(),
+                    k -> new PartDamage((float) unit.health(), false));
+            float hp = state.hp() - toPart;
+            if (hp > 0.0f) {
+                this.partDamage.put(unit.key(), new PartDamage(hp, false));
+            } else {
+                this.partDamage.put(unit.key(), new PartDamage(0.0f, true));
+                damagedNow = true;
+                HaloOmniMotive.LOGGER.info("Vehicle '{}' ({}): unit '{}' of part '{}' knocked out",
+                        this.getId(), this.entityData.get(VEHICLE), unit.key(), key);
+            }
+        } else if (part != null) {
             toPart = damage;
             PartDamage state = this.partDamageState(key, part);
             float hp = state.hp() - toPart;
@@ -3094,9 +4296,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 this.destroyPart(key);
             }
         } else {
-            // The bare hull box IS the core: what it takes goes on the vehicle's own HP.
+            // The bare hull box IS the core: what it takes goes on the vehicle's own HP, and only then does
+            // the crew get hurt (see hurtCore / hurtCrew).
             toHull = damage;
-            this.hurt(source, toHull);
+            this.hurtCore(source, toHull, faceAv);
         }
         return new ObbImpact(false, damage, toPart, toHull, key, damagedNow, destroyedNow, angleDeg, normal);
     }
@@ -3124,6 +4327,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         for (String k : removed) {
             parts.remove(k);
             this.partDamage.remove(k);
+            // A part that is blown off takes nothing with it: its cargo spills where the vehicle stands.
+            PartStorage hold = this.partStorages.remove(k);
+            if (hold != null) {
+                this.dropStacks(hold.removeAllItems());
+            }
+            if (this.pendingStorageTag != null) {
+                this.pendingStorageTag.remove(k);
+            }
         }
         this.setParts(parts);
         // Removing parts lowers the aggregated max HP; keep the current HP inside it.
@@ -3209,6 +4420,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             }
 
             TurretAim state = this.turretAims.computeIfAbsent(slot, k -> new TurretAim());
+            // Electronics failure: the traverse drive is dead. The gun stays welded where it was (its yaw is
+            // chassis-relative, so it still turns WITH the hull) instead of following the gunner - see the
+            // restore right after the slew below.
+            boolean jammed = this.hasFault(Malfunction.ELECTRONICS);
+            float jammedYaw = state.yaw;
+            float jammedPitch = state.pitch;
             // A stabilised sight holds its WORLD yaw while the hull turns. `state.yaw` is chassis-relative,
             // so cancel the hull's yaw delta FIRST (instantly, not at yawspeed). EXCEPTION: when the hull
             // rotates in the SAME direction as the remaining world target error, do NOT cancel - the hull's
@@ -3268,6 +4485,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 state.yaw = Mth.clamp(state.yaw, (float) traverse.effectiveYawMin(), (float) traverse.effectiveYawMax());
                 state.pitch = (float) -Mth.clamp(-state.pitch, traverse.effectiveElevMin(), traverse.effectiveElevMax());
             }
+            if (jammed) {
+                // A jammed turret ignores the whole slew above: it stays exactly where it froze, rigid to the
+                // chassis. Firing still works - the failure is the traverse drive, not the gun.
+                state.yaw = jammedYaw;
+                state.pitch = jammedPitch;
+            }
             // Firing/heat are per station: the gun's state, not the gunner's.
             TurretState gun = this.turretStates.get(turretStateKey(slot, selectedWeapon));
             float heat = gun == null ? 0.0f : gun.heatFraction();
@@ -3288,17 +4511,58 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             }
         }
         payload.putInt(AIM_SLOT_KEY, primarySlot);
-        // Which parts are KNOCKED OUT (the armour model's 50%-HP state). The render layer darkens those
-        // models to 50% brightness, and the client needs the set to do it - it rides in this same tag
-        // because no new SynchedEntityData accessor may be defined. Rebuilt every tick from the
-        // server-side state, so the payload comparison below re-sends exactly when it changes.
+        // Which parts / ARMOUR UNITS are knocked out. The render layer draws a knocked-out part black and
+        // the physics needs the unit losses on BOTH sides (the driver's client predicts the motion), so the
+        // state rides in this same tag because no new SynchedEntityData accessor may be defined.
+        //
+        // One entry per damaged part, as a string of unit states in box order:
+        //   "1010" = a four-tire wheel set with tires 0 and 2 dead;  "1" = a plain single-box part knocked
+        //   out. The character index is the unit's `#n` suffix, so both sides agree without extra keys.
+        // Rebuilt every tick from the server-side state, so the payload comparison below re-sends exactly
+        // when something changes.
         CompoundTag damaged = new CompoundTag();
-        for (Map.Entry<String, PartDamage> e : this.partDamage.entrySet()) {
-            if (e.getValue().damaged()) {
-                damaged.putBoolean(e.getKey(), true);
+        ResolvedVehicle resolved = this.getResolvedVehicle();
+        if (resolved != null) {
+            Map<String, StringBuilder> states = new LinkedHashMap<>();
+            for (ResolvedObb obb : resolved.obbs()) {
+                String partKey = obb.partKey();
+                ObbUnit unit = obb.unit();
+                if (partKey == null) {
+                    continue;
+                }
+                if (unit == null) {
+                    PartDamage part = this.partDamage.get(partKey);
+                    if (part != null && part.damaged()) {
+                        states.computeIfAbsent(partKey, k -> new StringBuilder()).append('1');
+                    }
+                    continue;
+                }
+                StringBuilder row = states.computeIfAbsent(partKey, k -> new StringBuilder());
+                while (row.length() <= unitIndexOf(unit.key())) {
+                    row.append('0');
+                }
+                PartDamage state = this.partDamage.get(unit.key());
+                if (state != null && state.damaged()) {
+                    row.setCharAt(unitIndexOf(unit.key()), '1');
+                }
+            }
+            for (Map.Entry<String, StringBuilder> e : states.entrySet()) {
+                String row = e.getValue().toString();
+                if (row.indexOf('1') >= 0) {
+                    damaged.putString(e.getKey(), row);
+                }
             }
         }
         payload.put("dmg", damaged);
+        // A wreck stays a wreck across ticks: the payload is rebuilt from a copy, so the flag is re-asserted
+        // here (the one-off write in onDestroyed only bridges the tick the hull gave out on).
+        payload.putBoolean(WRECK_KEY, this.wrecked);
+        // Fuel level for the CLIENT's prediction. Rounded UP on purpose: `hasFuel()` then flips exactly when the
+        // tank is really empty, so the driver's client cuts the engine on the same tick the server does.
+        payload.putFloat(FUEL_KEY, (float) Math.ceil(this.fuelLevel));
+        // Which malfunctions are active (bit per Malfunction.ordinal()). The client needs it for the HUD icon
+        // column, for the GUI's fault label and to predict the drive cut on an electric vehicle.
+        payload.putInt(MALFUNCTION_KEY, this.faultMask);
         if (!payload.equals(this.entityData.get(WEAPON_SELECTION))) {
             this.entityData.set(WEAPON_SELECTION, payload);
         }
@@ -3507,6 +4771,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         super.tick();
         // Crash damage heals back over time (falls / wall hits), 1 HP per 20 ticks: see updateRepair.
         this.updateRepair();
+        // A wreck burns down on its own (and smokes while it does): see updateWreckBurn.
+        if (!this.level().isClientSide && this.isWrecked()) {
+            this.updateWreckBurn();
+        }
         this.tickLerp();
         // Rebuild the collision box first, if the resolved chassis changed it: everything below - physics,
         // collision, sparks, the OBB layer - reads getBoundingBox(), and this tick is the first one where a
@@ -3519,6 +4787,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // settled for this tick before anything reads it. This is the only place it runs: `updatePhysics` is
         // skipped while airborne, and the crank must keep counting whether or not the vehicle is on the
         // ground (it is an engine state, not a traction state).
+        // Server: a fresh vehicle gets its full tank before the engine looks for fuel.
+        this.ensureFuel();
         this.updateEngineStart();
         if (this.level().isClientSide) {
             // The driver's client predicts the vehicle (isControlledByLocalInstance is true when the
@@ -3569,6 +4839,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         } else {
             this.placeholderTick();
         }
+        // Fuel burn for this tick's speed, BEFORE the panel/turret state is published, so the synced level (and
+        // the GUI) already reflect it.
+        this.updateFuel();
+        // What the broken parts DO: fire burns the crew/hull, a leaking tank drains, and a burning hull is
+        // re-lit before the state is published (see updateFaults).
+        this.updateFaults();
         this.updateTurretState();
         this.updateWeapons();
         this.updateWeaponAmmoState();
@@ -3971,7 +5247,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // A = left = decreasing yaw (sign verified in-game); mirrored while reversing.
         int turn = this.reversing ? (a ? 1 : -1) : (a ? -1 : 1);
         // Gripped target turn rate, speed-damped (steerSpeedDamp): a fast car reaches a smaller max lock.
-        double omega = steering ? Math.min(this.speed / this.turnRadius, OMEGA_CAP * this.steerSpeedDamp()) : 0.0;
+        double omega = steering
+                ? Math.min(this.speed / this.turnRadius, OMEGA_CAP * this.steerSpeedDamp()) * this.steerMultiplier
+                : 0.0;
         // WHILE THE TIRES ARE SPINNING the vehicle can still pivot, and it must: a real car doing donuts
         // steers with the wheels turning far faster than the vehicle is travelling, using the lateral grip
         // the spinning tire still has. The kinematic rate above is `speed / turnRadius`, so at the ~zero
@@ -3979,13 +5257,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // when a donut is what the driver is asking for. This floor is independent of road speed and is
         // reached through the same steering ramp, so the rotation spins up rather than snapping.
         if (steering && this.wheelSpin) {
-            omega = Math.max(omega, SPIN_TURN_OMEGA);
+            // The spin floor is steering AUTHORITY too, so it scales with the surviving steering tires.
+            omega = Math.max(omega, SPIN_TURN_OMEGA * this.steerMultiplier);
         }
         // Drift target may exceed the kinematic rate; floored so a low-speed drift rotates instead of
         // pushing wide, ramped in with speed (full by drift-entry speed, phases out above speed/8 > 1.5).
         double floorRamp = Mth.clamp((this.speed - DRIFT_FLOOR_START) / (DRIFT_FLOOR_FULL - DRIFT_FLOOR_START), 0.0, 1.0);
         double driftOmega = steering
-                ? Math.min(Math.max(this.speed / this.turnRadius, DRIFT_MIN_OMEGA * floorRamp), OMEGA_CAP * this.steerSpeedDamp())
+                ? Math.min(Math.max(this.speed / this.turnRadius, DRIFT_MIN_OMEGA * floorRamp), OMEGA_CAP * this.steerSpeedDamp()) * this.steerMultiplier
                 : 0.0;
 
         this.updateSteering(steering, turn, omega, driftOmega, driver);
@@ -4040,6 +5319,13 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // tracks) and computes the steering-axis pivot shift - the centroid of the contact patches, so
         // the hull rotates about its middle.
         this.updateSteering(steering, turn, omega, 0.0, driver);
+        // ASYMMETRIC DRIVE: a side whose treads are gone makes no thrust, so whatever the other side
+        // still makes pivots the hull toward the dead side. With one side fully gone that reads as
+        // "throttle spins the tank" - which is exactly what a broken final drive does.
+        double asym = this.trackDriveAsymmetry();
+        if (asym != 0.0) {
+            this.yawRate += asym * DT;
+        }
 
         double slideRad = Math.toRadians(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
         double forward = this.speed * Math.cos(slideRad);
@@ -4076,6 +5362,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         if (!this.isEngineRunning() || this.handbrake) {
             return 0.0; // a dead engine cannot drive the steering unit; the handbrake locks both tracks
         }
+        if (this.drivetrainFrozen()) {
+            return 0.0; // no drive means no pivot either
+        }
         if (this.dualFlowTransmission) {
             double pedal = Mth.clamp(this.throttleLevel, 0.0, 1.0);
             return TRACK_STEER_OMEGA * (TRACK_STEER_IDLE + (1.0 - TRACK_STEER_IDLE) * pedal);
@@ -4084,6 +5373,22 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 OMEGA_CAP * this.steerSpeedDamp());
     }
 
+    // Extra yaw (rad/s) from a LEFT/RIGHT thrust imbalance, in the sign the hull integrator uses (positive
+    // = turning left, see updateSteering): more thrust on the right side turns the hull left. Zero while the
+    // engine is off or the handbrake is set (neither side drives), and for a wheeled chassis.
+    private double trackDriveAsymmetry() {
+        if (!this.trackPhysics || !this.isEngineRunning() || this.handbrake) {
+            return 0.0;
+        }
+        if (this.drivetrainFrozen()) {
+            return 0.0;
+        }
+        double throttle = Mth.clamp(this.throttleLevel, 0.0, 1.0);
+        if (throttle <= 0.0) {
+            return 0.0;
+        }
+        return (this.trackLeftFactor - this.trackRightFactor) * TRACK_ASYM_OMEGA * throttle;
+    }
     // Speed the treads scrub off in a turn. A tracked vehicle drags its whole contact patch sideways to
     // rotate, so turning always costs speed; brake-steering adds the braked track's own drag on top.
     private double updateTrackScrub(double forward) {
@@ -4121,8 +5426,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // Tracks have no steering wheels: their yaw comes from the track speed difference, so the
         // visual steer angle stays at neutral (otherwise a track binding that used the steering slots
         // would turn its wheels like a car's).
+        // The VISUAL lock also shrinks with the steering tires: a car with two dead front tires cannot
+        // turn its wheels as far either.
         float targetSteer = !this.trackPhysics && driver != null && driver.xxa != 0.0f
-                ? -driver.xxa * this.steerMaxDeg() : 0.0f;
+                ? (float) (-driver.xxa * this.steerMaxDeg() * this.steerMultiplier) : 0.0f;
         this.steerAngle += (targetSteer - this.steerAngle) * Mth.clamp(STEER_SMOOTH_RATE * DT, 0.0f, 1.0f);
 
         if (this.drifting) {
@@ -4209,7 +5516,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             // Ends once released and the slide drops below the grip-recovery threshold, or when the
             // vehicle effectively stops. Gated on DRIFT_MIN_TIME so rapid taps don't kill a fresh drift.
             if (!handbrakeHolding
-                    && ((this.driftTimer > DRIFT_MIN_TIME && !steering && slideG < this.maxLateralG * 0.5)
+                    && ((this.driftTimer > DRIFT_MIN_TIME && !steering && slideG < this.gripLimit() * 0.5)
                             || this.speed < STOP_DRIFT_SPEED)) {
                 this.drifting = false;
                 this.recovering = true;
@@ -4227,8 +5534,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             // rotated the chassis in mid-air and just landed - means the tires can't supply the cornering
             // force needed to follow the new heading, so lose grip and SLIDE OUT instead of snapping the
             // velocity to the heading. Entry is NOT blocked while recovering (rapid re-taps re-slip).
-            boolean steeringSlip = intendedLatG > this.maxLateralG && this.slip > this.maxLateralG;
-            boolean slideSlip = this.speed > STOP_DRIFT_SPEED && slideG > this.maxLateralG * 1.5;
+            boolean steeringSlip = intendedLatG > this.gripLimit() && this.slip > this.gripLimit();
+            boolean slideSlip = this.speed > STOP_DRIFT_SPEED && slideG > this.gripLimit() * 1.5;
             if (steeringSlip || slideSlip) {
                 this.drifting = true;
                 this.recovering = false;
@@ -4329,7 +5636,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         if (!this.terrainPitchValid) {
             return 0.0;
         }
-        return GradePhysics.resistance(this.terrainPitch, this.maxLateralG, this.mass);
+        return GradePhysics.resistance(this.terrainPitch, this.gripLimit(), this.mass);
     }
 
     // Apply gravity's slope component to the forward component.
@@ -4397,7 +5704,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             // lateral velocity off at that limit instead of snapping it to zero. Without this, a vehicle
             // that rotated its chassis mid-air lands with a large slide and the velocity would SNAP to
             // the new facing in one tick - it must slide out (limited lateral G) instead.
-            double maxDelta = Math.max(0.0, this.maxLateralG * GRAVITY * DT);
+            double maxDelta = Math.max(0.0, this.gripLimit() * GRAVITY * DT);
             if (Math.abs(lateral) <= maxDelta) {
                 lateral = 0.0;
             } else {
@@ -4912,14 +6219,19 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         if (amount <= 0.0f) {
             return;
         }
+        // Same reason as hurt(): never bank damage against an unresolved hull (see hurt).
+        this.getResolvedVehicle();
+        float healthBefore = this.health;
         this.setHealth(this.health - amount);
         this.repairPool += amount;
+        // A crash counts as CORE damage for the malfunction roll, exactly like a shell (see onCoreDamage).
+        this.onCoreDamage(amount, healthBefore);
     }
 
     // Server-only, once per tick: give the banked crash damage back at REPAIR_HP_PER_TICK.
     private void updateRepair() {
-        if (this.level().isClientSide || this.repairPool <= 0.0f) {
-            return;
+        if (this.level().isClientSide || this.repairPool <= 0.0f || this.isWrecked()) {
+            return; // ...and a burnt-out hulk does not heal itself back
         }
         float missing = this.maxHealth - this.health;
         if (missing <= 0.0f) {
@@ -5190,7 +6502,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.worldObbs = List.of();
             return;
         }
+        // Vehicle-vs-vehicle contact: resolve it FIRST, then build the boxes at the corrected pose (two
+        // vehicles would otherwise drive straight through each other - they have no vanilla entity collision).
         this.worldObbs = List.copyOf(this.buildObbs(this.getYRot(), this.visualPitch, this.visualRoll));
+        if (this.collideWithVehicles()) {
+            this.worldObbs = List.copyOf(this.buildObbs(this.getYRot(), this.visualPitch, this.visualRoll));
+        }
         this.collideEntitiesWithObbs();
     }
 
@@ -5309,6 +6626,183 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 this.knockbackFromImpact(e);  // and it gets launched, at any speed
             }
         }
+    }
+
+    // --- Vehicle-vs-vehicle collision ----------------------------------------------------------------
+    // Two vehicles do NOT collide through vanilla: `isPushable()` is false, and each one runs its own
+    // integrator instead of Entity.move's entity collisions - so a pair used to drive straight through each
+    // other. Each vehicle therefore resolves ITSELF against the other hulls: it is pushed out along the
+    // shallowest horizontal axis (that hull's OBBs vs this hull's own vanilla collision box) and loses the
+    // part of its velocity that drove it in, so it slides along the contact exactly like it slides along a
+    // wall. Every vehicle does that in its own tick, which separates the pair symmetrically instead of each
+    // side fighting the other's position - and the push is split by MASS, so a tank barely moves while a
+    // jeep bounces off it.
+    //
+    // Crash damage is the WALL rule (applyCollisionDamage) driven by the RELATIVE impact speed, weighted by
+    // the other hull's mass share, once per contact pair per VEHICLE_CONTACT_COOLDOWN ticks. Both vehicles
+    // compute their own share, so a light vehicle ramming a heavy one is hurt far more than the reverse.
+    // Server-authoritative for damage and the `crash` one-shot; the push itself also runs in the driver's
+    // own prediction (remote copies follow the server, which would only fight the correction otherwise).
+    private static final long VEHICLE_CONTACT_COOLDOWN = 4L; // ticks between two damage ticks of one pair
+    private static final double MAX_CONTACT_PUSH = 0.6;     // blocks a single tick may separate a pair by
+    private final Map<Integer, Long> lastVehicleContact = new HashMap<>();
+
+    // Returns whether this hull was actually moved out of another one, so the caller can rebuild the boxes
+    // at the corrected pose.
+    private boolean collideWithVehicles() {
+        if (this.getResolvedVehicle() == null) {
+            return false; // nothing is authored: no hull to collide WITH and none of our own to collide
+        }
+        if (this.level().isClientSide && !this.isControlledByLocalInstance()) {
+            return false; // a remote copy is moved by the server's stream; only the prediction resolves locally
+        }
+        AABB mine = this.getBoundingBox();
+        // Broadphase SLACK: a hull reaches far beyond the vanilla collision box (an m12 is ~4.6 m long but its
+        // AABB is 2.5 square), so a 1-block swell would miss two cars whose plating already overlaps. 4 blocks
+        // covers the longest chassis in the pack; the exact test below is what decides contact.
+        List<VehicleWheelEntity> others = this.level().getEntitiesOfClass(VehicleWheelEntity.class,
+                mine.inflate(4.0),
+                o -> o != this && o.isAlive() && !o.worldObbs.isEmpty());
+        if (others.isEmpty()) {
+            return false;
+        }
+        boolean moved = false;
+        long now = this.level().getGameTime();
+        for (VehicleWheelEntity other : others) {
+            // Hull against HULL (not the coarse vanilla AABB): a long chassis then stops exactly at the
+            // other one's plating instead of leaving a car-length gap between the bumpers.
+            Vec3 push = null;
+            for (OrientedBox myBox : this.worldObbs) {
+                for (OrientedBox theirBox : other.worldObbs) {
+                    Vec3 p = myBox.pushOutObb(theirBox);
+                    if (p != null && (push == null || p.lengthSqr() > push.lengthSqr())) {
+                        push = p; // deepest overlap wins; the next tick cleans up whatever remains
+                    }
+                }
+            }
+            if (push == null) {
+                continue;
+            }
+            // Horizontal only: one hull never climbs another by pushing sideways, and a vertical push would
+            // fight the ground contact. Overlap that is mostly vertical is left to the next tick.
+            Vec3 flat = new Vec3(push.x, 0.0, push.z);
+            if (flat.lengthSqr() < 1.0e-8) {
+                continue;
+            }
+            double sumMass = Math.max(1.0e-3, this.mass + other.mass);
+            Vec3 normal = flat.normalize(); // points from the other hull towards THIS one
+            // Heavier hull moves less: this one takes exactly the other's mass share of the separation.
+            Vec3 move = flat.scale(other.mass / sumMass);
+            // One tick never corrects more than MAX_CONTACT_PUSH: a teleported/spawned overlap then separates
+            // over a few ticks instead of snapping the hull across the screen.
+            double length = Math.hypot(move.x, move.z);
+            if (length > MAX_CONTACT_PUSH) {
+                move = move.scale(MAX_CONTACT_PUSH / length);
+            }
+            this.setPos(this.getX() + move.x, this.getY(), this.getZ() + move.z);
+            moved = true;
+            this.absorbImpact(normal);
+            // Impact feedback, on the rising edge of this PAIR (one bang, not one per tick while scraping).
+            Long last = this.lastVehicleContact.get(other.getId());
+            if (last != null && now - last < VEHICLE_CONTACT_COOLDOWN) {
+                continue;
+            }
+            this.lastVehicleContact.put(other.getId(), now);
+            double impact = this.relativeImpactSpeed(other, normal);
+            if (impact < COLLISION_DAMAGE_THRESHOLD) {
+                continue;
+            }
+            // Both hulls see this contact, so only the lower entity id speaks - otherwise every collision
+            // would play the `crash` one-shot twice, out of phase.
+            if (this.getId() < other.getId()) {
+                this.lastImpactSpeed = impact;
+                this.lastImpactHurt = true;
+                PacketDistributor.sendToPlayersTrackingEntity(this, new VehicleImpactEventPayload(
+                        this.getId(), false, true, impact));
+            }
+            if (!this.level().isClientSide) {
+                this.spawnContactSparks(normal);
+                // The other hull's mass share decides how hard THIS one was hit (a jeep vs a tank: ~2x).
+                double effective = impact * (other.mass / sumMass) * 2.0;
+                this.applyCollisionDamage(effective);
+                // ...and the CREW takes that same hit through the ordinary core-damage pipeline, exactly like
+                // a fall or a shell through the plate: struck face's armour first, then reliability, then a
+                // split between everyone aboard (see hurtCrew / causeFallDamage).
+                float coreDamage = (float) Math.max(0.0,
+                        (effective - COLLISION_DAMAGE_THRESHOLD) * COLLISION_DAMAGE_COEFF);
+                if (coreDamage > 0.0f) {
+                    DamageSource crush = this.damageSources().source(HaloOmniMotive.VEHICLE_CRUSH_DAMAGE,
+                            other, other.getControllingPassenger());
+                    this.hurtCrew(crush, coreDamage, this.contactArmor(normal));
+                }
+            }
+        }
+        return moved;
+    }
+
+    // Armour VALUE of the plate this crash went through: the hull face pointing at the other vehicle. `normal`
+    // points from that hull towards THIS one, so the struck face looks along -normal.
+    private double contactArmor(Vec3 normal) {
+        ResolvedVehicle v = this.getResolvedVehicle();
+        if (v == null) {
+            return 0.0;
+        }
+        double yaw = Math.toRadians(this.getYRot());
+        double sin = Math.sin(yaw);
+        double cos = Math.cos(yaw);
+        // The pack's local frame is +x = right, +z = front (see OrientedBox), and this model's FORWARD is
+        // (-sin, cos) in world space (the same convention travelVelocity uses).
+        double dx = -normal.x;
+        double dz = -normal.z;
+        double front = dx * -sin + dz * cos;
+        double right = dx * cos + dz * sin;
+        ArmorSet.Face face;
+        if (Math.abs(right) >= Math.abs(front)) {
+            face = right >= 0.0 ? ArmorSet.Face.RIGHT : ArmorSet.Face.LEFT;
+        } else {
+            face = front >= 0.0 ? ArmorSet.Face.FRONT : ArmorSet.Face.REAR;
+        }
+        return v.base().armor().av(face);
+    }
+
+    // World velocity of this hull (m/s) along its travel direction.
+    private Vec3 travelVelocity() {
+        double yaw = Math.toRadians(this.velocityYaw);
+        return new Vec3(-Math.sin(yaw), 0.0, Math.cos(yaw)).scale(this.speed);
+    }
+
+    // Relative speed at which the two hulls are closing, in m/s (0 when they are already separating).
+    private double relativeImpactSpeed(VehicleWheelEntity other, Vec3 normal) {
+        Vec3 closing = this.travelVelocity().subtract(other.travelVelocity());
+        return Math.max(0.0, -closing.dot(normal));
+    }
+
+    // Remove the velocity component that drives this hull INTO the other one, keeping the tangential part -
+    // the same response the wall slide gives, expressed on the drivetrain's own (speed, velocityYaw) pair.
+    private void absorbImpact(Vec3 normal) {
+        Vec3 velocity = this.travelVelocity();
+        double into = -velocity.dot(normal);
+        if (into <= 0.0) {
+            return;
+        }
+        Vec3 rest = velocity.add(normal.scale(into));
+        double magnitude = Math.hypot(rest.x, rest.z);
+        if (magnitude < 1.0e-3) {
+            this.speed = 0.0; // dead-on hit: the hull stops on the other one
+            return;
+        }
+        this.velocityYaw = (float) Math.toDegrees(Math.atan2(-rest.x, rest.z));
+        this.speed = magnitude;
+    }
+
+    // Contact sparks where the two hulls meet: lava-burst particles, exactly like a wall slam.
+    private void spawnContactSparks(Vec3 normal) {
+        if (!(this.level() instanceof ServerLevel level)) {
+            return;
+        }
+        double half = Math.max(0.4, this.getBbWidth() * 0.5);
+        level.sendParticles(ParticleTypes.LAVA, this.getX() - normal.x * half, this.getY(0.5),
+                this.getZ() - normal.z * half, 6, 0.25, 0.25, 0.25, 0.1);
     }
 
     // Impact knockback: the hull hitting a living entity launches it along the direction the vehicle is
@@ -5711,11 +7205,122 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.entityData.set(HEALTH, this.health); // sync HP changes (collision + attack) immediately
         }
         if (this.health <= 0.0f && !this.level().isClientSide) {
-            // Destroyed: eject the driver (even if they happen to be sneaking) and remove the vehicle.
-            this.forceDismount = true;
-            this.ejectPassengers();
-            this.discard();
+            this.onDestroyed();
         }
+    }
+
+    // --- Death: blow up, or become a burnt-out WRECK ----------------------------------------------
+    // A knocked-out vehicle either cooks off or is left a hulk, and reliability decides which:
+    //   - with probability (100% - reliability) it EXPLODES, the blast growing with its MASS (more fuel and
+    //     ammunition to cook off) and with how unreliable it is - and that blast tears up the terrain;
+    //   - otherwise it survives as a WRECK: black body, sealed (nobody can drive or board it), holding 25%
+    //     of its HP. Killing the wreck sets off a small, block-safe bang (power 1) and removes it.
+    private boolean wrecked;
+    private boolean destructionHandled;
+
+    public boolean isWrecked() {
+        if (!this.level().isClientSide && this.wrecked) {
+            return true;
+        }
+        return this.entityData.get(WEAPON_SELECTION).getBoolean(WRECK_KEY);
+    }
+
+    private void onDestroyed() {
+        if (this.destructionHandled) {
+            return; // the blast we are about to make must not re-enter here
+        }
+        this.destructionHandled = true;
+        boolean wasWreck = this.wrecked;
+        // Nobody hangs around inside a burning hull (ejecting first also keeps the wreck unoccupiable).
+        this.forceDismount = true;
+        this.ejectPassengers();
+        if (wasWreck) {
+            this.explodeVehicle(1.0, false);
+            this.discard();
+            return;
+        }
+        double chance = Mth.clamp(1.0 - this.reliability, 0.0, 1.0);
+        if (this.random.nextDouble() < chance) {
+            // It cooked off: the blast consumes the load. This is exactly what the "no cook-off" in the drop
+            // rule is about - a wreck spills its holds (below), an exploding vehicle loses them.
+            this.discardStorages();
+            this.explodeVehicle(this.detonationPower(), true);
+            this.discard();
+            return;
+        }
+        // Survived as a wreck: 25% HP, black, sealed.
+        // The hull is torn open, so every cargo hold spills where it stands RIGHT NOW: a sealed wreck can never
+        // be opened again, and without this its load would only fall out when the burning hulk finally goes up
+        // (or never, if it is left alone) - see dropStorages.
+        this.dropStorages();
+        this.wrecked = true;
+        // A wreck is a dead hull: the malfunction list goes with it (its own burn-down takes over).
+        this.clearFaults();
+        this.health = Math.max(1.0f, this.maxHealth * 0.25f);
+        this.entityData.set(HEALTH, this.health);
+        this.entityData.set(WEAPON_SELECTION, this.publishWreck());
+        this.destructionHandled = false; // the wreck can still be killed later
+    }
+
+    // --- Wreck burn-down ---------------------------------------------------------------------------
+    // A wreck is on fire: it loses 1 HP every 20 ticks, so it eventually sets off its own small bang (see
+    // onDestroyed), and it pours smoke and lava out of the hull the whole time. Server-side only; the
+    // particles go to the players who can see it.
+    private static final int WRECK_TICKS_PER_HP = 20;
+    private int wreckBurnTicks;
+
+    private void updateWreckBurn() {
+        this.wreckBurnTicks++;
+        this.spawnWreckParticles();
+        if (this.wreckBurnTicks < WRECK_TICKS_PER_HP) {
+            return;
+        }
+        this.wreckBurnTicks = 0;
+        this.setHealth(this.health - 1.0f); // reaching 0 goes through onDestroyed: the final small bang
+    }
+
+    // Heavy smoke, lava spitting out of the hull, and the odd flame, spread over the wreck's footprint.
+    private void spawnWreckParticles() {
+        if (!(this.level() instanceof ServerLevel level)) {
+            return;
+        }
+        double spread = Math.max(0.4, this.getBbWidth() * 0.5);
+        double x = this.getX();
+        double y = this.getY(0.55) + 0.3;
+        double z = this.getZ();
+        level.sendParticles(ParticleTypes.LARGE_SMOKE, x, y, z, 5, spread, 0.35, spread, 0.015);
+        if ((this.wreckBurnTicks & 1) == 0) {
+            level.sendParticles(ParticleTypes.LAVA, x, y + 0.2, z, 3, spread * 0.7, 0.3, spread * 0.7, 0.25);
+        }
+        if ((this.wreckBurnTicks & 3) == 0) {
+            level.sendParticles(ParticleTypes.FLAME, x, y, z, 4, spread * 0.6, 0.25, spread * 0.6, 0.01);
+        }
+    }
+
+    // Blast power of a dying vehicle: ~1 for a light, reliable machine, ~11 for a 60 t tank with 30%
+    // unreliability. Grows with the square root of the mass (fuel/ammo scales with size, not with size
+    // cubed) and with unreliability.
+    private double detonationPower() {
+        double massTerm = Math.sqrt(Math.max(1.0, this.mass) / 800.0);
+        double unreliability = Mth.clamp(1.0 - this.reliability, 0.0, 1.0);
+        return Mth.clamp(massTerm * (1.0 + 2.0 * unreliability), 1.0, 32.0);
+    }
+
+    private void explodeVehicle(double power, boolean breakBlocks) {
+        if (this.level().isClientSide) {
+            return;
+        }
+        DamageSource source = this.damageSources().explosion(this, this.getControllingPassenger());
+        this.level().explode(this, source, null, this.getX(), this.getY(0.5) + 0.5, this.getZ(), (float) power,
+                false, breakBlocks ? Level.ExplosionInteraction.BLOCK : Level.ExplosionInteraction.NONE);
+    }
+
+    // The sync payload with the wreck flag set (the tag is rebuilt from scratch each tick, so the flag has
+    // to be written here the moment the hull gives out).
+    private CompoundTag publishWreck() {
+        CompoundTag tag = this.entityData.get(WEAPON_SELECTION).copy();
+        tag.putBoolean(WRECK_KEY, true);
+        return tag;
     }
 
     // Max HP for this vehicle: the CHASSIS's own `health` (parts no longer add to it - a part's `health`
@@ -5731,20 +7336,28 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // never knocked back (vanilla only applies knockback to LivingEntity targets). HP is also reduced
     // by collisions (applyCollisionDamage).
     //
-    // Part of that damage is passed on to the CREW: every rider takes
-    //     (100% - reliability) * 0.5  of the core damage
-    // so a more reliable vehicle protects the people inside, and a shot that gets through hurts them -
-    // "armour protects the tank, reliability protects the crew".
+    // Part of that damage is passed on to the CREW, but only a CORE hit does that:
+    //     crew pool = max(0, coreDamage - faceAv * 5) * clamp(100% - reliability, 0, 1)
+    //     and the pool is SPLIT EQUALLY between everyone aboard.
+    // So a thick plate bleeds the crew too, reliability protects them, and a crowd spreads the hit.
     @Override
     public boolean hurt(DamageSource source, float amount) {
         if (this.level().isClientSide || this.isRemoved()) {
             return false;
         }
         // The driver cannot damage their own vehicle (melee or indirect projectiles - getEntity()
-        // is the owner/cause, e.g. the player who fired an arrow).
-        if (source.getEntity() == this.getControllingPassenger()) {
+        // is the owner/cause, e.g. the player who fired an arrow). The null guard matters: a source with NO
+        // entity at all (magic, lava, fire, /damage, the void) used to compare null == null and be refused
+        // as "the driver hitting his own ride", which made an unoccupied vehicle immune to all of them.
+        Entity attacker = source.getEntity();
+        if (attacker != null && attacker == this.getControllingPassenger()) {
             return false;
         }
+        // Resolve the chassis BEFORE any HP changes. The FIRST resolve is what writes the real maxHealth /
+        // reliability onto the instance (and sets a fresh hull to full HP), so a hit that landed before it
+        // would be healed away by the resolve AND judged against reliability 0 - i.e. it would always break
+        // something. Harmless when already resolved: this is just an identity check.
+        this.getResolvedVehicle();
         // A blast that did not come from our own warheads (vanilla TNT, a creeper, ...) must not bypass the
         // armour either: route it through the same per-plate blast rule, which applies no penetration and
         // carries nothing over to the body. `applyingBlast` breaks the recursion for the case where the
@@ -5758,31 +7371,77 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             }
             return true;
         }
-        this.setHealth(this.health - amount);
-        this.hurtCrew(source, amount);
-        // Announce the hit for the `hurt` one-shot. This is the ONLY place that bumps it, which is exactly
-        // what makes "hurt" mean "was attacked" rather than "lost HP" - collision and fall damage reach HP
-        // through setHealth without coming through here.
-        this.entityData.set(HURT_EVENTS, this.entityData.get(HURT_EVENTS) + 1L);
+        this.hurtCore(source, amount, 0.0);
         return true;
     }
 
-    // Pass `coreDamage` on to everyone riding: (100% - reliability) * 0.5 of it each. Reliability is
-    // clamped to [0, 1] first, so a vehicle built from negative-reliability parts cannot hurt its crew
-    // MORE than the hit itself. Applied through the same DamageSource, so credit/attribution stays right.
-    private void hurtCrew(DamageSource source, float coreDamage) {
-        if (coreDamage <= 0.0f || this.getPassengers().isEmpty()) {
+    // Apply `amount` to the vehicle's own HP, then spill the crew share. `faceAv` is the armour value of the
+    // plate the hit came through (0 when the source has no struck face, e.g. a melee swing).
+    private void hurtCore(DamageSource source, float amount, double faceAv) {
+        // Fire is a CAUSE of the burning fault, not just a source of damage: anything that sets the hull
+        // alight (lava, a burning arrow, another vehicle's cook-off) leaves it burning for good. Our own
+        // burnTick does not come through here, so this cannot feed itself.
+        if (source.is(DamageTypeTags.IS_FIRE)) {
+            this.addFault(Malfunction.FIRE);
+        }
+        float healthBefore = this.health;
+        this.setHealth(this.health - amount);
+        this.hurtCrew(source, amount, faceAv);
+        // A hard enough hit breaks something (see onCoreDamage).
+        this.onCoreDamage(amount, healthBefore);
+        // Announce the hit for the `hurt` one-shot. This is the ONLY place that bumps it, which is what makes
+        // "hurt" mean "was attacked" rather than "lost HP" - collision and fall damage reach HP through
+        // setHealth without coming through here, while a projectile that lands on the hull box does.
+        this.entityData.set(HURT_EVENTS, this.entityData.get(HURT_EVENTS) + 1L);
+    }
+
+    // A landing hands its damage to the CREW through the SAME pipeline as any other hit.
+    //
+    // Vanilla's base `Entity.causeFallDamage` - the implementation a non-living vehicle inherits - forwards
+    // the fall to EVERY passenger at FULL value: no plate, no reliability, no split. That is why a hard
+    // landing hurt the crew exactly as if they had fallen out and hit the ground themselves, while a shell
+    // through the same hull was absorbed. Routing it through hurtCrew gives riders the ordinary reduction:
+    // the BELLY plate's armour swallows `faceAv * 5`, reliability scales what is left, and the pool is split
+    // between everyone aboard. The vehicle's own HP still takes its separate fall damage (see onLanded).
+    @Override
+    public boolean causeFallDamage(float fallDistance, float multiplier, DamageSource source) {
+        if (!this.level().isClientSide && fallDistance > 3.0f) {
+            ResolvedVehicle v = this.getResolvedVehicle();
+            double bellyAv = v == null ? 0.0 : v.base().armor().av(ArmorSet.Face.BOTTOM);
+            // Vanilla's own curve for a living entity: the first 3 blocks are free, the rest hurts.
+            this.hurtCrew(source, (fallDistance - 3.0f) * multiplier, bellyAv);
+        }
+        return false;
+    }
+
+    // A CORE hit hurts the people inside: the pool is (damage - faceAv * 5) * (100% - reliability), split
+    // EQUALLY between everyone aboard. Reliability is clamped to [0, 1], so a vehicle built from
+    // negative-reliability parts cannot hurt its crew MORE than the hit itself, and a thick enough plate
+    // (half an AV per point of damage) stops the crew damage entirely. Applied through the same
+    // DamageSource, so credit/attribution stays right.
+    private void hurtCrew(DamageSource source, float coreDamage, double faceAv) {
+        if (coreDamage <= 0.0f) {
             return;
         }
-        double share = Mth.clamp(1.0 - this.reliability, 0.0, 1.0) * CREW_DAMAGE_SHARE;
-        float crewDamage = (float) (coreDamage * share);
-        if (crewDamage <= 0.0f) {
+        double pool = (coreDamage - Math.max(0.0, faceAv) * 5.0) * Mth.clamp(1.0 - this.reliability, 0.0, 1.0);
+        if (pool <= 0.0) {
             return;
         }
+        List<LivingEntity> crew = new ArrayList<>();
         for (Entity rider : this.getPassengers()) {
             if (rider instanceof LivingEntity living && living.isAlive()) {
-                living.hurt(source, crewDamage);
+                crew.add(living);
             }
+        }
+        if (crew.isEmpty()) {
+            return;
+        }
+        float each = (float) (pool / crew.size());
+        if (each <= 0.0f) {
+            return;
+        }
+        for (LivingEntity member : crew) {
+            member.hurt(source, each);
         }
     }
 

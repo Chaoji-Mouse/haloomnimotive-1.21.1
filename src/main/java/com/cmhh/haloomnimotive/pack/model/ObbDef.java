@@ -27,7 +27,12 @@ import net.minecraft.world.phys.Vec3;
 //   - a mount/part offering child slots (non-empty `attachments`) -> "turret";
 //   - a static accessory/wheel -> no joint (body only).
 // Slot-level OBBs infer the same way from the part mounted in the slot; chassis-body OBBs stay fixed.
-public record ObbDef(Vec3 center, Vec3 size, @Nullable String joint) {
+// Optional PER-BOX armour overrides, used by the armour model to give each unit its own durability
+// (`{"position":..., "av":1, "health":20}` on each track segment / tire):
+//   - `av`: this box's armour value (AV) for every face, overriding the part's `armor` block. NaN = inherit;
+//   - `health`: this box's own HP, i.e. the box is an independent ARMOUR UNIT. 0 = inherit the part's
+//     `health` and stay a plain part box.
+public record ObbDef(Vec3 center, Vec3 size, @Nullable String joint, double av, double health) {
 
     public Vec3 halfExtents() {
         return new Vec3(this.size.x / 2.0, this.size.y / 2.0, this.size.z / 2.0);
