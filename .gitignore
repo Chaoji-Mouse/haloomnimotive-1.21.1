@@ -38,3 +38,12 @@ run/
 **/src/generated/**/.cache/
 repo/
 !**/src/**/repo/
+
+### 本地 / 私有（不随仓库上传）
+/logs/
+*.log
+*.log.gz
+/net/
+/software/
+/.claude/
+/config/
