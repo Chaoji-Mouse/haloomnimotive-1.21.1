@@ -22,9 +22,9 @@
     }
   },
   "recipe":[
-    "minecraft:iron_ingot 27",
-    "minecraft:slime_ball 6",
+    "minecraft:iron_ingot 16",
+    "minecraft:slime_ball 1",
     "minecraft:leather 1",
-    "minecraft:redstone 32"
+    "minecraft:redstone 16"
   ]
 }

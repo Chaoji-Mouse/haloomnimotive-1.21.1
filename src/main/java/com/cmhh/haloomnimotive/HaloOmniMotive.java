@@ -36,6 +36,7 @@ import com.cmhh.haloomnimotive.network.StudioRefreshPayload;
 import com.cmhh.haloomnimotive.network.SwitchSeatPayload;
 import com.cmhh.haloomnimotive.network.SwitchWeaponPayload;
 import com.cmhh.haloomnimotive.network.VehicleBrakeStatePayload;
+import com.cmhh.haloomnimotive.network.VehicleHullStatePayload;
 import com.cmhh.haloomnimotive.network.VehicleImpactEventPayload;
 import com.cmhh.haloomnimotive.network.VehicleActionPayload;
 import com.cmhh.haloomnimotive.network.VehicleInfoPayload;
@@ -389,93 +390,100 @@ public class HaloOmniMotive {
     // Version 2 added VehicleMotionStatePayload / VehicleImpactEventPayload; version 3 added the
     // lathe's LatheRequestPayload / LatheCountsPayload; version 4 added the vehicle GUI's
     // VehicleActionPayload / VehicleInfoPayload (and then changed VehicleInfoPayload's layout: per-part
-    // repair cooldowns + the running repair direction code). Bumping the registrar makes an old client fail
-    // the handshake instead of silently misreading the panel.
+    // repair cooldowns + the running repair direction code); version 5 added VehicleBrakeStatePayload;
+    // version 6 added VehicleHullStatePayload (driver -> server hull pose). Bumping the registrar makes an
+    // old client fail the handshake instead of silently misreading the panel.
     private static void registerPayloads(RegisterPayloadHandlersEvent event) {
-        event.registrar("5").playToServer(
+        event.registrar("6").playToServer(
                 DismountVehiclePayload.TYPE,
                 DismountVehiclePayload.STREAM_CODEC,
                 DismountVehiclePayload::handle);
-        event.registrar("5").playToServer(
+        event.registrar("6").playToServer(
                 GenerateBlueprintPayload.TYPE,
                 GenerateBlueprintPayload.STREAM_CODEC,
                 GenerateBlueprintPayload::handle);
-        event.registrar("5").playToServer(
+        event.registrar("6").playToServer(
                 CreateVehiclePayload.TYPE,
                 CreateVehiclePayload.STREAM_CODEC,
                 CreateVehiclePayload::handle);
         // Lathe material counts: the screen requests them (on open and once per second) because
         // adjacent chest inventories are not otherwise synced to the client.
-        event.registrar("5").playToServer(
+        event.registrar("6").playToServer(
                 LatheRequestPayload.TYPE,
                 LatheRequestPayload.STREAM_CODEC,
                 LatheRequestPayload::handle);
-        event.registrar("5").playToClient(
+        event.registrar("6").playToClient(
                 LatheCountsPayload.TYPE,
                 LatheCountsPayload.STREAM_CODEC,
                 LatheCountsPayload::handle);
         // Studio console: the big button (and opening the screen) asks for a re-scan; the server answers with
         // the row list. The refresh MUST be registered playToServer - an unregistered direction throws
         // "may not be sent to the server" the moment the screen opens.
-        event.registrar("5").playToServer(
+        event.registrar("6").playToServer(
                 StudioRefreshPayload.TYPE,
                 StudioRefreshPayload.STREAM_CODEC,
                 StudioRefreshPayload::handle);
-        event.registrar("5").playToClient(
+        event.registrar("6").playToClient(
                 StudioInfoPayload.TYPE,
                 StudioInfoPayload.STREAM_CODEC,
                 StudioInfoPayload::handle);
         // Vehicle GUI: one client->server action payload (refresh / repair / open / open-storage) and one
         // server->client panel payload. Both directions must be registered or opening the screen throws.
-        event.registrar("5").playToServer(
+        event.registrar("6").playToServer(
                 VehicleActionPayload.TYPE,
                 VehicleActionPayload.STREAM_CODEC,
                 VehicleActionPayload::handle);
-        event.registrar("5").playToClient(
+        event.registrar("6").playToClient(
                 VehicleInfoPayload.TYPE,
                 VehicleInfoPayload.STREAM_CODEC,
                 VehicleInfoPayload::handle);
-        event.registrar("5").playToServer(
+        event.registrar("6").playToServer(
                 SwitchSeatPayload.TYPE,
                 SwitchSeatPayload.STREAM_CODEC,
                 SwitchSeatPayload::handle);
-        event.registrar("5").playToServer(
+        event.registrar("6").playToServer(
                 SwitchWeaponPayload.TYPE,
                 SwitchWeaponPayload.STREAM_CODEC,
                 SwitchWeaponPayload::handle);
-        event.registrar("5").playToServer(
+        event.registrar("6").playToServer(
                 VehicleFirePayload.TYPE,
                 VehicleFirePayload.STREAM_CODEC,
                 VehicleFirePayload::handle);
-        event.registrar("5").playToServer(
+        event.registrar("6").playToServer(
                 GunnerAimPayload.TYPE,
                 GunnerAimPayload.STREAM_CODEC,
                 GunnerAimPayload::handle);
-        event.registrar("5").playToClient(
+        event.registrar("6").playToClient(
                 DesignDeskHintPayload.TYPE,
                 DesignDeskHintPayload.STREAM_CODEC,
                 DesignDeskHintPayload::handle);
         // The one sound event the client cannot recompute: a weapon impact's damage and kill are
         // server-authoritative, so the crew's hit / super_hit / kill one-shot is pushed from the server
         // (see WeaponImpactSoundPayload).
-        event.registrar("5").playToClient(
+        event.registrar("6").playToClient(
                 WeaponImpactSoundPayload.TYPE,
                 WeaponImpactSoundPayload.STREAM_CODEC,
                 WeaponImpactSoundPayload::handle);
         // Brake-light state for the `light_bloom` condition (S pedal, reverse brake, or handbrake).
-        event.registrar("5").playToClient(
+        event.registrar("6").playToClient(
                 VehicleBrakeStatePayload.TYPE,
                 VehicleBrakeStatePayload.STREAM_CODEC,
                 VehicleBrakeStatePayload::handle);
         // Motion state / one-shot events that only a remote observer needs (it does not run physics).
-        event.registrar("5").playToClient(
+        event.registrar("6").playToClient(
                 VehicleMotionStatePayload.TYPE,
                 VehicleMotionStatePayload.STREAM_CODEC,
                 VehicleMotionStatePayload::handle);
-        event.registrar("5").playToClient(
+        event.registrar("6").playToClient(
                 VehicleImpactEventPayload.TYPE,
                 VehicleImpactEventPayload.STREAM_CODEC,
                 VehicleImpactEventPayload::handle);
+        // Driver -> server: the hull pose that client is actually drawing (the rollover fit is chaotic enough
+        // that the two sides drift apart, and the hull jumped when the server's pose took over on dismount).
+        event.registrar("6").playToServer(
+                VehicleHullStatePayload.TYPE,
+                VehicleHullStatePayload.STREAM_CODEC,
+                VehicleHullStatePayload::handle);
     }
 
     private void commonSetup(FMLCommonSetupEvent event) {

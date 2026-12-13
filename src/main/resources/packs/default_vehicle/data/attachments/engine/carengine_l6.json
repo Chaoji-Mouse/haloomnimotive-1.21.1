@@ -11,25 +11,39 @@
     "volume": 0.7
   },
   "acceleration phase": [
-    {"speed":0,"acceleration":6.0},
-    {"speed":160,"acceleration":0}
+    {
+      "speed": 0.0,
+      "acceleration": 6.0
+    },
+    {
+      "speed": 115.1,
+      "acceleration": 0
+    }
   ],
   "engine": {
     "idle rpm": 800,
-    "redline": 6000,
+    "redline": 4238,
     "torque": [
-      {"rpm": 1000, "torque": 291},
-      {"rpm": 4000, "torque": 330},
-      {"rpm": 6000, "torque": 260}
+      {
+        "rpm": 1000,
+        "torque": 291
+      },
+      {
+        "rpm": 4000,
+        "torque": 330
+      },
+      {
+        "rpm": 4238,
+        "torque": 321.7
+      }
     ]
   },
-  "fuel":"gasoline",
-  "max fuel consumption":0.0135,
-  "recipe":[
-    "minecraft:iron_block 2",
-    "minecraft:redstone 10",
-    "minecraft:flint_and_steel 1"
+  "fuel": "gasoline",
+  "max fuel consumption": 0.0135,
+  "recipe": [
+    "minecraft:iron_block 1",
+    "minecraft:iron_ingot 6",
+    "minecraft:flint_and_steel 1",
+    "minecraft:redstone 6"
   ]
-
-
 }

@@ -100,7 +100,14 @@ public final class SeatCameraAnchor {
         // with the frame partial tick - otherwise a moving vehicle steps the anchor once per tick and
         // the camera visibly shudders (the first-person anchor moves the avatar per-tick instead and
         // doesn't need this).
-        return toWorldInterp(vehicle, mount.add(anchor), partialTick);
+        Vec3 world = toWorldInterp(vehicle, mount.add(anchor), partialTick);
+        // ROLLED OVER: the orbit centre falls back to the vehicle ORIGIN, blended (see
+        // VehicleWheelEntity.cameraRolledBlend) so the view travels there instead of snapping.
+        float blend = vehicle.cameraRolledBlend(partialTick);
+        if (blend <= 0.0f) {
+            return world;
+        }
+        return world.lerp(toWorldInterp(vehicle, Vec3.ZERO, partialTick), blend);
     }
 
     // Retreat distance for the gunner's third-person camera (-1 when the turret has no third view).
@@ -110,7 +117,7 @@ public final class SeatCameraAnchor {
             return -1.0;
         }
         TurretView view = turretView(vehicle, seat.turretIndex());
-        return view == null ? -1.0 : view.thirdPersonDistance();
+        return view == null ? -1.0 : view.thirdPersonDistance() + 2.0 * vehicle.cameraRolledBlend(1.0f);
     }
 
     // True when the turret the rider mans declares a stabilised sight (`view.stabilizer`). The camera
@@ -185,7 +192,7 @@ public final class SeatCameraAnchor {
         double y = Math.toRadians(turretYaw);
         double p = Math.toRadians(pitch);
         Vec3 local = new Vec3(-Math.sin(y) * Math.cos(p), -Math.sin(p), Math.cos(y) * Math.cos(p));
-        Vec3 tilted = vehicle.tiltVehicleLocal(local, partialTick);
+        Vec3 tilted = vehicle.tiltRigLocal(local, partialTick);
         float worldYaw = Mth.rotLerp(partialTick, vehicle.yRotO, vehicle.getYRot());
         return tilted.yRot(-worldYaw * (float) (Math.PI / 180.0));
     }
@@ -269,7 +276,7 @@ public final class SeatCameraAnchor {
     // Vehicle-local -> world: apply the chassis's visual pitch/roll FIRST (the rig is rigidly attached
     // to the body), then the vehicle yaw + position (existing seat-offset convention).
     private static Vec3 toWorld(VehicleWheelEntity vehicle, Vec3 local) {
-        Vec3 tilted = vehicle.tiltVehicleLocal(local, 1.0f);
+        Vec3 tilted = vehicle.tiltRigLocal(local, 1.0f);
         Vec3 rotated = tilted.yRot((float) Math.toRadians(-vehicle.getYRot()));
         return rotated.add(vehicle.getX(), vehicle.getY(), vehicle.getZ());
     }
@@ -282,7 +289,7 @@ public final class SeatCameraAnchor {
         double py = Mth.lerp(partialTick, vehicle.yo, vehicle.getY());
         double pz = Mth.lerp(partialTick, vehicle.zo, vehicle.getZ());
         float yaw = Mth.rotLerp(partialTick, vehicle.yRotO, vehicle.getYRot());
-        Vec3 rotated = vehicle.tiltVehicleLocal(local, partialTick)
+        Vec3 rotated = vehicle.tiltRigLocal(local, partialTick)
                 .yRot((float) Math.toRadians(-yaw));
         return rotated.add(px, py, pz);
     }

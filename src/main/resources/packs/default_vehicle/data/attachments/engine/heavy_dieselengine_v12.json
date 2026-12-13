@@ -65,11 +65,9 @@
   "fuel": "diesel",
   "max fuel consumption": 0.0559,
   "recipe": [
-    "minecraft:iron_block 8",
-    "minecraft:iron_ingot 20",
-    "minecraft:redstone 16",
-    "minecraft:coal 12",
-    "minecraft:gold_ingot 6",
-    "minecraft:flint_and_steel 1"
+    "minecraft:iron_block 4",
+    "minecraft:iron_ingot 24",
+    "minecraft:flint_and_steel 2",
+    "minecraft:redstone 24"
   ]
 }

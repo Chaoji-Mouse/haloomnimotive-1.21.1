@@ -28,7 +28,12 @@ public record DismountVehiclePayload() implements CustomPacketPayload {
     public static void handle(DismountVehiclePayload payload, IPayloadContext context) {
         context.enqueueWork(() -> {
             if (context.flow().isServerbound() && context.player() instanceof ServerPlayer player) {
-                if (player.getVehicle() instanceof VehicleWheelEntity) {
+                if (player.getVehicle() instanceof VehicleWheelEntity vehicle) {
+                    // A rider whose seat was taken from under them (forced swap) is attached only as a transient
+                    // entry: they must leave even if they happen to be holding Shift.
+                    if (vehicle.isBeingEjected(player)) {
+                        vehicle.allowForcedDismount();
+                    }
                     player.stopRiding();
                 }
             }

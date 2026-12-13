@@ -19,5 +19,10 @@ public record WeaponEntry(
         @Nullable TurretView muzzle,
         @Nullable ResourceLocation crosshair,
         @Nullable ResourceLocation crosshairCenterDot,
-        @Nullable TurretTraverse traverse) {
+        @Nullable CrosshairDef crosshairDef,
+        @Nullable TurretTraverse traverse,
+        // This ENTRY's effective `animation info` at the moment it was selected: the chain up to (and
+        // including) the layer that contributed this weapon. Switching weapons on a station therefore
+        // also switches clips/aim grants, exactly like it switches view and muzzle.
+        AnimationInfo animationInfo) {
 }

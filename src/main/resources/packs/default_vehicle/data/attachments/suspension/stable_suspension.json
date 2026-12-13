@@ -11,7 +11,7 @@
     "max lock ratio":0.9
   },
   "recipe":[
-    "minecraft:iron_ingot 5",
-    "minecraft:slime_ball 3"
+    "minecraft:iron_ingot 8",
+    "minecraft:slime_ball 8"
   ]
 }

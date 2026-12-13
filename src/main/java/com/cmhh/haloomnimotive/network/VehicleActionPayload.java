@@ -23,7 +23,12 @@ import net.neoforged.neoforge.network.handling.IPayloadContext;
 //                    server is the only judge: a wrong arrow reshuffles the group, completing it is what
 //                    actually repairs the part;
 //   "open"         - open the vehicle GUI itself (the E key while riding; sneak-right-click opens it directly);
-//   "storage"      - open `key`'s cargo hold as the matching vanilla container.
+//   "storage"      - open `key`'s cargo hold as the matching vanilla container;
+//   "cruise"       - the DRIVER's speed-stabiliser key (sneak / Shift) went down ("1") or up ("0"). It needs
+//                    its own bit because vanilla CONSUMES the sneak flag while riding (LocalPlayer.rideTick
+//                    clears input.shiftKeyDown, and Player.rideTick clears the shared flag server-side), so
+//                    neither isShiftKeyDown() nor the input packet can carry a HELD sneak. See
+//                    VehicleWheelEntity.cruiseKey and docs/new-physics.md §12.
 // Every action re-sends the panel afterwards, so an ignored action simply leaves the screen unchanged.
 public record VehicleActionPayload(int entityId, String action, String key) implements CustomPacketPayload {
     public static final String REFRESH = "refresh";
@@ -31,6 +36,7 @@ public record VehicleActionPayload(int entityId, String action, String key) impl
     public static final String REPAIR_STEP = "repair_step";
     public static final String OPEN = "open";
     public static final String STORAGE = "storage";
+    public static final String CRUISE = "cruise";
 
     public static final Type<VehicleActionPayload> TYPE =
             new Type<>(ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "vehicle_action"));
@@ -67,6 +73,14 @@ public record VehicleActionPayload(int entityId, String action, String key) impl
                 case REPAIR_STEP -> vehicle.stepRepairCode(player, payload.key());
                 case OPEN -> vehicle.openVehicleMenu(player);
                 case STORAGE -> vehicle.openPartStorage(player, payload.key());
+                // The driver's stabiliser key. Only the driver may move it: a passenger holding sneak must not
+                // take the accelerator away from the driver. (Both sides then read the same field; see
+                // VehicleWheelEntity.cruiseKey.)
+                case CRUISE -> {
+                    if (vehicle.getControllingPassenger() == player) {
+                        vehicle.setCruiseKey("1".equals(payload.key()));
+                    }
+                }
                 default -> {
                 }
             }

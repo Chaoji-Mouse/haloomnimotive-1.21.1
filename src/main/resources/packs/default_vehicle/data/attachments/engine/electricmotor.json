@@ -1,31 +1,31 @@
 {
   "id": "electricmotor",
   "tag": "car engine",
-  "icon":"default_vehicle:textures/hud/engine.png",
+  "icon": "default_vehicle:textures/hud/engine.png",
   "mass": 500,
   "health": 20,
-  "reliability": -0.20,
+  "reliability": -0.2,
   "acceleration phase": [
     {
-      "speed": 0,
+      "speed": 0.0,
       "acceleration": 8.7
     },
     {
-      "speed": 40,
+      "speed": 28.2,
       "acceleration": 9.3
     },
     {
-      "speed": 80,
+      "speed": 56.4,
       "acceleration": 10.1
     },
     {
-      "speed": 120,
+      "speed": 84.6,
       "acceleration": 0
     }
   ],
   "engine": {
     "idle rpm": 800,
-    "redline": 12000,
+    "redline": 8475,
     "torque": [
       {
         "rpm": 1000,
@@ -36,8 +36,8 @@
         "torque": 900
       },
       {
-        "rpm": 12000,
-        "torque": 375
+        "rpm": 8475,
+        "torque": 639.4
       }
     ]
   },
@@ -52,7 +52,8 @@
   "max fuel consumption": 0.03,
   "recipe": [
     "minecraft:copper_block 2",
-    "minecraft:iron_ingot 6",
+    "minecraft:iron_block 2",
+    "minecraft:iron_ingot 8",
     "minecraft:redstone 12",
     "minecraft:gold_ingot 4"
   ]

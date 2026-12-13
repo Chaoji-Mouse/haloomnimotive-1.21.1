@@ -126,6 +126,15 @@ tasks.named('processResources').configure {
     }
 }
 
+// Ship the license texts in the jar root: MIT requires the copyright + permission notice in every
+// copy of the software, and the default_vehicle content pack is licensed separately (non-commercial),
+// so both texts have to travel with the jar - a bare mods.toml license string is not enough.
+tasks.named('jar').configure {
+    from('LICENSE')
+    from('LICENSE-ASSETS')
+    from('NOTICE')
+}
+
 // Sets up a dependency configuration called 'localRuntime'.
 // This configuration should be used instead of 'runtimeOnly' to declare
 // a dependency that will be present for runtime testing but that is
@@ -142,6 +151,11 @@ dependencies {
 
     // GeckoLib animation library (prerequisite mod)
     implementation "software.bernie.geckolib:geckolib-neoforge-${minecraft_version}:${geckolib_version}"
+
+    // PlayerAnimator (player animation library, prerequisite mod) - the jar is checked into ./libs because it is
+    // not on any maven repo we consume. `implementation` puts it on the compile AND dev-runtime classpath;
+    // for a plain `runClient` the same jar also has to sit in run/mods (the run directory is gitignored).
+    implementation files("libs/player-animation-lib-forge-${playeranimator_version}.jar")
 
     // Example optional mod dependency with JEI
     // The JEI API is declared for compile time use, while the full JEI artifact is used at runtime

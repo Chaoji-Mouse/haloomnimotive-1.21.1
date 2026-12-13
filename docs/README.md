@@ -19,11 +19,13 @@
 | [attachmentsdatasample.md](attachmentsdatasample.md) | **配件数据规范**：每个配件类型的可填字段与含义（轮胎 / 引擎 / 变速箱 / 涡轮 / 悬挂 / 炮塔 / 电子设备） | 写配件 JSON 时（**必读**） |
 | [m12datasample.md](m12datasample.md) | **底盘数据规范**：底盘字段、附件槽位表、座位与外观 | 写底盘 JSON 时（**必读**） |
 | [m12-animation.md](m12-animation.md) | 动画：GeckoLib 骨骼 / 动画名约定 / 轮子与炮塔动画驱动 | 做模型动画时 |
+| [animation-info.md](animation-info.md) | **`animation info` 规范**：状态→clip 名映射、`roll yaw`/`roll pitch` 轴授权、槽位底盘骨跟随炮塔、装填/射击时间轴 | 配炮塔/武器动画时（**必读**） |
 | [physics.md](physics.md) | **已归档**：M12 早期驾驶物理（S1-2 版，仅作历史参考） | 回溯旧实现时 |
 | [roadmap.md](roadmap.md) | **开发序列**（当前 15 项，含每项目标 / 前置依赖 / 现状与风险）、阶段映射（追溯阶段 S0–S5、繁荣阶段 S6+）、已确认决策、依赖提示与待决策项 | 规划进度时 |
 | [design.md](design.md) | 规范：命名、代码分层、注册、包格式约定、翻译键 | 写代码时 |
 | [dev-guide.md](dev-guide.md) | 开发指南：环境、构建运行、网络 / 代理问题解决记录 | 环境搭建时 |
 | [devlog.md](devlog.md) | 开发日志：按时间记录每一步开发过程 | 回溯开发时 |
+| [license.md](license.md) | **协议**：MIT（代码）+ 默认载具包资源禁商用的范围划分、允许/禁止清单、风险清单 R1–R9 | 发布 / 分发 / 被问"能不能商用"时必读 |
 
 ## 建议阅读顺序
 
@@ -42,7 +44,7 @@
 | 写一个新配件（轮胎/引擎/变速箱/涡轮/悬挂/炮塔…） | [attachmentsdatasample.md](attachmentsdatasample.md) |
 | 给引擎配 / 换声音 | [engine-sound.md](engine-sound.md) |
 | 写一个新底盘 / 加附件槽位 | [m12datasample.md](m12datasample.md) |
-| 做模型动画 | [m12-animation.md](m12-animation.md) |
+| 做模型动画 | [m12-animation.md](m12-animation.md) → [animation-info.md](animation-info.md) |
 | 改炮塔武器的弹药/弹匣/爆炸 | [attachmentsdatasample.md](attachmentsdatasample.md) 的 `m41hmg` 段 |
 
 ## 核心术语表
@@ -76,7 +78,7 @@
 
 **开发主线**：当前处于**追溯阶段**，先实现**疣猪号基本驾驶与物理**并泛化为**通用载具 `vehicle_wheel` + 内容包框架**（S1-2，重量 + 4 向 G 抓地的半拟真轮式物理；内容包机制见 [architecture.md](architecture.md) §4），再回头做**两个方块 GUI 与疣猪号 3 项改装、车钥匙系统**（S1-3，GUI 需渲染疣猪号模型）；后续按 S3 履带 → S4 直升机 → S5 固定翼 → 繁荣阶段 S6 幽灵物理推进（见 [roadmap.md](roadmap.md)）。
 
-**技术栈**：NeoForge 21.1.248 / MC 1.21.1 / Java 21 / ModDevGradle / GeckoLib 4.8.1，包 `com.cmhh.haloomnimotive`，协议 ARR。
+**技术栈**：NeoForge 21.1.248 / MC 1.21.1 / Java 21 / ModDevGradle / GeckoLib 4.8.1，包 `com.cmhh.haloomnimotive`，协议 **MIT（本体代码）+ 默认载具包资源保留所有权利、禁止商用**（`LICENSE` / `LICENSE-ASSETS`）。
 
 **注意**：文档中标注「待定 / 待设计 / 待决策 / 待补充」的内容为未定稿规划，实现前应与作者确认，勿擅自定稿。一切更改请记录到日志
 

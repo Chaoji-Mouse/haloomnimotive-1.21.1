@@ -1,7 +1,7 @@
 {
   "id": "dieselengine_v12",
   "tag": "car engine",
-  "icon":"default_vehicle:textures/hud/engine_v12.png",
+  "icon": "default_vehicle:textures/hud/engine_v12.png",
   "mass": 480,
   "health": 26,
   "reliability": -0.12,
@@ -12,29 +12,29 @@
   },
   "acceleration phase": [
     {
-      "speed": 0,
+      "speed": 0.0,
       "acceleration": 7.8
     },
     {
-      "speed": 40,
+      "speed": 27.1,
       "acceleration": 11.1
     },
     {
-      "speed": 80,
+      "speed": 54.2,
       "acceleration": 5.6
     },
     {
-      "speed": 120,
+      "speed": 81.3,
       "acceleration": 4.0
     },
     {
-      "speed": 150,
+      "speed": 101.6,
       "acceleration": 0
     }
   ],
   "engine": {
     "idle rpm": 800,
-    "redline": 5300,
+    "redline": 3743,
     "torque": [
       {
         "rpm": 1000,
@@ -45,19 +45,17 @@
         "torque": 1050
       },
       {
-        "rpm": 5300,
-        "torque": 640
+        "rpm": 3743,
+        "torque": 822.4
       }
     ]
   },
   "fuel": "diesel",
   "max fuel consumption": 0.0294,
   "recipe": [
-    "minecraft:iron_block 5",
-    "minecraft:iron_ingot 14",
-    "minecraft:redstone 12",
-    "minecraft:coal 8",
-    "minecraft:gold_ingot 4",
-    "minecraft:flint_and_steel 1"
+    "minecraft:iron_block 2",
+    "minecraft:iron_ingot 12",
+    "minecraft:flint_and_steel 1",
+    "minecraft:redstone 12"
   ]
 }

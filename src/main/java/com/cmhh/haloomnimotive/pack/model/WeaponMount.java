@@ -27,10 +27,17 @@ public record WeaponMount(
         PartAppearance mount,
         @Nullable PartAppearance weapon,
         @Nullable TurretTraverse traverse,
+        // The station's effective `animation info` (chassis slot -> mount -> weapon / cover, child wins per
+        // field; see AnimationInfo). The render layer reads it per MOUNT to decide whether that part's own
+        // top-level bone follows the yaw and whether its `barrel*` bone follows the pitch - the data-driven
+        // replacement for the hardcoded "always aim the mount, never the child weapon" rule. Never null:
+        // a station that authored nothing keeps AnimationInfo.EMPTY (old behaviour).
+        AnimationInfo animationInfo,
         @Nullable TurretView view,
         @Nullable TurretView muzzle,
         @Nullable ResourceLocation crosshair,
         @Nullable ResourceLocation crosshairCenterDot,
+        @Nullable CrosshairDef crosshairDef,
         List<WeaponDef> weapons,
         // One entry per weapon above, carrying that contribution layer's resolved data.
         List<WeaponEntry> entries,
@@ -61,7 +68,8 @@ public record WeaponMount(
     public WeaponEntry entry(int index) {
         if (this.entries.isEmpty()) {
             return new WeaponEntry(this.weapons.isEmpty() ? null : this.weapons.get(0), aimPart(),
-                    this.view, this.muzzle, this.crosshair, this.crosshairCenterDot, this.traverse);
+                    this.view, this.muzzle, this.crosshair, this.crosshairCenterDot, this.crosshairDef,
+                    this.traverse, this.animationInfo);
         }
         int i = Math.max(0, Math.min(this.entries.size() - 1, index));
         return this.entries.get(i);

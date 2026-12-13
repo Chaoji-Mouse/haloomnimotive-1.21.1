@@ -409,12 +409,13 @@ public final class EngineSoundManager {
             ACTIVE.put(id, active);
         }
 
-        // --- Engine runs only while someone is in the driver's seat ---
-        // An unattended vehicle has its engine OFF, so its loops are stopped rather than left running. The
-        // state object stays (with no voices) so that the mount that follows can be recognised as a RISING
-        // edge and fire the start one-shot exactly once.
-        boolean hasDriver = vehicle.hasDriver();
-        if (!hasDriver) {
+        // --- The engine exists only while the IGNITION is on ---
+        // Off = nobody aboard (the key is off, see VehicleWheelEntity.updateEngineStart), so the loops are
+        // stopped rather than left running. The state object stays (with no voices) so that the key-on that
+        // follows can be recognised as a RISING edge and fire the start one-shot exactly once. Keyed on the
+        // ignition rather than on the driver seat so a crew that changes seats keeps hearing its engine.
+        boolean ignition = vehicle.isIgnitionOn();
+        if (!ignition) {
             if (active.voicesRunning || active.startFired) {
                 // Killing the ignition should also release the ignition SOUND rather than cut it, so the
                 // start-up fades out along with the engine it belongs to.

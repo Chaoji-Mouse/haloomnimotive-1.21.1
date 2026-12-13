@@ -3,8 +3,16 @@
   "tag": "medium weapon",
   "model": "default_vehicle:geo/appearance/turret_hmg.json",
   "texture": "default_vehicle:textures/appearance/turret_hmg.png",
-  "crosshair": "default_vehicle:textures/hud/crosshair_hmg.png",
-  "crosshair center dot": "default_vehicle:textures/hud/center_dot1.png",
+  "crosshair":{
+    "center dot":"default_vehicle:textures/hud/center_dot1.png",
+    "outer":{
+      "way":"x-cross",
+      "left-top":"default_vehicle:textures/hud/crosshair_hmg1.png",
+      "right-top":"default_vehicle:textures/hud/crosshair_hmg2.png",
+      "left-bottom":"default_vehicle:textures/hud/crosshair_hmg3.png",
+      "right-bottom":"default_vehicle:textures/hud/crosshair_hmg4.png"
+    }
+  },
   "animation": "default_vehicle:animations/turret_hmg.animation.json",
   "icon":"default_vehicle:textures/hud/hmg.png",
   "mass": 100,
@@ -89,9 +97,9 @@
     "fire":"fire"
   },
   "recipe":[
-    "minecraft:iron_ingot 27",
-    "minecraft:slime_ball 6",
+    "minecraft:iron_ingot 24",
+    "minecraft:slime_ball 1",
     "minecraft:leather 1",
-    "minecraft:redstone 32"
+    "minecraft:redstone 4"
   ]
 }

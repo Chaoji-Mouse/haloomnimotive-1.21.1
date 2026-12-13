@@ -1,5 +1,15 @@
 package com.cmhh.haloomnimotive.entity.client;
 
+import com.cmhh.haloomnimotive.pack.model.CrosshairDef;
+
+import net.minecraft.resources.ResourceLocation;
+
+import java.util.Map;
+
+import java.util.HashMap;
+
+import java.io.InputStream;
+
 import com.cmhh.haloomnimotive.HaloOmniMotive;
 import com.cmhh.haloomnimotive.HaloOmniMotiveClient;
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
@@ -124,39 +134,112 @@ public final class GunnerCrosshair {
             return; // the mount/weapon gates the crosshair via its `crosshair` field; absent = never drawn
         }
         WeaponEntry entry = mount.entry(vehicle.selectedWeaponIndex(mount.slotIndex(), mount.weapons().size()));
-        if (entry.crosshair() == null) {
-            return;
+        CrosshairDef def = entry.crosshairDef();
+        boolean spread = def != null && def.hasOuter();
+        if (!spread && entry.crosshair() == null) {
+            return; // this weapon declares no reticle at all
         }
-        // Where the (near-hitscan) round actually stops. Shared with the scoped camera, which looks at
-        // this exact point so the projected marker sits at the screen centre.
+        // Where the (near-hitscan) round would stop. Shared with the scoped camera, which looks at this exact
+        // point so the reticle keeps marking the real impact.
         Vec3 hit = impactPoint(mc, vehicle, seat, mount, partialTick);
         if (hit == null) {
             return; // muzzle/mount not resolvable this frame
         }
         int[] scr = project(mc, hit);
         if (scr == null) {
-            return; // behind the camera
+            return; // behind the camera: nothing to spread toward
         }
-        int w = mc.getWindow().getGuiScaledWidth();
-        int h = mc.getWindow().getGuiScaledHeight();
-        if (scr[0] < 0 || scr[0] >= w || scr[1] < 0 || scr[1] >= h) {
-            return; // impact outside the viewport: hide rather than clamp (it is not at the edge)
-        }
-        int x = scr[0] - CROSSHAIR_HALF;
-        int y = scr[1] - CROSSHAIR_HALF;
+        // Keep the reticle reading heat: white -> red as the gun approaches its heat cap.
+        float heat = Mth.clamp(vehicle.turretHeatFraction(mount.slotIndex()), 0.0f, 1.0f);
         // The blit's position_tex shader does not manage blend state and RenderGuiEvent.Post runs with
-        // blending off - enable alpha blending around the blit only, so a transparent crosshair PNG
-        // renders correctly and blending does not leak to other Post subscribers.
+        // blending off - enable alpha blending around the blits only.
         RenderSystem.enableBlend();
         RenderSystem.defaultBlendFunc();
-        // Keep the reticle itself reading heat too: white -> red as the gun approaches its heat cap, on
-        // top of the frame-based heat bar at the fixed centre crosshair. Per station: this gunner's gun.
-        float heat = Mth.clamp(vehicle.turretHeatFraction(mount.slotIndex()), 0.0f, 1.0f);
         RenderSystem.setShaderColor(1.0f, 1.0f - heat, 1.0f - heat, 1.0f);
-        gui.blit(entry.crosshair(), x, y, 0, 0.0f, 0.0f, CROSSHAIR_SIZE, CROSSHAIR_SIZE,
-                CROSSHAIR_SIZE, CROSSHAIR_SIZE);
+        if (spread) {
+            // SPREAD reticle: centred on the SCREEN CENTRE, each `outer` piece pushed outward by the predicted
+            // impact's offset. Its key words decide which way it is pushed ("left"/"right" sideways,
+            // "top"/"bottom" vertically), so the ring opens up exactly as far as the shot deviates and its
+            // outer edge sits where the old projected marker used to be drawn. No clamping: a far-away impact
+            // opens the ring past the screen edge.
+            int cx = mc.getWindow().getGuiScaledWidth() / 2;
+            int cy = mc.getWindow().getGuiScaledHeight() / 2;
+            // ONE uniform spread radius for every piece: the distance from the screen centre to the predicted
+            // impact. The pieces therefore always sit on a CIRCLE of that radius (plus their own base offset), so
+            // the reticle opens as a ring instead of stretching into a rectangle.
+            double radius = Math.hypot(scr[0] - cx, scr[1] - cy);
+            for (Map.Entry<String, ResourceLocation> piece : def.outer().entrySet()) {
+                String key = piece.getKey();
+                int sx = key.contains("left") ? -1 : key.contains("right") ? 1 : 0;
+                int sy = key.contains("top") ? -1 : key.contains("bottom") ? 1 : 0;
+                int[] size = textureSize(mc, piece.getValue());
+                // The piece's own offset inside the intact reticle (half its size along the axes it is on) is its
+                // base: at zero spread the authored pieces reassemble exactly, and the spread then scales that
+                // whole offset outward by (base + radius) / base.
+                double baseX = sx * size[0] / 2.0;
+                double baseY = sy * size[1] / 2.0;
+                double base = Math.hypot(baseX, baseY);
+                if (base < 1.0e-4) {
+                    drawCentred(mc, gui, piece.getValue(), cx, cy); // no direction in its key: stays centred
+                    continue;
+                }
+                double scale = (base + radius) / base;
+                int px = cx + (int) Math.round(baseX * scale);
+                int py = cy + (int) Math.round(baseY * scale);
+                drawCentred(mc, gui, piece.getValue(), px, py);
+            }
+        } else {
+            int x = scr[0] - CROSSHAIR_HALF;
+            int y = scr[1] - CROSSHAIR_HALF;
+            if (x < 0 || y < 0 || x + CROSSHAIR_SIZE > mc.getWindow().getGuiScaledWidth()
+                    || y + CROSSHAIR_SIZE > mc.getWindow().getGuiScaledHeight()) {
+                RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+                RenderSystem.disableBlend();
+                return; // legacy single texture: hidden rather than clamped, it is not at the edge
+            }
+            gui.blit(entry.crosshair(), x, y, 0, 0.0f, 0.0f, CROSSHAIR_SIZE, CROSSHAIR_SIZE,
+                    CROSSHAIR_SIZE, CROSSHAIR_SIZE);
+        }
         RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f); // never leak a tint into other Post handlers
         RenderSystem.disableBlend();
+    }
+
+    // Native pixel size of a HUD texture, read once from the PNG header (the reticle pieces are 8x8 / 8x16
+    // crops, so one fixed size would distort them).
+    private static final Map<ResourceLocation, int[]> TEXTURE_SIZES = new HashMap<>();
+
+    private static int[] textureSize(Minecraft mc, ResourceLocation texture) {
+        int[] cached = TEXTURE_SIZES.get(texture);
+        if (cached != null) {
+            return cached;
+        }
+        int[] size = {CROSSHAIR_SIZE, CROSSHAIR_SIZE};
+        try (InputStream stream = mc.getResourceManager().open(texture)) {
+            byte[] header = stream.readNBytes(24);
+            if (header.length == 24 && header[12] == 'I' && header[13] == 'H' && header[14] == 'D'
+                    && header[15] == 'R') {
+                size[0] = ((header[16] & 0xFF) << 24) | ((header[17] & 0xFF) << 16) | ((header[18] & 0xFF) << 8)
+                        | (header[19] & 0xFF);
+                size[1] = ((header[20] & 0xFF) << 24) | ((header[21] & 0xFF) << 16) | ((header[22] & 0xFF) << 8)
+                        | (header[23] & 0xFF);
+                if (size[0] <= 0 || size[0] > 512) {
+                    size[0] = CROSSHAIR_SIZE;
+                }
+                if (size[1] <= 0 || size[1] > 512) {
+                    size[1] = CROSSHAIR_SIZE;
+                }
+            }
+        } catch (Exception ignored) {
+            // unreadable: keep the classic 16x16 size, the texture manager will still draw something
+        }
+        TEXTURE_SIZES.put(texture, size);
+        return size;
+    }
+
+    // Blit `texture` centred on a GUI point at its native size.
+    private static void drawCentred(Minecraft mc, GuiGraphics gui, ResourceLocation texture, int px, int py) {
+        int[] size = textureSize(mc, texture);
+        gui.blit(texture, px - size[0] / 2, py - size[1] / 2, 0, 0.0f, 0.0f, size[0], size[1], size[0], size[1]);
     }
 
     // Replay LargeCaliberBulletEntity's airborne flight from the muzzle: 20 Hz, gravity 9.81, no air drag,

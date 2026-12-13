@@ -3,8 +3,14 @@
   "tag": "light weapon",
   "model": "default_vehicle:geo/appearance/m808_lmg.json",
   "texture": "default_vehicle:textures/appearance/m808_lmg.png",
-  "crosshair": "default_vehicle:textures/hud/crosshair_lmg.png",
-  "crosshair center dot": "default_vehicle:textures/hud/center_dot1.png",
+  "crosshair":{
+    "center dot":"default_vehicle:textures/hud/center_dot1.png",
+    "outer":{
+      "way":"horziontal",
+      "left":"default_vehicle:textures/hud/crosshair_lmg1.png",
+      "right":"default_vehicle:textures/hud/crosshair_lmg2.png"
+    }
+  },
   "animation": "",
   "icon":"default_vehicle:textures/hud/hmg.png",
   "mass": 50,
@@ -73,9 +79,8 @@
     "fire":"fire"
   },
   "recipe":[
-    "minecraft:iron_ingot 27",
-    "minecraft:slime_ball 6",
+    "minecraft:iron_ingot 16",
     "minecraft:leather 1",
-    "minecraft:redstone 32"
+    "minecraft:redstone 2"
   ]
 }

@@ -1,0 +1,7 @@
+Default Vehicle Content Pack - NOT MIT
+
+Every file in this folder is All Rights Reserved / non-commercial use only.
+It is NOT covered by the MIT license of Halo OmniMotive.
+
+Copyright (c) 2026 CMHH. All rights reserved.
+See LICENSE-ASSETS in the mod jar / repository root for the full terms.

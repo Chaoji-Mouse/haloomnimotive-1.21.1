@@ -7,7 +7,8 @@
   "reliability": -0.1,
   "tank size": 500,
   "recipe":[
-    "minecraft:iron_ingot 8"
+    "minecraft:iron_ingot 8",
+    "minecraft:copper_ingot 1"
   ]
 
 }

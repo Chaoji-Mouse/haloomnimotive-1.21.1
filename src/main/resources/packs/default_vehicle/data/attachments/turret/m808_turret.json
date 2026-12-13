@@ -37,9 +37,12 @@
     "reload": "reload"
   },
   "recipe":[
-    "minecraft:iron_ingot 27",
+    "minecraft:iron_block 6",
+    "minecraft:iron_ingot 16",
     "minecraft:slime_ball 6",
-    "minecraft:leather 1",
-    "minecraft:redstone 32"
+    "minecraft:leather 4",
+    "minecraft:gold_ingot 4",
+    "minecraft:redstone 32",
+    "minecraft:glass 4"
   ]
 }

@@ -8237,3 +8237,3609 @@ public boolean causeFallDamage(float fallDistance, float multiplier, DamageSourc
 **未做游戏内验证**（需重新构建后进游戏看两侧裙板是否对称）。
 **遗留**：`[112]` 与 `[114]` 两个 -X cube 没有对应体（`114` 还是 `127` 的完全重复），这次没动它们；
 要彻底对称得删掉 `114`、给 `112` 补一个 +X 孪生。
+
+---
+
+### 2026-11-12 — `animation info` 落地：炮塔/炮管旋转改为数据驱动 + reload clip
+
+**需求（用户）**：检查并落实 `animation info` 字段，用它规范炮塔/武器动画；把原本写死在代码里的
+"炮塔转 yaw / 炮管转 pitch" 改成由此字段控制；顺带检查还有哪些地方需要它。
+用户就三个开工确认：① 轴授权（true=跟随该轴）；② idle/fire/reload 全实现，**装填进度同步到客户端**；
+③ 槽位绑定的底盘骨（m808 `turret2`/`turret2_base`）要跟随该站 yaw；④ 只修 m808can 的 JSON 语法与拼写，
+缺失资产由作者自己补。
+
+**开工前勘察（关键发现）**
+- `animation info` 在 7 个 JSON 里存在，但 **Java 侧零解析**——它一直是完全的**死数据**。
+  真正驱动动画的是硬编码：`TurretPartAnimation` 只认 clip 名 `idle`/`fire`，`applyAim` 无条件
+  yaw 转顶层骨、pitch 转 `barrel*` 直接子骨。
+- **`m808can.json` 语法非法**（`"anmiation info":{...}` 后缺逗号），Gson 在 line 168 抛
+  `Unterminated object` → `parseAttachmentFile` 只记一条 error，**整个 m808 主炮配件静默消失**。
+  同文件还有拼写 `anmiation` 与重复的 `"armor"` 键。扫全部 126 个包 JSON，只有这一个不合法。
+- 三个配件的资产引用是断的（静默降级）：`m247lmg` 的 `textures/appearance/m808_lmg.png`、
+  `m79roc` 的 `animations/turret_roc.animation.json`、`xm250grn` 的
+  `geo/appearance/weapon/xm250grn.json`（实际文件叫 `geo/appearance/turret_grn.json`）。
+  **按用户要求本轮不修**，留给作者补资产。
+
+**改动**
+
+数据模型：
+- `pack/model/AnimationInfo.java`（**新增**）：`idleClip`/`fireClip`/`reloadClip` +
+  `rollYaw`/`rollPitch`（`Boolean`，可空）+ `merge(parent, child)` 逐字段 child-wins。
+  `EMPTY` 是"显式什么都不授权"的恒等元；`followYaw()`/`followPitch()` 把**整条链都没写**读成允许
+  （所以老数据行为不变），`yawGrant()` 返回**原始**值供"必须显式 opt-in"的场合用。
+- `PartAppearance` + `AttachmentDef` + `AttachmentBinding` + `WeaponMount` + `WeaponEntry`
+  各加一个 `animationInfo` 字段（binding 里是合并后的结果，`WeaponEntry` 记住"选这把武器时"的有效值）。
+
+解析与合并（`PackManager`）：
+- `parseAnimationInfo(JsonObject)`：配件 / 槽位通用；`parseCoverAnimationInfo(coverBlock)`：槽位 `cover` 层。
+  键是 `idle`/`fire`/`reload`/`roll yaw`/`roll pitch`，全部可选、坏值只丢那一个键。
+- `effectiveAnimationInfo(part, slot, parent)`：`槽位 → 父层配件 → 本配件 → 槽位 cover`，
+  逐字段最深一层优先（与 `TurretTraverse.merge` 同一套语义）。
+- `parseCoverView` 新增跳过 `animation info` 与 `attachments`：否则它们会被当成第一人称 view 字段塞进镜头补丁。
+- `ResolvedVehicle` 新增 `Map<String,Integer> stationBones`（底盘骨 → 站号），在
+  `addTopLevelObbs` 里收集：**只有槽位自己写了 `"roll yaw": true`**、且该槽位的配件**没有可见模型**
+  （`model == null` 或 `visibility == false`）时才登记——否则配件模型已自转，底盘骨再转一次就是双倍。
+
+渲染：
+- `TurretPartAnimation` 重写为数据驱动：`apply(...)` 多了 `AnimationInfo` / `reloading` / `shotClock` /
+  `reloadProgress` 参数；clip 名从 `info` 取；`roll yaw`/`roll pitch` 决定 `applyAim` 是否施加该轴。
+  新增 `position` 关键帧通道（m808_turret 的 `reload` clip 全是 position），支持 clip 的 `"loop": true`，
+  一次性 `fire` clip 改为**每发重放一次**（用 `shotClock` 判窗口）而不是按住扳机时反复甩。
+  `reload` 的时间轴直接由 `reloadProgress` 0..1 驱动（`t = progress × clip.length`），clip 长度不必和
+  `reload time` 对齐，装填完 clip 正好走完。`resetBone` 也回正 position（用 `BoneSnapshot` 的原始 offset）。
+- `VehiclePartLayer`：挂载件按 `info.followYaw()/followPitch()` 决定转不转；子武器同理，不再无条件 0/0 之外
+  还固定跟随。**顺带修了一个渲染漏洞**：原先 `visibility:false` / 无模型的挂载件在 `preRender` 就被 `continue`
+  掉，于是它的**子武器永远不渲染**——m808 的座位架和 m274 的迷你炮塔都是这个形态，等于"炮不显示"。
+  现在不可见件也会登记到骨骼上（`PartBinding.visible`），只是跳过自己的模型、照常画子件。
+  另外底盘骨已经被 `applyStationBones` 转过时，挂载件/子件**不再重复施加 yaw**（`mountYawed`）。
+- `VehicleWheelModel`：新增 `applyStationBones`，把 `ResolvedVehicle.stationBones` 里的底盘骨按该站
+  `getTurretYaw(...)` 旋转（`rotY = restRotY - radians(yaw)`，与 `applyAim` 的 `YAW_SIGN = -1` 同号）。
+
+同步（不进 `SynchedEntityData`，遵守 design.md §3.1 铁律）：
+- `TurretState` 新增 `lastShotTick` 和 `reloadProgress()`。
+- `updateWeaponAmmoState` 在**已有的** `WEAPON_AMMO` tag 里多写两个**派生值**：
+  `rp` = 装填进度 0..1、`sl` = 距上一发多少秒（99 = 没开过火）。两者只在变化时重发。
+- `VehicleWheelEntity` 新增 `isReloading(slot)` / `reloadProgress(slot)` / `shotClock(slot)` 读这三个键。
+
+数据：
+- `m808can.json`：补上缺的逗号、`anmiation info` → `animation info`、删掉重复的第一个 `"armor"` 块
+  （保留 3/3/3/3/3/3 那份，即原文件里 Gson 实际生效的后者）。**这是唯一一处"以前根本加载不出来"的修复**：
+  改之前 m808 主炮整件不存在。
+- `base/m808.json` 的 `extra seats` 槽位本来就已经写了 `{"roll yaw": true, "idle": "idle"}`（数据早就在，
+  只是代码没读），本轮**未改数据**，改的是代码——现在这行真的会让 `turret2` 底盘骨跟随 1 号站 yaw。
+
+**新增：加载期校验（避免"静默不播"）**
+`animation info` 最大的坑是 clip 名写错时**完全没有反馈**——渲染器只是降级成"只转不播"，
+看起来和"这个配件本来就没动画"一模一样。`PackManager.warnMissingAnimationClips` 在解析配件时读一次
+该配件的动画文件，把**显式写出来的** clip 名逐个对照 `animations` 成员；缺失就 warn 一次
+（每个 配件+文件 组合只 warn 一次，不刷屏）。默认回退名（没写 `fire` 却回退到 `"fire"`）不参与校验，
+否则每个只有 idle 的配件都会被误报。
+
+实测：第一次跑起来报了 5 条，逐条核对后确认**全部是误报**（报的是 `fire`/`reload` 这两个
+"没写但会回退"的默认名），改成只校验显式名后归零，说明数据是对的。
+
+**未做 / 有意为之**
+- 缺失资产（§勘察第三条）按用户要求未动。
+- 底盘 `idle` clip 名仍写死 `"idle"`（底盘没有 `animation info` 块）——本轮范围是配件/槽位级；
+  底盘级若要支持，`BaseVehicleData` 加同一个字段即可，已在 devlog 记为后续项。
+- 座位/相机（`SeatCameraAnchor`）仍读同步的 yaw/pitch，不读"实际骨骼姿态"，所以底盘骨被锁死时**相机仍会跟瞄准转**。
+  这是既有设计（相机跟伺服角，不跟网格），本轮未改。
+
+**验证**
+- `./gradlew build` **BUILD SUCCESSFUL**；用 Gson 扫全部 126 个包 JSON：**0 个不合法**（修复前 1 个）。
+- `runServer` 启动：`Content packs loaded: 3 bases, 52 attachment files`，无 attachment 解析错误。
+- `runServer` 启动日志确认 **0 条 clip 缺失警告**（5 条误报修掉后）。
+- ⚠️ **未做游戏内目视验证**（需要人在驾驶位上看炮塔/炮管/装填动作）。要看的点：
+  ① m808 迷你炮塔座圈（底盘骨）是否随 1 号站转；② m808 主炮 `cannon_fire` 是否每发甩一次而不是连甩；
+  ③ `m808_turret` 的 `reload` clip 是否随装填进度走完；④ 其他炮塔与改动前观感一致。
+- ⚠️ 运行期读的是 `run/config/haloomnimotive/packs/...` 的磁盘副本（磁盘优先）；该副本已陈旧，
+  测试前要么删掉它，要么确认启动日志出现 `Bundled pack ... synced N new file(s)`。
+
+---
+
+### 2026-11-12 — 修复：悬空时踩刹车会让引擎空转（转速被顶到红线）
+
+**需求（用户）**："当载具悬空时踩刹车不应该导致引擎空转"。
+
+**根因**：腾空分支把**原始输入轴**当油门用，并且下游又取了绝对值。
+- `runPhysicsAndMove` 的空中分支：`throttleLevel = min(1, abs(zza))`、
+  `updateEngineSpeed(false, zza, ...)`；
+- `Powertrain.airborneRpm`：`target = idle + min(1, abs(throttle)) × (redline - idle)`。
+
+`zza` 是"前后轴"：前进时 **W = +1、S = −1**。取绝对值后 **S（刹车）也等于 1**，
+于是空中一踩刹车，转速目标直接变成红线，两处一起把"想减速"翻译成了"轰油门"。
+（接地分支是对的：它用 `reversing ? |zza| : max(0, zza)`，S 在前进时读作 0。）
+
+**改动**
+- `Powertrain.airborneRpm(pedal, rpm, dt)`：参数改名为 `pedal`，内部由 `min(1, |x|)` 改为
+  `min(1, max(0, x))`——**负值（刹车）一律读作 0**，并且不再悄悄接受未归一化的输入。
+- 新增 `VehicleWheelEntity.acceleratorPedal(driver, reversing, handbrake)`，作为**输入轴 → 踏板**的
+  **唯一转换点**（接地/腾空共用）：
+  `reversing ? max(0, -zza) : max(0, zza)`，手刹或无人 = 0。它同时修掉同族的第二处错误：
+  倒车时 **W 是刹车**，旧代码 `abs(zza)` 却把它读成满油门（只是倒车分支用的转速是齿比推导值，
+  所以以前只体现在引擎声的"有载"层和打滑空转上，没人注意到）。
+- `updateEngineSpeed(grounded, pedal, handbrake)`：形参改名 `pedal` 并写明契约是"归一化的
+  0..1 加速踏板"。三个调用点统一：两个接地分支传 `this.throttleLevel`（原本传 `driver.zza`），
+  腾空分支传 `airPedal` 并同时写 `throttleLevel`——所以**引擎音效的"有载/滑行"层也跟着不再被刹车骗到**。
+- 空中的刹车灯逻辑未动：`braking = handbrake || (S && 非倒车) || (W && 倒车)`，
+  正好与踏板的定义互补（踏板 > 0 ⟺ 没在刹车）。
+- 手刹（SPACE）保持原行为：空中也切断踏板、目标转速 = 怠速。
+
+**验证（数值探针，`tools` 外的一次性程序）**：用真实 `Powertrain` 跑 2 秒腾空，四种输入组合：
+
+| 输入 | 旧踏板 | 旧 rpm | 新踏板 | 新 rpm |
+| --- | --- | --- | --- | --- |
+| W（前进挡，油门） | 1.0 | 6998 | 1.0 | 6998 |
+| **S（前进挡，刹车）** | **1.0** | **6998** | **0.0** | **800** |
+| **W（倒挡，刹车）** | **1.0** | **6998** | **0.0** | **800** |
+| S（倒挡，油门） | 1.0 | 6998 | 1.0 | 6998 |
+
+**为什么不是"刹车时降转更快"**：真实车在空中离合分离，踩刹车只作用在轮上、与曲轴无关；
+踏板 0 时 `airborneRpm` 的目标本来就是怠速，所以表现为"松油回落"，
+只是不再被错误地当成全油门。没有新增状态、没有改受力，落地仍直接切回齿比推导值。
+
+**文档**：`powertrain.md` §1.4 的公式与说明改成"油门 = 加速踏板（0..1），不是输入轴"，
+并写明 S/W 在各自方向上是刹车、读作 0，附本次 bug 的结论。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 启动无异常。
+**未做游戏内验证**：需要在跳台上分别按 W / S / 空格看转速表与引擎声——预期只有 W（或倒车时的 S）
+能把转速拉起来，S（前进时）与空格都回怠速。
+
+---
+
+### 2026-11-12 — 落地 `roll` 字段（底盘 `angle per g` 数据化）
+
+**需求（用户）**："落实 m12 底盘中的 `roll` 字段，`angle per g` 参数改成目前的实际参数"。
+开工前确认三点：① 只放 `angle per g`，**`max angle` / `response` 不收**（继续硬编码）；
+② 填 **6**（代码里的 `TILT_DEG_PER_G`），**保留**按车重缩放；③ `motorcycle center of gravity` 保持独立顶层字段。
+
+**开工前勘察**
+- 全仓库（含 `run/config` 的磁盘副本、`bin`/`build`）**搜不到任何 `roll` 或 `angle per g`** ——
+  这不是"已存在但没接"，而是**新字段**。侧倾参数原本全写死在 `VehicleWheelEntity`：
+  `TILT_DEG_PER_G = 6.0`（再乘 `REF_MASS/mass`）、`MAX_TILT = 45°`、`TILT_RATE = 4/s`。
+- 文档有一处过时：`m12-animation.md` 的 §1 表格与 §4.1 标题还写着 **10°/g**（§5 参数表已是 6）。
+
+**改动**
+- `BaseVehicleData`：新增分量 `rollAnglePerG`，以及常量 `DEFAULT_ROLL_ANGLE_PER_G = 6.0`
+  （= 历史上所有底盘共用的那个硬编码值，未写 `roll` 的包行为完全不变）。
+- `PackManager.parseBaseFile`：解析 `"roll": { "angle per g": <number> }`。
+  缺块/缺键/非数字/NaN 一律回退 6.0，负值钳到 0（`"angle per g": 0` = 只跟地形、不吃 G 力）。
+- `VehicleWheelEntity`：
+  - 删掉常量 `TILT_DEG_PER_G`，改为按车解析的字段 `rollAnglePerG`（默认 6.0），在
+    `applyResolvedAttributes` 里从底盘读入；
+  - `tiltDegPerG()` → `rollAnglePerG × (REF_MASS / mass)`，**质量缩放保留**（用户确认）。
+  - `MAX_TILT = 45°` 与 `TILT_RATE = 4/s` **按用户要求保持硬编码**，注释写明为什么（对所有载具一致）。
+- 数据：`data/base/m12.json` 新增 `"roll": { "angle per g": 6 }`（放在 `storage` 之后）。
+  m274 / m808 不写 → 走默认 6，行为与改动前逐字一致。
+- 文档：
+  - `m12datasample.md`：`roll` 段完整说明（参考质量 3000、实际值 = 值×3000/车重、纯视觉、
+    0 的含义、为什么 max/response 不入数据）；
+  - `m12-animation.md`：§1 表格与 §4.1 的 **10°/g → 6°/g** 更正，§5 参数表的那行从
+    `TILT_DEG_PER_G` 改成 `roll.angle per g`（底盘数据字段）；
+  - `new-physics.md` §7：`tiltDegPerG()` 那行改为引用数据字段，并写明 45°/4/s 仍是常量；
+  - `GUIDE.md` §5.2 的 m12 示例补一行 `"roll": { "angle per g": 6 }`。
+
+**验证**
+- `./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 全部合法。
+- `runServer`：3 个底盘全部正常覆盖加载，无 `Failed to parse base file`。
+- 数值探针（直接读真实 JSON + 复刻解析回退）：m12 = 6.0（来自数据）、m274/m808 = 6.0（默认）；
+  m12（总重≈2865 kg）实际 `6.0 × 3000/2865 = 6.28°/g`，与旧行为一致。
+- ⚠️ **未做游戏内目视验证**：要看的是改 `angle per g` 之后过弯侧倾/刹车点头的幅度是否随之变化
+  （建议临时把 m12 改成 `"angle per g": 0` 与 `12` 各试一次，确认读的是数据而不是残留常量）。
+
+---
+
+### 2026-11-12 — 翻车机制：`roll.max lr roll` / `roll.max fb roll`（取消角度钳制）
+
+**需求（用户）**：`roll` 字段改成 `max lr roll`（左右最大倾角）+ `max fb roll`（前后最大倾角）；
+某方向倾角超过上限时载具**翻滚**——向翻滚方向位移、滚一圈后在立起来的位置恢复、翻滚全程驾驶员**无法操作**
+（转弯/油门/刹车），并**去掉角度限制**。数据：m12 填 45 / 60。
+
+**开工时的状态**：用户改过的 `roll` 块一开始没在磁盘上找到（我上一轮跑 `runServer` 时内置包把
+`run/config/...` 的副本同步覆盖了），确认后从 `src/.../base/m12.json` 读到新块，并且发现
+`angle per g` 已被移除——所以解析按"三个键都可选、各自缺省"处理，删掉 `angle per g` 不会改变倾斜比例。
+
+**改动**
+- `BaseVehicleData`：新增 `rollMaxLr` / `rollMaxFb`（缺省 45 / 60）与 `MAX_ROLL_LIMIT = 180`；
+  `rollAnglePerG` 保留（缺省 6）。
+- `PackManager`：解析 `roll.max lr roll` / `roll.max fb roll`，缺块/缺键/非数字/NaN 回退缺省，
+  负值钳 0，上界钳 180。**0 = 该轴永不翻车**。
+- `VehicleWheelEntity`：
+  - **删除 `MAX_TILT` 钳制**。倾角现在可以一路涨上去；只在**腾空**时保留 ±45° 的 sanity 上限
+    （空中射线打的是载具下方、不是它踩着的地面，不钳制会挂出 70° 的怪姿态），且**空中不会翻车**。
+  - 触发（仅服务端、仅接地、`rolloverSettle` 已归零）：用**平滑后**的 `visualRoll`/`visualPitch`
+    与阈值比较——玩家看到的角度越过上限的那一刻开始翻。
+  - 翻滚：20 tick（1 s）线性扫到 `dir×360`，另一根轴继续跟地形；`updatePhysics` 整个跳过
+    （所以油门/刹车/转向自然无效），速度改写成沿翻滚方向的 4 m/s，引擎回怠速。
+  - 竖直抬升 `h·(1−cos θ)`（h = 车体半高）：模型绕实体原点转，不抬的话有一半会穿进地里；
+    这个量在 180° 达到峰值、360° 正好归零。
+  - 结束：视觉角减去 `dir×360`（±360 与 0 同姿态，不减掉会让平滑把车"倒着转回来"）、
+    速度归零、`rolloverSettle = 20` tick 后才允许再次触发。
+  - 翻滚期间**不吃撞击伤害**（不因为打个滚把自己撞坏）。
+  - 方向约定按现有实现反推并核对：`+roll` = 向**右**侧倾 → 向右侧翻、位移方向 `yaw − 90`；
+    `+pitch` = **车头上扬** → 后仰翻、位移 `yaw + 180`。
+- 新增 `VehicleRolloverPayload(entityId, axis, dir, ticks)` 并注册（`playToClient`）。
+  翻滚是服务端决定、客户端无法从同步量推导的事件，单次下发；两端按同样 tick 数倒计时。
+  额外**单独发给驾驶员**——他的客户端在预测、不走跟踪流，漏发就完全看不到翻滚。
+- 远程观察者的视觉倾斜原本 10 Hz（隔 tick），翻滚时强制全速（18°/tick 隔 tick 会明显一顿）。
+
+**验证**
+- `./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 合法；`runServer` 正常加载 3 底盘、同步 1 个文件。
+- 数值探针（复刻公式）：45.2° 起翻、向右 → 角度 45→124→203→281→344→360，
+  抬升峰值 1.92 格、末帧回到 0，位移 4 格指向 `yaw−90`；前空翻 -61° 同理指向 `yaw`。
+- 解析探针：m12 = `6 / 45 / 60`（`angle per g` 缺失回退 6），m274/m808 全部走缺省。
+- ⚠️ **未做游戏内验证**。要看的点：① 平地正常行驶时**不再**出现 45° 夹住的感觉；
+  ② 上陡坡/侧坡超限 → 朝倒下方向翻 360°、位移约 4 格、翻滚中按键完全无效、落地后立起来；
+  ③ 旁观者看到的是同一次翻滚（而不是延迟/静止）；④ 翻滚中撞墙不掉血。
+
+**已知取舍 / 可再调**
+- 翻滚结束**速度归零**（"在立起来的位置恢复"按静止理解）。若想保留惯性/继续滑行，改 `tickRollover` 末行即可。
+- 翻滚是"定点动画"：不模拟重心/接触，靠 `h·(1−cos)` 抬升避免穿地；坡上翻完可能仍超阈值，
+  1 秒 settle 后会继续朝下翻（视作"滚下山坡"）。想禁止可在数据里把该轴写 0。
+- 翻滚时长 `ROLLOVER_TICKS = 20`、位移速度 `ROLLOVER_TRAVEL_SPEED = 4.0`、settle 20 都是代码常量
+  （用户只要求两个角度进数据）。
+
+#### 2026-11-12 追加 — 翻滚放慢 + 视角不跟转、平滑回正
+
+**需求（用户）**："侧翻旋转的速度慢点，视角不要跟着旋转，视角平滑回正"。
+
+**改动**
+- 翻滚时长 `ROLLOVER_TICKS` 20 → **40**（1 s → **2 s**，9°/tick）；位移速度 `ROLLOVER_TRAVEL_SPEED`
+  4.0 → **2.0 m/s**，一圈的总位移仍约 4 格（只放慢旋转，不改"往倒下的方向挪多远"）。
+- **视角（rig）与车身倾角分离**：新增 `rigPitch` / `rigRoll`（`getCameraPitch` / `getCameraRoll`），
+  在 `updateVisualTilt` 里每 tick 跟随：
+  - 翻滚中 → 目标 0，速率 `CAMERA_LEVEL_RATE = 12/s`（约 **4 tick / 0.2 s 就回平**，
+    此时车体才转到 77°，不会出现"跟着转了小半圈再回正"）；
+  - 翻完后的 `rolloverSettle`（1 s）→ 目标 = 车身倾角，速率 `CAMERA_RECOVER_RATE = 3/s`（**平滑回正**）；
+  - 平时 → `k = 1` **直接等于**车身倾角，所以正常驾驶的手感/延迟**完全没变**，这个间接层是零成本的。
+- 换用 rig 倾角的入口（只这几处，其余保持跟车转）：
+  `HaloOmniMotiveClient` 第一人称视角、`CameraMixin` 第三人称背视、`tiltVehicleLocal`
+  （→ 座位挂点 / `getPassengerAttachmentPoint` / 一等/三等机位锚点）。
+  **没有**改：模型渲染 `VehicleWheelRenderer`、灯光 bloom、OBB 调试框、`VehicleWheelEntity.localToWorld`
+  —— 它们必须跟着车身翻。
+- 座位/乘客位置也走 rig 倾角，否则第一人称相机会被座位带到地底下（180° 时）。
+
+**验证**
+- `./gradlew build` BUILD SUCCESSFUL；`runServer` 正常加载 3 底盘。
+- 数值探针：起翻 45.2° → 视角 18.1 → 7.2 → 2.9 → 1.2 → 0.5°（4 tick 回平），
+  翻完 20 tick 内从 0 平滑爬到 7.70（目标 8.0）；时长 2.0 s、位移 4.0 格。
+- ⚠️ **未做游戏内验证**：要确认 ① 2 s 一圈的节奏是否满意（再慢就改 `ROLLOVER_TICKS`）；
+  ② 翻滚全过程屏幕**不跟着转**、翻完倾角平滑回来；③ 平时驾驶的侧倾手感没有变化（应该有，因为 k=1 直通）。
+
+#### 2026-11-12 追加 — 成员跟翻 / `roll.center` 轴心 / 地形只往上抬
+
+**需求（用户）**：① 成员位置也要跟着翻滚；② `roll` 里加了 `center` 作为翻滚的轴中心（m12 填 `[0,1,0]`）；
+③ 地形跟随**只向上抬、不主动向下贴合**，只有探测点下方**无方块**时才向下倾斜，且向下**不限角度**。
+
+**改动**
+- **成员跟翻**：`tiltVehicleLocal` 改回用**车身**倾角（`getPitch/getRoll`），所以座位、乘客、
+  `getPassengerAttachmentPoint` 全部跟着翻。相机机位锚点单独走新的 `tiltRigLocal`（稳定倾角），
+  这样人跟着翻、镜头不被甩到车底。相机**角度**仍用 `getCameraPitch/getCameraRoll`（上一轮的行为）。
+- **`roll.center`**：`BaseVehicleData` 新增 `rollCenter`（`Vec3`，缺省 `[0,1,0]`），`PackManager`
+  用新的 `vec3Or` 解析（格式错就回退缺省）。翻滚不再用"半高 × (1−cos)"的近似抬升，而是真正的
+  **绕轴心旋转**：实体偏移 = `C − R(θ)·C` 再按 −yaw 转到世界系。
+  - 直接钉住轴心会在第一帧产生一次跳变（起翻时车本来就已经倾了），所以再减去
+    `(C − R(起始角)·C) × (1−p)` 线性淡出：**p=0 和 p=1 时偏移都恰好为 0**，
+    数值验证 45.2°→360° 全程 offset 起 0、峰值 (x+1.16, y+1.78)、末 0。
+- **地形只往上抬**：`updateVisualTilt` 现在分别算两套坡度：
+  - **物理**仍用原始射线高度（`terrainPitch/terrainRoll`），否则下坡会失去重力加速；
+  - **视觉**每侧取 `max(均值, 车体 Y)` —— 比车低的地面**不会**把那端拉下去，只有比车高的会抬起来；
+  - 例外：该侧任一探测点**下方无方块** → 那一端直接按合成深度 `车体 Y − 3×射程`（≈ −24 格）掉落，
+    **不钳制**，得到决定性的"掉下悬崖"姿态（≈79°），而不是被 8 格射程卡在 60°。
+  - 抬头方向不设限：爬到足够陡的坡就自然超过 `roll.max fb roll` → 翻车。
+
+**验证**
+- `./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 合法；`runServer` 正常（`reading from dir build/resources`）。
+- 数值探针（m12 参数）：平地 0°；上坡前轮 +1 → +12.2°；下坡前轮 −1 → 视觉 +0 / 后轮抬高 −12.2°；
+  前部悬空 → **−79.1°**（不限角度）；后部悬空 → +79.1°。
+- 轴心偏移探针：起 0、峰值 (x+1.16, y+1.78)、终 0（40 tick 全程）。
+- ⚠️ **未做游戏内验证**：① 乘客/车手模型是否跟着车一起翻；② 翻车是否绕车厢中部而不是绕地面扫；
+  ③ 下坡不再"折"进地里、悬崖边有明显的掉头；④ 镜头仍然不跟转、翻完平滑回正。
+
+**取舍**：`center` 只用 y 时是唯一安全的填法（x/z 会带来横向摆动）；物理坡度不受"只往上抬"影响；
+`roll.center` 的坐标系与座位/相机同源（−yaw，X/Z 镜像），与其他字段的模型系在 x/z 上是反的。
+
+#### 2026-11-12 修正 — "探测点下方无方块却不倾斜"
+
+**用户实测**："经过测试探测点下无方块时载具不会向对应方向倾斜。"
+
+**根因**：我上一轮把"有没有支撑"判成了**射线是否命中**，这是错的。
+一个 1 格深的洞，洞底仍然是地面，射线**必然命中** → 那一端被判为"有支撑" → 又被
+`max(均值, 车体 Y)` 夹回车体高度 → 倾角恒为 0。射线 8 格的射程让几乎所有坑都看起来"有支撑"，
+所以这条规则实际上从来没生效过。
+
+**改动**
+- 新增常量 `TILT_SUPPORT_DROP = 0.45`（格）：**地面比车体低超过这个数就算够不着**，与射线是否命中无关。
+- 新增 `visualSideHeight(avg, hit, base, unsupported)` 三态：
+  - 射线打空 → 合成深坑 `base − 3×射程`（≈ −24 格 → 79°），不限角度；
+  - 低超过 0.45 格 → 用**地面实际高度**（1 格洞 ≈ 12°，3 格台 ≈ 33°），不限角度；
+  - 否则 → `max(均值, 车体 Y)`，即"只许被抬起、不被拉下去"。
+- 物理的 `terrainPitch/Roll` 不受影响，仍用原始射线高度。
+
+**验证（数值探针，m12 参数）**
+| 场景 | 修正前 | 修正后 |
+| --- | --- | --- |
+| 平地 | 0° | 0° |
+| **前部 1 格深洞** | **0°** | **−12.2°** |
+| **前部 3 格台阶** | **0°** | **−32.9°** |
+| **前部悬崖（射线打空）** | 0° | **−79.1°** |
+| 单轮踩 1 格洞 | 0° | −6.2° |
+
+`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常。
+⚠️ 仍需游戏内确认：洞/台阶/悬崖三种情况下车头是否朝对应方向压下去；
+若觉得"1 格洞就开始倾"太敏感，把 `TILT_SUPPORT_DROP` 调大（例如 1.0 就只对 ≥1 格的落差生效）。
+
+#### 2026-11-12 追加 — 翻滚撞墙、爬坡、保留动量
+
+**需求（用户）**：① 翻滚遇到墙时不应该继续前进；② 遇到可攀爬的坡时应该正常攀爬；
+③ 翻滚应该**保留翻滚前的速度惯性**（保留惯性，自然减速等按正常算）。
+
+**根因**：`updateRolloverMotion` 每 tick 都把 `speed` 强制写回常量 `ROLLOVER_TRAVEL_SPEED = 2.0`、
+并把 `velocityYaw` 写成翻滚方向。于是：
+- 撞墙时普通碰撞已经把速度削到 0（`clampVelocityToWall`），**下一刻又被写回 2.0**，车贴着墙继续怼；
+- 而且翻滚中**砸方块仍然生效**（`smashBlocksWithObbs`），墙直接被撞碎，"继续前进"更明显；
+- 翻前开得再快，一翻就变成固定 2 m/s；翻完还在 `tickRollover` 里把速度清零 → 死停。
+
+**改动**
+- 删除 `ROLLOVER_TRAVEL_SPEED`；`updateRolloverMotion` **不再写** `speed` / `velocityYaw`，
+  只按普通滑行分支同一套 `brakingEfficiencyScaled(massScaled(NATURAL_DECEL))` 做自然减速。
+- 新增 `inheritRolloverMomentum()`：翻滚瞬间**沿用当时的整个速度矢量**（方向 + 大小，即动量）。
+  只有 `speed < ROLLOVER_IDLE_MOMENTUM (0.5 m/s)` 的"停着翻车"才改用倒下方向 +
+  `ROLLOVER_MIN_TUMBLE_SPEED (1.0)` 的轻微位移（否则原地翻没有位移）。
+- `tickRollover` 结束**不再把速度清零**：滚完继续按正常物理滑行/自然减速（横向分量由正常抓地力刮掉）。
+- **翻滚中不砸方块**：水平扫掠与天花板扫掠两处都加了 `!isRollingOver()`。所以撞墙时由普通碰撞
+  （`clampVelocityToWall`）把速度削掉 → 不再前进；而斜坡则照常由 `maxUpStep` / `airborneClimbLift`
+  爬上去，不会被"砸穿"。翻滚期间不吃撞击伤害（上一轮已有）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常。
+⚠️ **未做游戏内验证**。要确认：① 翻滚撞墙时明显停住（而不是贴墙滑行或砸墙）；
+② 朝 1~2 格台阶/缓坡翻滚时能爬上去；③ 高速翻车后能带着速度跑一段再自然减速、不会瞬间停死；
+④ 静止被推倒时仍有轻微位移。若"停着翻车"的 1 m/s 太小/太大，改 `ROLLOVER_MIN_TUMBLE_SPEED`。
+
+#### 2026-11-12 修正 — 翻滚减速度改为"介于滑行与刹车之间"，恢复朝倒下方向移动
+
+**用户反馈**：① 翻滚时的自然减速应该比正常大、比刹车小；② "翻滚的对应方向移动怎么没了"。
+
+**原因**：上一轮我把"保留惯性"实现成了**连方向一起保留**（沿用翻滚前的速度矢量），
+于是 `velocityYaw` 不再指向倒下方向，玩家看到的就是"翻车后没有朝侧面移动"。
+减速也直接复用了普通滑行的 `NATURAL_DECEL`（2.5），对翻滚来说太"滑"。
+
+**改动**
+- 新增 `ROLLOVER_DECEL_REF = 6.0`（m/s²，REF_MASS 口径，同样乘 mass 与 breaking efficiency）：
+  - 滑行 `NATURAL_DECEL` = 2.5 → m12 实际 ≈ 2.62
+  - **翻滚 ≈ 6.28**
+  - 刹车 `BRAKE_REF 11 × grip 0.8` ≈ 9.21
+  数值探针确认落在两者之间。
+- `inheritRolloverMomentum()` 改回**方向 = 倒下方向**（`velocityYaw = rolloverTravelYaw()`），
+  但**速度大小沿用翻滚瞬间的**——即"惯性保留在速率上，方向是翻滚的"。
+- `ROLLOVER_MIN_TUMBLE_SPEED` 1.0 → **3.0**：静止被推倒时也给一个看得出位移的翻滚初速
+  （≈0.7 格），否则"停着翻"几乎原地不动。
+- 撞墙即停、不砸方块、能爬的坡照常爬、滚完不清零速度：上一轮的行为全部保留。
+
+**翻滚 2 s 内的位移（数值探针，m12 口径）**
+| 翻前速度 | 滚完速度 | 位移 |
+| --- | --- | --- |
+| 3 m/s（静止起步） | 0 | 0.7 格 |
+| 5 m/s | 0 | 1.9 格 |
+| 10 m/s | 0 | 7.7 格 |
+| 20 m/s | 7.4 m/s | 27.1 格 |
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常。
+⚠️ 未做游戏内验证：确认静止/中速/高速三种翻车都朝倒下方向位移、速度掉得比滑行快但不会瞬间停死。
+若觉得位移太远/太近，调 `ROLLOVER_DECEL_REF`（越小越远）；静止初速调 `ROLLOVER_MIN_TUMBLE_SPEED`。
+
+#### 2026-11-12 修正 — 翻滚扎进地里 / 旋转由慢到快 / 回正回弹
+
+**用户反馈**：① "翻滚为什么会翻地下去"；② "翻滚的速度应该是由慢到快然后回正后再回弹一下"。
+
+**① 扎进地里的原因**：绕 `roll.center` 旋转需要把车体**抬起来**（`updateRolloverPivot` 每 tick 给实体加
+竖直偏移，180° 时约 +2 格）。但同一个 tick 后面还会跑 `updateGravity()`，重力**每 tick 吃掉一点抬升**，
+`move()` 最终把车体压回地面高度——而此刻模型已经是倒转 180° 的姿态，于是整台车落到地面**以下**。
+修法：`runPhysicsAndMove` 里 `updateGravity()` 之后加 `if (isRollingOver()) fallSpeed = 0`，
+翻滚期间不做竖直位移（2 秒的脚本动作，翻完立刻恢复重力，掉下悬崖照样会掉）。
+
+**② 旋转曲线**：`rolloverAngle()` 由线性 p 改为 **p²（缓入）**：
+| 剩余 tick | 角度 | 每 tick 转速 |
+| --- | --- | --- |
+| 40 | 45.2° | 0.2° |
+| 30 | 64.9° | 3.7° |
+| 20 | 123.9° | 7.7° |
+| 10 | 222.3° | 11.6° |
+| 0 | 360.0° | 15.5° |
+
+**③ 回正回弹**：新增 `ROLLOVER_BOUNCE_TICKS = 12` / `ROLLOVER_BOUNCE_DEG = 8`：翻车结束、
+视觉角归一化之后，在**同一条轴**上叠加一个阻尼正弦 `8° × sin(2πt) × (1−t)`：
++5.8° → +4.6° → 0 → −2.3° → −1.2° → 0（一正一负，衰减到 0）。
+`rolloverSettle`（20 tick）覆盖整个回弹窗口，所以回弹的 8° 不可能再次触发翻滚。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常。
+⚠️ 未做游戏内验证：① 翻车全过程车体不再钻进地面（尤其 90°~270° 那一段）；
+② 起翻那一下明显"慢"，越翻越快；③ 回正后有一下轻微回弹；④ 翻完仍保留动量滑行。
+若回弹太夸张改 `ROLLOVER_BOUNCE_DEG`（8），太短改 `ROLLOVER_BOUNCE_TICKS`（12）。
+
+#### 2026-11-12 修正 — 翻滚时"车子往上飞"
+
+**用户反馈**："翻滚的时候这个车子为什么向上飞啊"。
+
+**根因**：竖直抬升用的是 `roll.center` 的公式 `C − R(θ)·C`，而 `center` 填的是 `[0,1,0]`。
+这个公式只有在 **center 正好等于车身竖直中点**时才是"绕车身中心转"；m12 的车身模型是
+**0.66 ~ 2.9 格**（另有 `electronic_devices` 到 4.08），中点约 1.45，而不是 1.0。
+以 y=1 为轴心翻到 180° 只抬升 2 格，于是**车底悬空约 1.3 格、车顶埋进地里约 0.9 格** ——
+玩家看到的就是"车往上飞"。
+
+**改动**
+- 新增 `rolloverGroundLift(angle)`：竖直偏移改由**车身 OBB 包围盒**算，让最低角贴地：
+  `low = −halfAlong·|sinθ| + (cosθ ≥ 0 ? bottom : top)·cosθ`，`lift = −low`。
+  直立 0、侧躺 → 半宽（lr）/ 半长（fb）、倒扣 → 车高。数据来自 `ResolvedVehicle.obbs()`（两端一致），
+  无 OBB 的底盘回退到实体碰撞盒。
+- `updateRolloverPivot` 里竖直分量换成这个 lift，`roll.center` 只保留**水平**轴心（`C − R·C` 的 x/z）。
+- 起翻那一帧会突然抬起 ~0.89 格（45° 倾角时最低角已在地面下），所以按同样的 `(1−p)` 淡出起始值：
+  **第一帧 lift = 0，最后一帧 lift = 0**（数值探针确认），中间平滑升到 ~2.5 格。
+- 翻滚中依旧关重力（否则抬升会被重力吃掉）。
+
+**验证（数值探针，m12 OBB 2.5×2.5×5）**
+| 角度 | 旧 lift | 旧车底 | 新 lift | 说明 |
+| --- | --- | --- | --- | --- |
+| 45.2° | 0.00 | 悬空 0.47 | 0.00（淡出起点） | 不跳变 |
+| 90° | 0.29 | 0.29 | 1.25 | 侧躺 = 半宽 |
+| 180° | 1.70 | 1.04 | 2.50 | 倒扣 = 车高 |
+| 360° | 0.30 | 0.96 | 0.00 | 落地齐平 |
+
+`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常。
+⚠️ 未做游戏内验证：翻车全程车底不应再悬空、车顶不应再埋地。
+模型比 OBB 高 0.4 格（2.9 vs 2.5），倒扣时车顶理论上仍会轻微入地；若可见，把 `obb` 高度调大即可
+（`rolloverGroundLift` 直接读它）。
+
+#### 2026-11-12 修正 — 翻滚改用"正常下落物理"，抬升只作用于渲染
+
+**用户反馈**："还是在往上飞，为什么不能用正常的下落物理"。
+
+**结论：之前的方向错了。** 无论怎么调抬升公式，只要**移动实体本身**去实现"绕轴心转"，
+就必然要抬高车体（绕中心转时实体原点必须升到 2 倍轴心高度），玩家看到的就是"车飞起来"。
+上一版还为此关掉了翻滚期间的重力（否则抬升会被重力吃掉），于是车悬在空中不落 —— 正是用户描述的现象。
+
+**改动**
+- `updateRolloverPivot` **不再改动实体位置**，只计算一个**渲染偏移**：
+  - 水平：`C − R(θ)·C`（`roll.center`，起止归零）
+  - 竖直：`rolloverGroundLift`（按 OBB 包围盒让最低角贴地，起止归零）
+  存到 `rolloverOffset`（世界）+ `rolloverOffsetLocal`（局部），每 tick 插值。
+- `VehicleWheelRenderer.applyRotations` 在施加 yaw/pitch/roll **之前**把该偏移加进 poseStack：
+  模型绕 `roll.center` 转，**实体本身一动不动**。
+- **恢复重力**：删掉"翻滚中 `fallSpeed = 0`"的补丁。翻滚中实体照常受重力与碰撞 ——
+  掉下悬崖会真的掉下去。
+- 乘客：`tiltVehicleLocal` 额外加上同一个局部偏移，所以人仍然坐在**被画出来的**车壳上。
+- 撞墙即停 / 不砸方块 / 能爬坡 / 保留动量 / 由慢到快 / 回正回弹：全部不变。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常。
+⚠️ 未做游戏内验证。要确认：① 翻滚时车体**不再上升**、也不再悬空；
+② 模型仍然绕车身中部翻转、落地后齐平；③ 翻滚中掉下悬崖会正常下落；④ 乘客跟着车壳转。
+OBB 判定箱仍用实体的姿态（不含渲染偏移），翻滚这 2 秒里碰撞盒与画面会有轻微错位 —— 可接受。
+
+#### 2026-11-12 修正 — 侧移消失 / 翻滚弹跳感
+
+**用户反馈**：① "向侧边移动怎么没了"；② "翻滚动画有弹跳的感觉"。
+
+**① 侧移为什么没了**：上一版把"绕 `roll.center` 转"做成**渲染横摆**（模型相对实体左右摆最多 1 格）。
+慢速侧翻时物理侧移只有 0.7 格（3 m/s 起步 + 6.28 减速），与渲染横摆**方向相反、量级相当**，
+两者正好抵消 → 看起来原地转。
+- 渲染偏移改成**只保留竖直分量**，横向完全交给物理速度 → 侧移必定可见。
+- `ROLLOVER_MIN_TUMBLE_SPEED` 3.0 → **5.0**（静止被推倒也能滑出约 1.9 格）。
+- `roll.center` 因此暂时**不参与**计算（保留解析，字段待用，注释与文档都写明）。
+
+**② 弹跳感从哪来**：旋转曲线用 `p²` 时，**最后一帧转速最高**（15.5°/tick）突然停住；
+同一时刻贴地抬升正在从 ~1 格快速回落到 0 —— 两者叠加就是"砸一下 / 弹一下"。
+- 曲线改为 `p²(2−p)`：起点导数 0（慢），中段最快，**末帧降到 8.1°/tick**（原来是 15.5）。
+- 回正回弹幅度 8° → **4°**、时长 12 → **8 tick**（"回弹一下"保留，但不再是弹簧感）。
+
+**验证（数值）**
+| p | 角度 | deg/tick（旧 p² → 新 p²(2−p)） |
+| --- | --- | --- |
+| 0.03 | 45.6° | 0.4 → 0.4 |
+| 0.25 | 79.6° | 6.1 → 6.1 |
+| 0.75 | 266.5° | 11.6 → 10.4 |
+| 1.00 | 360.0° | **15.5 → 8.1** |
+
+翻滚 2 s 的侧移：5 m/s → 1.9 格；10 m/s → 7.7 格；20 m/s → 27.1 格。
+`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常。
+⚠️ 未做游戏内验证：确认静止/中速/高速翻车都能看出朝倒下方向的位移，且落地不再有砸/弹的感觉。
+
+#### 2026-11-12 修正 — 翻滚侧移改为固定速度 / 去掉回弹
+
+**用户反馈**：① "侧移不论载具速度大小都应该侧移相同距离与速度"；② "侧向翻滚动画还是在弹"。
+
+**① 侧移固定**：上一版沿用翻前速度 + 按质量/制动效率缩放的减速，**每台车、每种车速滚出的距离都不同**。
+改为**固定脚本速度**：`ROLLOVER_TRAVEL_SPEED = 2.5 m/s`，40 tick（2 s）→ **每次都是 5 格**，
+与翻前速度无关；滚完把速度归零，不会变成一段额外的滑行（撞墙仍会被普通碰撞削速，这是唯一例外）。
+- 删掉 `ROLLOVER_IDLE_MOMENTUM` / `ROLLOVER_MIN_TUMBLE_SPEED` / `ROLLOVER_DECEL_REF`
+  以及 `inheritRolloverMomentum()`，换成 `startRolloverTravel()`。
+
+**② "还在弹"**：上一版留了 4°/8 tick 的落地回弹摆动，即使幅度不大，叠加"由慢到快"的转速曲线后
+仍然读作弹跳。**整套回弹删掉**（字段、常量、updateVisualTilt 里的叠加块全部移除），
+角度单调走完 360°；曲线保持 `p²(2−p)`（起步慢、中段快、末段放缓冲，末帧 8.1°/tick）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常。
+⚠️ 未做游戏内验证。要确认：① 静止 / 中速 / 高速翻车，横向位移都是同样的 5 格、同样快；
+② 落地后没有多余的回弹/抖动；③ 撞墙仍然会停住。
+若 5 格太远/太近，改 `ROLLOVER_TRAVEL_SPEED`（每格 = 0.4 m/s，例如 2.0 → 4 格、3.0 → 6 格）。
+
+#### 2026-11-12 修正 — 翻滚过程中车身上下跳
+
+**用户澄清**："弹跳"指的是**翻滚过程中载具上下跳**，不是落地后的回弹（上一轮删错了东西）。
+
+**根因**：竖直渲染偏移用的是"**最低角贴地**"公式
+`low = -halfAlong*|sinθ| + (cosθ≥0 ? bottom : top)*cosθ`。
+盒子绕角翻过去时，为了让最低角始终贴地，**车体中心被迫抬高**：m12 实测中心高度
+1.25 → **1.77** → 1.25 → **1.77** → 1.25，转一圈上下颠两次 —— 这就是"弹"。
+
+**改动**：`rolloverGroundLift` → `rolloverCentreLift`，改成**绕车身中心转**：
+```
+lift = 半高 × (1 − cosθ)        # 半高来自底盘 OBB 的竖直范围
+```
+这样 `升降 + R(C)` 恒等于中心高度，整圈**中心高度不变**（数值验证：0°~360° 全程 1.25）。
+代价是中段（135°/225°）车身角会穿进地面约 0.5 格 —— 真实翻滚本来也会啃地，比上下弹好。
+上一轮删掉的落地回弹保持不变（仍然没有回弹）。
+
+**验证（数值，m12 OBB 2.5 高 → 半高 1.25）**
+| 角度 | 旧：车体中心 | 新：车体中心 |
+| --- | --- | --- |
+| 0° | 1.25 | 1.25 |
+| 45° | **1.77** | 1.25 |
+| 90° | 1.25 | 1.25 |
+| 135° | **1.77** | 1.25 |
+| 180° | 1.25 | 1.25 |
+
+`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常。
+⚠️ 未做游戏内验证：确认翻滚全程车体高度平稳、不再上下跳。
+
+#### 2026-11-12 追加 — 恢复"由慢到快"与回正回弹
+
+**需求（用户）**：把翻滚的**由慢到快**和**回正的回弹**加回来。
+
+**改动**
+- `rolloverAngle()` 曲线从 `p²(2−p)` 改回 **`p²`**：起步最慢（第 1 帧 0.2°/tick）、落地那一帧最快（15.5°/tick）。
+  上一轮为了消除"落地砸一下"给末段缓冲，现在"上下跳"已由 `rolloverCentreLift` 解决，不需要缓冲了。
+- 恢复**落地回弹**：`ROLLOVER_BOUNCE_TICKS = 10` / `ROLLOVER_BOUNCE_DEG = 6`，
+  回正后在**同一条轴**上叠加阻尼正弦 `6° × sin(2πt) × (1−t)`：
+  `+4.6° → +2.1° → 0 → −1.4° → −1.1° → 0`（10 tick / 0.5 s）。
+  这是**旋转**上的回弹，不是竖直方向，所以不会再出现"上下跳"。
+- `rolloverSettle`（20 tick）覆盖整个回弹窗口，回弹的 6° 不可能再次触发翻滚。
+
+**保持不变**：固定 2.5 m/s 横向滑移（每次 5 格）、翻滚完速度归零、撞墙即停、不砸方块、能爬坡、
+翻滚禁操作、走正常下落物理、抬升只作用于渲染。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常。
+数值探针：转 1 圈 40 tick，末帧 15.5°/tick；回弹 10 tick 内 +4.6 → −1.1 → 0。
+⚠️ 未做游戏内验证：确认起翻明显"慢→快"、落地后有一下轻微回弹，且**没有**上下跳动。
+
+#### 2026-11-12 追加 — 更陡的由慢到快 / 更大回弹 / 退还翻前速度
+
+**需求（用户）**：① 由慢到快的变化更明显；② 回正回弹幅度更大；③ 保留翻滚前速度怎么没了。
+
+**改动**
+- 曲线 `p²` → **`p³`**（三次方缓入）：起翻 0.18°/tick（几乎不动）→ 落地 23.0°/tick，对比非常明显。
+- 回弹 `ROLLOVER_BOUNCE_DEG` 6 → **12**、`ROLLOVER_BOUNCE_TICKS` 10 → **12**：
+  `+8.7° → +6.9° → 0 → −3.5° → −1.7° → 0`。
+- **恢复"保留翻前速度"**：上一版滚完 `speed = 0`，所以车翻完就死停。
+  现在 `startRolloverTravel()` 先把 `rolloverEntrySpeed = speed` 存下来，
+  翻滚结束（`tickRollover`）再 `speed = rolloverEntrySpeed`、朝向还原为车头方向。
+  翻滚**期间**的横向滑移仍是固定的 2.5 m/s（5 格）——两者不冲突：
+  翻滚那段是脚本位移，翻完接回车自己的速度继续开。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常。
+⚠️ 未做游戏内验证：确认 ① 起翻几乎静止、后半段明显加速；② 落地回弹到 12° 能看出来；
+③ 高速翻完车还在跑（而不是停住）、低速翻完也按原速继续。
+
+#### 2026-11-12 修正 — 翻滚中保留前进惯性（双分量）+ 阻力改为刹车
+
+**用户澄清**：① "保留速度"指的是**翻滚过程中**保留，不是滚完再续上；② 翻滚的速度阻力改成**和刹车一样**。
+按用户选择实现为：**前进惯性 + 固定的倒下方向侧移**（两个速度矢量相加，不是二选一）。
+
+**改动**
+- `startRolloverTravel()` 记录两个分量：
+  - `rolloverForwardSpeed` / `rolloverForwardYaw` = 翻前的**整个速度矢量**（车头方向的惯性）；
+  - `rolloverLateralSpeed` = 固定 `ROLLOVER_TRAVEL_SPEED = 2.5`，`rolloverLateralYaw` = 倒下方向。
+- `updateRolloverMotion()` 每 tick：
+  1. 前进分量按 **`brakeAccel()`**（= BRAKE_REF 11 × 抓地力 × 3000/车重 × 制动效率）衰减 —— 与 S 键同一套；
+  2. 侧移分量恒为 2.5 m/s；
+  3. 两者相加得到 `speed` / `velocityYaw`。
+- 翻滚结束**不再重置也不再"续上"速度**：剩多少就是多少，正常物理接手。
+
+**数值（m12，刹车 9.21 m/s²，2 s 翻滚）**
+| 翻前速度 | 滚完剩余 | 总路程 | 其中侧移 |
+| --- | --- | --- | --- |
+| 0 | 0 | 5.0 格 | 5.0 |
+| 5 | 0 | 5.6 格 | 5.0 |
+| 10 | 0 | 8.4 格 | 5.0 |
+| 20 | 1.6 | 21.9 格 | 5.0 |
+
+侧移对每台车、每种车速都精确是 5 格；前进惯性则按翻前的速度保留并按刹车减速。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常。
+⚠️ 未做游戏内验证：确认高速翻车是"边滚边往前冲（斜向滑出）"、静止翻车只有纯侧移、
+重车（抓地/质量不同）减速更慢。
+
+#### 2026-11-12 重做 — 翻滚改为**纯物理刚体盒子**（删除手写阈值，新增重心/尺寸/踢人/回正）
+
+**需求（用户）**：`roll` 字段又改了，现在的翻滚要**按物理算**，保留 G 力倾斜与地形适配，
+但按 `roll` 里构建的**带重心的立方体**计算翻滚；不再是"滚一圈自动滚回来"。腾空或角度超过
+`max lr/fb angle` 时介入物理翻滚；超过 5 秒没回到范围内且已落地 → 强制把玩家踢下车，
+之后右键不再上车、而是原地自动旋转回正，回正后才能上车。
+
+**开工前确认（用户回答）**
+1. `max lr angle` / `max fb angle` **删掉**，改成"按重心自动算翻车角"；
+2. 翻滚时的垂直运动按**支点真实抬升/落下**（不为了平滑牺牲物理）；
+3. 腾空时**保持倾角与角速度**，落地再判定；
+4. 5 秒计时只在"**落地且超限**"时累计；
+5. 翻覆时右键**一律回正、不上车**；
+6. 回正动画 **2 秒**、绕接触边翻回；
+7. 翻覆时**怠速、无驱动力**。
+
+**数据格式（`roll` 现在是这样）**
+```json
+"roll":{ "height": 2, "width": 2.5, "length": 5, "mass center":[0,1,0] }
+```
+- `width/height/length` = 翻滚盒子的尺寸（格）；`mass center` = 盒子重心，原点 = 盒**底面中心**
+（车体着地点），+y 上，+z 前。缺省 2.5 / 2 / 5 / [0,1,0]。
+- **翻车角由盒子算出**：左右 `atan((width/2 ∓ cg.x) / cg.y)` = m12 **51.3°**；
+  前后 `atan((length/2 ± cg.z) / cg.y)` = m12 **68.2°**。重心越高压越容易翻、越靠前越容易前空翻。
+- `angle per g` 仍是可选（缺省 6），G 力倾斜与地形适配原样保留。
+
+**物理（`stepHullAxis`，两个轴各是一块 1-DOF 截面矩形）**
+```
+alpha = g · (cgX − pivotX) / k² ,  k² = (half²/3 + h²/12) + d²
+ω += alpha·dt ;  angle += ω·dt
+→ 重心越过支点就加速倒下；没越过就往回压（所以"刚超一点"会先晃才倒，和真车一样）
+→ 经过 90° 整数倍 = 着地面：角度钳到该面、ω 反向 ×0.22（落地那一下"砸"）
+→ 面朝下 + 重心在支撑面内 + |ω| < 9°/s → 静止（REST），**不会自己起来**
+```
+- 关键坑：**用"角点贴近地面"判落地是错的** —— 落地角速度 ~100°/s、每 tick 5°，
+  一次就可能跳过整个"两个角都贴地"的窄窗（≈0.5°），于是永远检测不到撞击、直接转穿地面。
+  改成**按行进方向跨过 90° 整数倍**判落地，并把角度**钳到该面**。
+- 绘制偏移 `P − R(θ)·P`（P = 着地那条边的角点）：0° 时 0、90° 时"横向半格 + 竖直半高"，
+  即"翻过自己的边"。只加在渲染上（实体照常受重力/碰撞），起翻 0.25 s 内淡入（`pivotBlend`），
+  避免那一帧突然抬 1 格。成员走 `tiltVehicleLocal`（含同一个偏移），相机机位锚点不跟。
+- 翻滚中速度 = 翻前的速度矢量，按 `HULL_SLIDE_FRICTION = 6 m/s²`（车壳刮地）衰减；不砸方块、不吃撞击伤害。
+- 腾空：四个轮子全部离地 → 姿态冻结、带角速度继续转（空中没有力矩）；落地再判定。
+
+**状态机**（`hullMode`）：`NORMAL` → `AIR` → `TUMBLE` → `REST` → `RECOVER` → `NORMAL`。
+- 服务端权威；客户端从**已有的同步标签** `WEAPON_SELECTION` 读 `"hull mode"` / `"hull roll"` /
+  `"hull pitch"`（这个类不允许新增 `SynchedEntityData` 访问器）。翻滚中每 5 tick 重发，静止/回正只发一次。
+- `VehicleRolloverPayload` **删除**（不再需要单次下发 + 倒计时）。
+- 实体 NBT 存 `hull mode` / `hull lr` / `hull fb`，所以重进世界车还躺着（不会白捡一次回正）。
+
+**踢人 / 回正**
+- `HULL_EJECT_TICKS = 100`（5 s）：只在"落地 && 超限"时累计，回到范围内清零；满 5 s →
+  `forceDismount = true; ejectPassengers()`。
+- `HULL_RECOVER_TICKS = 40`（2 s）：`canBeRighted()`（REST + 空车）时右键 → `startRecovery()`，
+  smoothstep 从当前角回到 0；期间 `isTumbling()` 为真，`canAddPassenger` 拒绝上车。
+- 翻滚中的车右键不做事；`canAddPassenger` 也拒绝所有翻覆状态。
+
+**改动文件**
+- `BaseVehicleData`：删 `rollMaxLr/rollMaxFb/rollCenter`，加 `rollWidth/rollHeight/rollLength/rollMassCenter`
+  + `DEFAULT_ROLL_*` / `MIN_ROLL_EXTENT`。
+- `PackManager`：解析 `roll.width/height/length/mass center`（重心钳进盒子，避免翻车角退化）；
+  `m12.json` 删掉 `max lr angle` / `max fb angle`。
+- `VehicleWheelEntity`：整块 `ROLLOVER_*` → `HULL_*`（常量/字段/状态机/physics/offset/publish/adopt/
+  recovery），删 `rolloverAngle/beginRollover/startRolloverFromServer/tickRollover/updateRolloverMotion/
+  updateRolloverPivot/rolloverCentreLift`；`isRollingOver()` → `isTumbling()`；
+  `getRolloverOffset()` → `getHullRenderOffset()`；`updateObbState` 服务端不再"有 OBB 才算倾角"
+  （没有倾角就没法判翻车）；`interact` / `canAddPassenger` 加翻覆分支；NBT 存状态。
+- `VehicleWheelRenderer`：改调 `getHullRenderOffset`。
+- `HaloOmniMotive`：取消 `VehicleRolloverPayload` 注册；删 `network/VehicleRolloverPayload.java`。
+
+**数值探针（Python 复刻 stepHullAxis，dt=0.05）**
+| 起始角 | 结果 |
+| --- | --- |
+| 52°（刚过 51.34） | 2.55 s 落到 **90°**，落地反弹 −16.8°/s → 停 |
+| 60° | 1.3 s 到 90° |
+| 40°（未过翻车角） | 1.35 s 回 **0°**（会晃一下再停） |
+| 120° | 1.3 s 回到 90° |
+| 180°（底朝天） | 直接停在 180° |
+| 50° 前后轴 | 回 0°；69°/80° → 90° |
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（3 bases / 52 attachments）；
+`docs` JSON 校验 126 个文件通过。
+⚠️ **未做游戏内验证**。要确认：
+① 侧坡/踩空到 51° 左右会先"晃一下"再倒，倒下去躺在 90° 不起来；
+② 倒的过程车身随支点先抬后落（不是平移）；
+③ 躺 5 s 后玩家被弹出，右键 2 秒翻回来，期间上不去车；
+④ 腾空时姿态不跟地面、落地才判定；
+⑤ 重进世界车还躺着。
+
+#### 2026-11-12 修正 — 前后轴（pitch）的力矩方向 / 重心偏移
+
+**自查发现的 bug**：前后轴的截面坐标是"前方朝右"，所以 +pitch（抬头）是**逆时针**，
+而左右轴（+roll = 右侧下沉）是**顺时针**。`hullContact()` 一开始对两个轴用了同一个顺时针公式，
+结果 69°（刚过 68.2° 翻车角）不但不倒，反而**自己往回走**（数值探针：69° → 68.77°）。
+
+**改动**
+- `hullContact(..., boolean noseUp)`：pitch 轴用 `s = -sin(angle)`，即截面坐标里逆时针旋转。
+- `stepHullAxis`：pitch 轴的力矩符号取反（逆时针正方向下，"重心在支点后方"才继续倒）。
+- `restTumble` 只 snap **engaged** 的轴：没翻的那根轴保持地形倾角，不会因为另一根轴翻了就被拽平。
+
+**修正后的数值探针（dt = 0.05）**
+| 起始 | 结果 |
+| --- | --- |
+| roll +52 / −52 | → **+90 / −90**（侧躺），落地反弹 ±16.8°/s |
+| roll 60 | → 90（1.3 s） |
+| roll 40（未过 51.34） | → 0（1.35 s） |
+| roll 120 / 180 | → 90 / 停在 180 |
+| pitch +69 / +80 | → **+90**（立在后脸上） |
+| pitch −69 / −80 | → **−90**（立在前脸上） |
+| pitch ±50（未过 68.2） | → 0 |
+| roll 52 且重心 y=0.6 | → 0（翻车角升到 64.4°，更稳） |
+| roll +52 且重心 x=+0.3 | → 90（+侧翻车角降到 43.5°）；−52 时回到 0（−侧 57.2°） |
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+⚠️ 仍未做游戏内验证。
+
+#### 2026-11-12 重做 — 翻滚改为 **8 顶点 + 重心 + 旋转中心**（修腾空抽搐 / 斜坡滚一半）
+
+**用户反馈**：① `roll` 里加了 `center` 作为旋转中心；② 腾空时会**抽搐**；③ 在斜坡上**滚一半就不滚了**；
+④ 应该按**8 个顶点与重心**结合计算倾斜与滚转。
+
+**①②③ 的根因**
+1. **腾空抽搐**：客户端进 `HULL_AIR`（姿态冻结）后，服务端隔几 tick 发布的旧标签仍是 `NORMAL`，
+   `adoptHullState` 每 tick 把客户端拽回 `NORMAL`，下一 tick 又判成 `AIR` → 两态每 tick 来回跳，
+   冻结/跟地形交替 = 抽搐。修法：客户端在 `HULL_AIR` 时**忽略**服务端的 `NORMAL`
+   （AIR 是本地姿态状态，不是服务端指令）。
+2. **斜坡滚一半**：旧模型把"着地面"当成**世界水平**的 90° 整数倍，力矩也算在水平面上；
+   斜坡上永远等不到"两个角同高"，于是卡在半路。而且支撑力按竖直方向算，斜坡上永远存在一个
+   无法平衡的力矩。
+
+**新模型（`updateHullGeometry` + `stepHullTumble`，每 tick）**
+1. 8 个顶点按当前 (roll, pitch) **绕 `roll.center`** 旋转到世界坐标；
+2. 每个顶点**向下打射线**取地面高，穿透量 = 地面 − 顶点；
+3. `lift = max(穿透)` → 只作为**渲染抬升**（实体照常受重力，不会飞）；
+4. 离最深顶点 `HULL_CONTACT_BAND = 0.3` 格以内的顶点 = 被地面托住，按权重分担车重；
+5. 支撑力方向 = 这些顶点的**地面点拟合出的平面法线**（3 个以上顶点才有；否则竖直向上）；
+6. 对**重心**取矩 → 绕左右轴 / 前后轴的角加速度；惯量 = 盒子惯量 + `m·d²`（d = 重心到接触质心）；
+7. 落地（≥3 顶点 + 还在转）→ 角速度反向 ×0.15；面朝下 + |角速度| < 4°/s 连续 0.5 s → REST。
+
+**`roll.center`（旋转中心）**
+- `PackManager` 解析 `"center"`，钳进盒子内；缺省 `[0,1,0]`（盒子中心）。
+- 绘制偏移 = `center − R·center`（这个点原地不动、其余绕它翻）+ `(0, lift, 0)`；
+  `pivotBlend` 淡入避免起翻那一帧跳一格。
+- 成员跟同一个偏移（`tiltVehicleLocal`），相机锚点不跟（`tiltRigLocal`）。
+
+**数值探针（Python 复刻同一份算法，dt = 0.05）**
+| 情况 | 结果 |
+| --- | --- |
+| 平地 roll 60 | 0.55 s 落地，**1.65 s 静止在 90.2°** |
+| 平地 roll 52（刚过 51.3） | 1.2 s 落地，2.75 s 静止在 89.7° |
+| 平地 roll 40（未过翻车角） | 回 **−0.1°**，1.95 s 静止（然后回 NORMAL） |
+| 20° 坡 roll 60（上坡侧） | 静止在 **69.7°** = 90 − 20.3（顺坡躺下） |
+| 20° 坡 roll −60（下坡侧） | 静止在 **−109.7°** = −(90 + 20) |
+| 35° 坡 | **54.7° / −125.4°** |
+| pitch +75 / −75 | **+91.2° / −91.2°**（立在前/后脸上） |
+
+**改动文件**
+- `BaseVehicleData`：加 `rollCenter` + `DEFAULT_ROLL_CENTER`。
+- `PackManager`：解析 `roll.center`（钳进盒子）。
+- `VehicleWheelEntity`：删掉 `HullAxis` / `HullContact` / `stepHullAxis` / `snapToHullFace` /
+  `hullContact`；新增 `hullToWorld` / `updateHullGeometry` / `stepHullTumble` / `hullSurfaceNormal`，
+  字段换成 `hullRollRate` / `hullPitchRate` / 8 个顶点数组 / `hullLift` / `hullContacts`；
+  `adoptHullState` 不再在 AIR 时接受 NORMAL；NBT 键 `hull lr/fb` → `hull roll/pitch`。
+- 文档：`m12-animation.md` §4.2、`m12datasample.md`、`GUIDE.md`。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（3 bases / 52 attachments）。
+⚠️ **未做游戏内验证**。要确认：① 腾空不再抽；② 斜坡上顺着坡躺下、不会卡在半路；
+③ 平地上倒下去 1.5~2 s 静止；④ 回正 / 5 s 踢人 / 重进世界仍然生效。
+
+#### 2026-11-13 移除 — 翻滚整块代码（保留 `roll` 盒子字段的解析）
+
+**需求（用户）**："移除这一块翻滚的代码"；确认口径为"**物理和状态机全删，但 `roll` 的盒子字段继续解析、
+只是不再使用**"。
+
+**删掉的东西**
+- `VehicleWheelEntity`：
+  - 常量：`HULL_GRAVITY` / `HULL_CONTACT_BAND` / `HULL_CONTACT_EPS` / `HULL_REST_RATE` /
+    `HULL_REST_TICKS` / `HULL_RESTITUTION` / `HULL_TUMBLE_DAMPING` / `HULL_FACE_DAMPING` /
+    `HULL_MAX_OMEGA` / `HULL_PIVOT_BLEND_RATE` / `HULL_SLIDE_FRICTION` / `HULL_EJECT_TICKS` /
+    `HULL_RECOVER_TICKS` / `HULL_NORMAL|AIR|TUMBLE|REST|RECOVER` / `CAMERA_LEVEL_RATE` /
+    `HULL_MODE_KEY|HULL_ROLL_KEY|HULL_PITCH_KEY`。
+  - 字段：`hullMode` / `hullRollRate` / `hullPitchRate` / `hullSettleTicks` / `hullContacts` /
+    `hullImpactCooldown` / 8 个顶点数组 / `hullPen` / `hullWeight` / `hullLift` / `hullNormal*` /
+    `hullCg*` / `tippedTicks` / `recoverTicks` / `recoverRoll0|Pitch0` / `pivotBlend` /
+    `hullStateDirty` / `rolloverOffset|prevRolloverOffset|rolloverOffsetLocal` /
+    `rigPitch|rigRoll|prevRigPitch|prevRigRoll` / 实体侧的 `rollWidth|Height|Length|MassCenter|Center`。
+  - 方法：`balanceRoll` / `balancePitch` / `massCenterHeight` / `isOverturned` / `isTumbling` /
+    `canBeRighted` / `hullToWorld` / `updateHullGeometry` / `hullSurfaceNormal` / `stepHullTumble` /
+    `enterTumble` / `restTumble` / `resetHullState` / `updateHullOffset` / `clearHullOffset` /
+    `getHullRenderOffset` / `publishHullState` / `adoptHullState` / `startRecovery` /
+    `updateTumbleMotion` / `updateHullTimers` / `updateCameraTilt`。
+  - 钩子：`canAddPassenger` 的翻覆判定、`interact` 的右键回正分支、`runPhysicsAndMove` 的翻滚分支、
+    砸方块 / 撞击伤害 / 天花板砸击的 `!isTumbling()` 守卫、`updateObbState` 的倾斜更新条件、
+    实体 NBT 的 `hull mode|roll|pitch`。
+  - `tiltVehicleLocal` 不再加渲染偏移；`tiltRigLocal` 直接复用车身倾角；
+    `getCameraPitch/Roll` 保留为 `getPitch/Roll` 的别名（相机代码不用改）。
+- `VehicleWheelRenderer`：删掉绘制偏移的 `poseStack.translate`。
+- **保留**：`BaseVehicleData.rollWidth/Height/Length/MassCenter/Center` 与 `PackManager` 对
+  `roll.width/height/length/mass center/center` 的解析与钳制（数据文件保持兼容，只是没人用）。
+
+**恢复的行为**
+- `updateVisualTilt` 回到"4 个轮胎射线 + `angle per g` → 平滑"的单一分支，没有状态机；
+  腾空时倾角钳在 ±45°（`AIR_TILT_LIMIT`，这个常量也回来了）。
+- 翻滚中才会用到的"不砸方块 / 不吃撞击伤害 / 不上下车"全部去掉，普通驾驶行为与翻滚功能之前完全一致。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 校验通过。
+⚠️ 未做游戏内验证。要看：① 正常驾驶的倾斜手感没变；② 陡坡上只是倾斜、不再翻车；
+③ 车不会被"卡"在不能操作的状态（右键就是上车）。
+
+#### 2026-11-13 重做 — 翻滚：4 个定位点 + 长方体 8 顶点 + 重心垂线选检测面
+
+**需求（用户）**
+1. `roll` 里的定位点规范成 4 个并搬进 `roll`：`roll.locators`；这 4 个点与 `roll.height` 组成一个
+   **长方体**，其 8 个顶点就是翻滚检测点。
+2. 从重心（`roll.mass center`）向下画垂线，垂线从哪个面穿出，那个面就是**检测面**；它的 4 个顶点
+   = **激活监测点**，只有它们参与倾斜计算。
+3. 逻辑照搬原来的监测点：某点下方为空、且车在地面上 → 车朝那个点转（转轴 `roll.center`，不限角度）。
+4. 4 个激活点里只要有一个不是"原本的轮胎点"（重心垂线不在底面）→ **翻车状态**：切断驾驶、视角不跟
+   倾斜、落地 **3 秒**后踢出全部成员；右键 **1 秒**回正。
+5. 腾空时保留角速度惯性；顺手把"翻滚导致的位移"做出来。
+
+**开工前的口径确认（用户回答）**
+- 定位点 = 现在的 `wheel locators`，**搬进 `roll.locators`、旧顶层键作废**；
+- 算法：**照搬 4 射线拟合** + 把翻滚位移做出来；
+- 实心陡坡上"重心垂线离开底面"也算翻车，而且这种车**肯定会滚下坡**；
+- 翻车状态下保留惯性、按车壳刮地减速；成员跟车身一起转、画面平视。
+
+**数据格式**
+```json
+"roll": {
+  "locators": [[-1.345,0,2.315],[1.345,0,2.315],[-1.345,0,-2.315],[1.345,0,-2.315]],
+  "height": 2, "mass center": [0,1,0], "center": [0,1,0]
+}
+```
+- 顶层 `wheel locators` **不再解析**（`roll.locators` 缺省时回退 wheelbase/track 矩形，等于旧行为）；
+  `turning wheel locators` 仍在顶层（转向轴线用），缺省回退到 `roll.locators`。
+- `width` / `length` 删掉——底面的长宽由 4 个点读出来。`mass center` 钳进盒子内部（贴到面上会让检测面
+  不唯一），`center` 也钳进盒子。
+- m12 / m274 补 `roll`（locators + height + mass center + center），m808 用履带接地点 + 高 2.5。
+
+**算法（`updateVisualTilt` 整块重写）**
+1. 8 个顶点按当前 (pitch, roll) 转到世界坐标；每个顶点向下打射线（上方 2.5 格 → 下方 8 格）。
+2. **先把车壳放回地面**：旋转是绕实体原点做的，侧躺时长方体伸到原点下面，所以先按"最深的顶点正好贴地"
+   平移实体（±0.6 格内才做，明显在半空就交给重力），并同步平移顶点表。
+3. **检测面**：重心垂线与六个面求交，取最小正交点（凸体，不需要判断交点是否在面内）。
+   检测面 ≠ 底面 → `ROLL_OVER`（带 2 tick 滞回）。
+4. **目标高度**：无方块 → 顶点 − 24；地面低于**车底基准**（实体 Y）0.45 以上 → 地面；否则
+   `max(地面, 基准)`。基准取实体 Y 而不是顶点自身高度——用顶点自身高度会让"已经抬起一点的车"变成
+   自己拟合的不动点，卡在半路（第一版实测：40° 侧倾停在 9.18°）。
+5. **拟合** (pitch, roll)：高斯-牛顿 + **线搜索**。纯 GN + 硬钳步长在陡坡上会振荡（60° 坡实测卡在
+   −118°、永远滚不完），线搜索后才收敛。
+6. **跟随**：`(target-current) × TILT_RATE·DT`，每 tick 最多 6°；角度不钳制。
+7. **钉住接触棱**：转之前最低的顶点，转之后沿水平方向平移回原位 → 这就是**翻滚位移**（车壳绕棱滚过去）。
+8. 落地修正 + 钉棱都只在 `ROLL_OVER / ROLL_RIGHTING` 期间做（正常行驶不钉，避免侧倾来回时横向漂移）。
+
+**翻车状态 / 回正 / 踢人**
+- 翻车中 `runPhysicsAndMove` 跳过 `updatePhysics`：无动力、无转向，速度按 `ROLL_SLIDE_FRICTION = 6 m/s²`
+  衰减；不砸方块、不吃撞击伤害、天花板不砸。
+- `getCameraPitch/Roll` 在翻车/回正中返回 0（机位仍跟着车走）；`canAddPassenger` 拒绝；右键 → 回正
+  （`ROLL_RIGHT_TICKS = 20`，smoothstep 到 0，过程中照旧钉棱滚动）。
+- 落地累计 `ROLL_EJECT_TICKS = 60`（3 s）→ `forceDismount + ejectPassengers()`。
+- 状态与姿态存 NBT（`roll mode/pitch/roll/ticks`）；同步走已有的 `WEAPON_SELECTION` 复合标签
+  （`hull mode` / `hull pitch` / `hull roll`），翻车中每 5 tick 重发；远程副本直接读它。
+- 服务端**始终**跑姿态更新（`updateObbState` 不再"有 OBB 才算倾角"），否则翻车状态没人权威判定。
+
+**数值探针（Python 复刻同一份算法，dt = 0.05）**
+| 情况 | 结果 |
+| --- | --- |
+| 平地 roll 5 / 40（未过 51.3°） | 回到 **0°**，不翻 |
+| 平地 roll 60（过平衡角） | 0.9 s 落到 **90°** 侧躺，y 抬 1.34、横移 0.67 格 |
+| 平地 pitch 70（过 68.2°） | 落到 **89.4°** 立在后脸上 |
+| 底朝天 roll 180 | 停在 **180°**（y 抬 2.0） |
+| 20° / 40° 坡 | 贴合 **−20° / −40°**，不翻 |
+| 60° 坡 | 越过平衡角 → 一路滚：4 s 转过 200°+、滚出约 6 格 |
+| 悬崖边（一个角悬空） | 0.5 s 内翻过去，停在 **≈126°**（挂在崖边） |
+
+**改动文件**：`BaseVehicleData`（删 `rollWidth/Length`、`rollHeight` 语义改为"底面之上多高"）、
+`PackManager`（`roll.locators` 解析 + 旧键作废 + 重心/中心钳制）、`VehicleWheelEntity`（整块 ROLL_*）、
+m12/m274/m808 的 `roll`，文档 m12datasample / m12-animation §4 / new-physics §7 / GUIDE / content。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 正常（3 bases / 52 attachments）；
+126 个包 JSON 校验通过。
+⚠️ **未做游戏内验证**。要看：
+① 正常驾驶的倾斜手感没变（平地/缓坡不该有漂移）；
+② 侧坡到 50° 左右开始翻，翻到底后不能开、视角是平的；
+③ 悬崖边踩空会朝那个角翻下去、并且真的滚出一段距离；
+④ 落地 3 秒踢人、右键 1 秒回正、回正后能正常上车；
+⑤ 腾空翻滚有惯性（不再空中抽搐）；⑥ 重进世界车还躺着。
+
+#### 2026-11-13 修正 — 翻滚抽搐 / 回正 1.5 秒 / 回正前禁止上车
+
+**用户反馈**：① 基本上没问题，但**有抽搐**；② 回正改成 **1.5 秒**；③ **回正之前不许再上车**。
+
+**抽搐的三个来源，逐个掐掉**
+
+1. **躺着的车上下抖 20 Hz**（主因）。侧躺后长方体伸到实体原点**下面**，实体被抬高 1.3 格，于是原版
+   `onGround()` 永远是 false：每 tick 重力把车往下拽 2.5 cm，接着"落地修正"又把它推回去 —— 静止的车
+   一直在做 2.5 cm 的上下振动。
+   修法：新增 `hullGrounded`（由落地修正那一趟算出来，表示"车壳下面确实有地"）。翻车状态下且
+   `hullGrounded` 时**直接不加重力**（`fallSpeed = 0`），车壳完全静止；真的滚下悬崖时 `hullGrounded`
+   为 false，重力照常。落地修正另加 5 mm 死区，避免毫米级 `setPos` 抖动。
+2. **开着的时候上下点头**。上一版把"腾空保留角速度"用在了所有状态：车压过方块台阶时拟合步长会有几度/
+   tick，一旦某一 tick 轮子离地，姿态就带着这个角速度继续转，落地再被掰回来 —— 反复点头。
+   修法：**只有已经翻了的车**才在腾空时保留角速度；正常行驶离地时姿态**冻结**（空中没有力矩，本来就不该转）。
+3. **旁观者看到一跳一跳**。远程副本的姿态只从同步标签读，而标签每 5 tick 才发一次 → 滚动时一顿一顿。
+   修法：① 车在明显转动时（|角速度| > 20°/s）改成每 2 tick 发一次；② 远程副本不再"只会照抄"——
+   它只在偏差超过 8° 时吸附到标签值，平时跑同一份拟合，所以是连续的。状态翻转滞回 2 → 3 tick。
+
+**另外两项**
+- `ROLL_RIGHT_TICKS` 20 → **30（1.5 秒）**。
+- 回正之前不能上车：`canAddPassenger` 在 `rollMode != NORMAL`（含回正中）时一律拒绝，`interact` 的
+  翻车分支也先返回 `CONSUME`、根本走不到上车那一支——这两条本来就成立，本轮又复核了一遍。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。
+⚠️ 未做游戏内验证。要看：① 翻倒躺平后车身**完全静止**（不上下抖）；② 平地/台阶行驶不再点头；
+③ 旁观者看到的是连续滚动；④ 右键 1.5 秒回正，回正完成前点不上去、完成后可以上车。
+
+#### 2026-11-13 追加 — 抽搐定位到"翻滚过程中"（钉棱选点 + 落地慢一拍）
+
+**用户反馈**：抽搐发生在**翻滚倒地的那一段**（不是躺着时，也不是开车时）。数值探针里一条理想平地滚转
+是平滑的，所以问题在"每 tick 的两处修正互相追"：
+
+1. **钉棱只钉"最低的那个顶点"**：一次滚转前后两个顶点（前/后）高度相同，浮点误差让"最低点"每 tick
+   换一个，而两个顶点的水平位移不同 → 车壳每 tick 左右平移几厘米 → 规律抽。
+   改成**接触带质心**：把"与最低点相差 0.06 格以内的顶点"全部算作接触点，取它们前后的平均水平位移。
+   两个顶点谁最低都不影响结果。
+2. **落地修正比姿态慢一拍**：原来只在姿态更新**之前**按旧姿态抬一次。滚转每 tick 转 6°、半径 1.3 格，
+   等于车壳每 tick 比地面多埋 0.14 格，下一 tick 再弹出来 → 整段翻滚在"磕"地。
+   改成**姿态更新之后再按新姿态**重算 8 个顶点并抬一次（翻车状态下每 tick 多 8 条射线，正常行驶不受影响）。
+
+**探针（平地，初始 roll 55°，逐 tick）**：roll 60.6 → 89.8 单调，y 1.17 → 1.345 单调，x 0.11 → 0.77
+单调 —— 没有反向，即没有振荡。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。
+⚠️ 未做游戏内验证。若方块地形上翻滚仍有一下一下的顿挫（那是 8 个顶点跨方块边界时地面高度整格跳变），
+下一步是把探测到的地面高度做每顶点低通平滑。
+
+#### 2026-11-13 修正 — 右键回正"瞬间完成"
+
+**用户反馈**：翻车时右键载具，回正还是瞬间就完成了。
+
+**根因**：回正是**服务端**动作（`startRighting` 只在 `!isClientSide` 调），客户端只是从同步标签 `WEAPON_SELECTION` 的 `hull mode` 里读到
+"模式变成 ROLL_RIGHTING"。但客户端自己那份动画起点 `rollRightPitch0 / rollRightRoll0` **从来没被赋值**
+（它没走 `startRighting`），一直是 0 —— 于是 `stepRighting` 把姿态从 **0 插值到 0**，开局那一帧就把车
+立起来了，而服务端还在慢慢摇。站着看的人（3 秒后成员已经被弹出，客户端那份是远程副本）看到的就是"秒回正"。
+
+**修法（`syncRollState`，每 tick 在 `updateVisualTilt` 最前面跑）**
+- 只要看到同步标签里模式翻成 `ROLL_RIGHTING`、而本地还是 `ROLL_OVER`，就**就地拍快照**：
+  `rollRightPitch0/Roll0 = 当前姿态`、`rollRightTicks = 0`。之后每个副本各跑同一段 1.5 s 的 smoothstep，
+  起点就是它自己现在躺着的样子 —— 服务端和客户端看到的动作一致。
+- 顺手整理了状态归属：非权威副本的**模式**一律镜像标签（不再自己按几何判态），姿态只在偏差 > 8° 时吸附，
+  免得两份拟合打架。
+- 远程副本原本姿态更新是 10 Hz，而回正/翻滚是"每次调用推进一格"，会让旁观者看到 2 倍时长。
+  已改成翻车期间远程副本也跑 20 Hz。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。
+⚠️ 未做游戏内验证。要看：右键后 1.5 秒内车壳**缓慢**从躺姿摇到正，而不是一帧立起；期间点不上去，
+结束之后可以上车。
+
+#### 2026-11-13 调整 — 翻车踢人 3 秒 → 1 秒
+
+**需求（用户）**：踢人下车从 3 秒改为 1 秒。
+
+`ROLL_EJECT_TICKS` 60 → **20（1 秒）**。还是只累计"翻车状态 + 车壳贴地"的 tick，回正中不累计；
+`ROLL_RIGHT_TICKS` 仍是 30（1.5 秒），所以正常玩法是**翻车 → 1 秒内被弹出 → 右键 1.5 秒回正 → 再上车**
+（右键来得比 1 秒快时，模式先切到回正，计时就不再涨，人不会被踢）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。⚠️ 未做游戏内验证。
+
+#### 2026-11-13 修正 — 右键回正不该有水平位移
+
+**用户反馈**：右键手动回正时载具不应该位移。
+
+**根因**：`stepRighting` 复用了翻滚那套 `pinHullCorner`（把接触棱钉回原处）。那是为了"盒子绕自己的棱
+滚过去、会走"才需要的；用在回正上，就是把车壳从侧躺摇起来的同时**水平推出去最多约一格**。
+
+**修法**
+- `stepRighting` **不再钉接触棱**，只保留竖直方向的贴合（按新姿态重算 8 个顶点 → 最深顶点贴地）。
+  车壳绕实体原点原地转正，水平坐标一点不动；过程中会从"侧躺时被抬起的高度"平滑落回轮子高度。
+- 进入回正时把 `speed` 清零（服务端在 `startRighting`，各副本在 `syncRollState` 看到模式翻转时），
+  残余惯性不会把车带着滑走。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。⚠️ 未做游戏内验证。要看：右键后车现场立起来、
+水平位置不变（只有高度降低），站姿与地面贴合。
+
+#### 2026-11-13 新增 — 座位 `vision`（上车自动切视角 + 平滑时间）
+
+**需求（用户）**：应用 m12 座位里的 `"vision"` 字段：`"default": "TP"` = 上车后自动切第三人称，
+`"FP"` = 第一人称；下车后自动切回上车前的人称；`"smooth time"` = 切换时相机从当前视角平滑移动到目标
+视角花的秒数。
+
+**开工前确认**：每个座位各自生效（m12 只写在司机座）；骑乘中允许手动按 F5（下车仍恢复上车前的视角）。
+
+**数据**：`SeatDef` 新增 `visionDefault`（"TP"/"FP"/null）+ `visionSmoothTime`（秒，钳 0..5），
+`PackManager` 解析座位里的 `vision` 对象。缺省 = 不动玩家视角，老包行为不变。
+
+**客户端**（`entity/client/VehicleVision` + `CameraMixin`）
+- 每 tick 观察"上/下车、换座"：上车时记住玩家当前 `CameraType` 并按座位切到目标视角；下车（含翻车
+  被弹出）恢复；换座位按新座位重新套用。
+- **相机 TYPE 立即切换**（否则角色模型显隐会晚一帧）；`smooth time` 由 **Camera Mixin** 每帧把相机
+  **位置**从旧视角机位插值到新视角机位。两个视角朝向相同（都是玩家视线），所以平滑就是推近/拉远。
+- 平滑起点取**上一帧相机实际位置**（mixin 在 `Camera.setup` HEAD 记录 `pos`），所以"从地面走进车里"
+  和"从车里下车"都不会有跳变。
+- 第一人称端点用座位锚点（`advanced first-person` / 炮塔 `view`，新增带 partialTick 的
+  `firstPersonCameraAnchor` 重载，避免 20 Hz 台阶），第三人称端点是原来的
+  `advanced third-person offset` anchor + distance（含防穿墙射线）。
+- **手动 F5 优先**：平滑途中检测到 `CameraType` 被改成别的就取消平滑，模组不会每帧抢视角。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。⚠️ **未做游戏内验证**（相机是客户端
+效果，需要在客户端看）。
+
+#### 2026-11-13 修正 — `vision` 上线时客户端启动崩溃（CameraMixin @Shadow 字段名错）
+
+**现象**：客户端启动即崩，`MixinTransformerError / @Shadow field pos was not located in the target class
+net.minecraft.client.Camera. No refMap loaded.`
+
+**原因**：`Camera` 里存机位的字段叫 **`position`**（javap `neoforge-21.1.248-merged.jar` 确认：
+`private net.minecraft.world.phys.Vec3 position;`），我写成了 `pos`。本模组的 mixin 配置没有 refmap，
+所以 mixin 直接用源码里的名字去匹配目标类 → 找不到字段 → 整个 mixin 应用失败 → 启动崩溃。
+
+**修法**：`@Shadow private Vec3 position;`，`this.pos` → `this.position`。顺手核对了其余 shadow
+（`xRot` / `yRot` / `roll` / `setRotation(f,f,f)` / `setPosition(d,d,d)` 和 `setup` 的签名）都与目标类一致。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过；字段名已用 javap 对照真实类确认。
+⚠️ 需要客户端再启动一次确认。
+
+#### 2026-11-14 重新标定 — 全族极速压到 140 km/h（V12 = 140，坦克引擎除外）
+
+**需求（用户）**：V12 极速 = 140 km/h，其余引擎按同一比例调整（坦克引擎不动）。
+
+**开工前说明/确认**：用户选了 ① 改**引擎 `redline`**（`engine efficiency` 只乘轮上力，根本不影响极速）；
+② **全部按同一比例下调**，V12 140 为天花板。
+
+**做法**（`tools/retune_engines.py`，一次性脚本，可重跑）
+- 比例 = `140 / 198.23 = 0.706265`（198.23 = V12 7300 rpm × 0.027155 km/h/rpm；0.027155 来自
+  `2π × 0.36 × 3.6 / (60 × 0.85 × 5.88)`，即 trans_6sp 的末挡齿比 × 主减速比 + race 胎半径）。
+- 每台引擎：`redline ×= 0.706265`；**扭矩曲线尾节点按原直线插值收到新红线**（红线以下扭矩值一字不变，
+  只是不再有红线以上的死数据）；**`acceleration phase` 的速度节点整体缩放**，使末节点 = 新极速
+  （这样"没装变速箱"的回退路径也落在同一个极速）。扭矩数值、`idle rpm`、质量、油耗、配方全部不动。
+- 坦克引擎 `heavy_dieselengine_v12` 跳过。
+
+**结果（配 trans_6sp + 0.36 胎）**
+
+| 引擎 | 红线 | 极速 | | 引擎 | 红线 | 极速 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `carengine_v12` | 7300 → **5156** | 198.2 → **140.0** | | `dieselengine_v8` | 5200 → **3673** | 141.2 → **99.7** |
+| `carengine_v8` | 7000 → **4944** | 190.1 → **134.3** | | `dieselengine_v12` | 5300 → **3743** | 143.9 → **101.6** |
+| `carengine_v6` | 6200 → **4379** | 168.4 → **118.9** | | `dieselengine_v6` | 5000 → **3531** | 135.8 → **95.9** |
+| `carengine_l6` | 6000 → **4238** | 162.9 → **115.1** | | `dieselengine_l6` | 4900 → **3461** | 133.1 → **94.0** |
+| `carengine_l4` | 5800 → **4096** | 157.5 → **111.2** | | `dieselengine_l4` | 4800 → **3390** | 130.3 → **92.1** |
+| `electricmotor` | 12000 → **8475** | 119.7 → **84.6**（单速箱） | | `heavy_dieselengine_v12` | 4800（不动） | 不动 |
+
+- **倒挡极速**跟着比例下降（V8 30.0 → 21.2 km/h、V12 31.3 → 22.1），这是同一个乘积决定的，没有单独改。
+- 柴油 L4/V6/L6 的 `shiftUp` 以前是 4175~4675（功率峰值早于红线）；现在红线本身就低于那里 → 改成
+  **在红线换挡**。汽油机仍是"接近红线换挡"。
+- `Powertrain.TOP_SPEED_WARN_KMH` **仍是 200**：140 目前只是设计约束，代码没有跟着改。
+
+**顺带修掉**：`m274.json` 的司机座里有**两个 `vision` 块**（重复键，Gson 会静默取后者）→ 删掉前一个。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过（含重复键检查）；`runServer` 正常
+（3 bases / 52 attachments）。⚠️ 未做游戏内实测（极速数字是离线用同一套公式算的）。
+
+#### 2026-11-14 修正 — 加载存档时崩溃（`PackManager` 静态缓存的跨线程竞态）
+
+**现象**：加载存档时崩，`Description: Ticking entity`：
+
+```
+java.util.ConcurrentModificationException
+  at java.util.HashMap.computeIfAbsent(HashMap.java:1229)
+  at PackManager.baseModelBonePivots(PackManager.java:2174)
+  at PackManager.boneAnchors -> addTopLevelObbs -> PackManager.resolve
+  at VehicleWheelEntity.resolveVehicle -> availableSeats -> getControllingPassenger ...
+```
+
+**根因**：`BONE_PIVOT_CACHE` 是**静态 `HashMap`**，`resolve()` 在**客户端线程**（渲染/相机/姿态）和**集成服务端线程**
+（实体 tick）上都会走。存档刚加载时两边同时第一次解析同一个底盘模型 →
+`HashMap.computeIfAbsent` 计算期间另一边插了 key → modCount 变了 → CME。
+这不是这次新功能引入的**逻辑**错误，而是**一直存在的线程安全问题**被这次更早/更频繁的 resolve 撞上了
+（服务端现在每 tick 都要更新车壳姿态，客户端还多了相机/视角解析）。
+
+**修法**（`PackManager`）
+- `BONE_PIVOT_CACHE` → `ConcurrentHashMap`，并改成 **`get` + `putIfAbsent`**（解析期间不持锁，绝不会触发
+  CHM 的递归更新保护；两个线程撞同一台新车 → 重复解析一次，无害）；
+- `PART_BARREL_OFFSET_CACHE` → `ConcurrentHashMap`（它原来缓存 `null` 表示"已知缺失"，CHM 不接受 null →
+  用 `MISSING_BARREL_OFFSET` 哨兵代替）；
+- `OBB_JOINT_WARNED` / `ANIMATION_CLIP_WARNED` → `ConcurrentHashMap.newKeySet()`。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。⚠️ 需要在客户端重开存档确认（竞态只有
+双线程同时 resolve 才会触发，服务端单跑测不出来）。
+
+#### 2026-11-14 重做 — 腾空翻滚惯性：起跳瞬间按"重心垂线 vs 检测面法线"的夹角给角速度
+
+**用户反馈**：上一版"腾空保留离地角速度"实际没用——空中根本没转，因为我在正常行驶离地时把
+`pitchRate/rollRate` 清零了（那是为了治"过坎点头"）。
+
+**新规则（用户定）**：**在腾空的那一瞬间**算
+`夹角 = 世界竖直方向 与 当前检测面外法线 的夹角`，用它算角速度与翻滚量；方向取车体自己的倾斜方向，
+所以**翘头 → 后空翻、低头 → 前空翻、侧倾 → 横滚**。
+
+- `ω = clamp(夹角 × 4, 0, 180) °/s`，方向 = `(visualPitch, visualRoll)` 按比例分；`|倾斜| < 1°` 不转。
+- 只在**正常状态**（没翻）起跳时套用；已经翻了的车保留翻滚那套速率（否则会把物理翻滚替换成这脚"起跳踢"）。
+- 空中每 tick 按 ω 匀速积分（`visualPitch/Roll += ω·DT`），落地后照常被地形拟合接管。
+- 顺带把"远程副本 10 Hz 更新姿态"的门槛也放开了：腾空时也跑 20 Hz，否则旁观者看到的转速只有一半。
+
+**数值探针（`tools/takeoff_probe.py`，m12 包围盒）**
+
+| 起跳姿态 | 检测面 | 夹角 | ω | 滞空 1.5 s 转 |
+| --- | --- | --- | --- | --- |
+| 翘头 10° | 底面 | 10° | 40 °/s | 60° |
+| 翘头 20° | 底面 | 20° | 80 °/s | 120° |
+| **翘头 40°** | 底面 | 40° | **160 °/s** | **240°** |
+| 侧倾 40° | 底面 | 40° | 160 °/s | 240° |
+| 翘头 80° | 后脸 | 10°（换面后回落） | 40 °/s | 60° |
+| 侧倾 90° | 右脸 | 0° | 0 | 0（但那时车已是 ROLL_OVER） |
+
+> 检测面永远是"最朝下的那个面"，所以正常状态下它就是底面 → **夹角 = 车身相对水平的总倾斜**。
+> 只有绕过平衡角（m12 侧面 51.3° / 前后 68.2°）才会换面、夹角回落 —— 而那时车已经进 ROLL_OVER。
+
+**已知副作用**：坡上小跳也会翻一点点（20° 坡跳 0.3 s ≈ 多转 24°），落地后被地形拟合拉回。若嫌多，
+调小 `TAKEOFF_SPIN_GAIN` 或加一个最小夹角门槛。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。⚠️ 未做游戏内验证。
+
+#### 2026-11-14 调整 — 起跳翻滚角速度减半
+
+**需求（用户）**：值改小到原来的 0.5。
+
+`TAKEOFF_SPIN_GAIN` 4 → **2**、`TAKEOFF_SPIN_MAX` 180 → **90**（两个一起减半，所以每个姿态下的 ω
+都正好是原来的一半，响应曲线形状不变）。
+
+| 起跳姿态 | 旧 ω | 新 ω | 旧 1.5 s 转 | 新 1.5 s 转 |
+| --- | --- | --- | --- | --- |
+| 翘头 20° | 80 °/s | **40 °/s** | 120° | **60°** |
+| 翘头 40° | 160 °/s | **80 °/s** | 240° | **120°** |
+| 翘头 60°（已到上限） | 180 °/s | **90 °/s** | 270° | **135°** |
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。⚠️ 未做游戏内验证。
+
+#### 2026-11-14 新增 — 落地瞬间拉回姿态 + 回弹
+
+**需求（用户）**：落地后如果不在翻滚状态，姿态应该**瞬间**被拉回而不是缓慢回正，并且瞬间拉回要带**回弹动画**。
+
+**做法（`VehicleWheelEntity`）**
+- 新增 `justLanded`（上一 tick 在空中、这一 tick 落地的第一帧）。落地且 `rollMode == ROLL_NORMAL` 时：
+  **跳过 `TILT_RATE` 的 6°/tick 跟随**，`visualPitch/Roll` 直接等于拟合目标 → 一帧到位。
+- 被跳过的那段修正量变成**回弹**：新增 `bouncePitch/Roll` 偏移量，`BOUNCE_TICKS = 10`（0.5 s）的阻尼正弦
+  `sin(2πt)·(1−t)`，幅度 = `修正量 × BOUNCE_GAIN(0.35)`、上限 `BOUNCE_MAX(8°)`；修正量小于
+  `BOUNCE_MIN(1.5°)`（路沿小跳）不触发。先朝落地时的方向过冲 → 反向 → 归零。
+- 回弹**只加在 `getPitch/getRoll` 上**（渲染器、座位、相机锚点、OBB 都读这个），不写回拟合状态，
+  所以不会和地形拟合互相打架；`updateObbState` 也从读裸字段改成读 `getPitch(1)/getRoll(1)`，让判定箱跟着弹。
+- 落地瞬间把 `pitchRate/rollRate` 清零：否则那一帧巨大的"快照步长"会变成角速度，车一弹起来就被
+  起跳翻滚逻辑放大成后空翻。
+- 翻车状态落地**不**快照（继续走翻滚逻辑慢慢躺平），符合"不在翻滚状态才瞬间拉回"。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。⚠️ 未做游戏内验证。
+
+#### 2026-11-14 调整 — 落地改回"快速"而不是"瞬间"
+
+**用户反馈**：瞬间回正有点快了，改为快速回正。
+
+新增 `LANDING_TICKS = 4`（0.2 s）：落地那一帧起，用 smoothstep 从**落地时的姿态**过渡到（每 tick 重算的）
+地形拟合目标，4 tick 完成；不再一帧瞬移，也不再用 6°/tick 的慢跟随（那是给地面微调用的，150° 要 1.5 s）。
+回弹（`BOUNCE_*`）保持不变，恢复期 4 tick 内角速度保持 0。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。⚠️ 未做游戏内验证（0.2 s 太慢/太快就调
+`LANDING_TICKS`）。
+
+#### 2026-11-14 调整 — 踢人改判"慢 1 秒"；翻车加摩擦力翻滚
+
+**需求（用户）**：① 踢人从"触地计时 1 秒"改成"速度小于 20 km/h 持续 1 秒"，**不论是否触地**，空中要把
+下落速度算进去；② 翻车状态下车壳**触地时朝速度方向旋转**（模拟摩擦力）。
+
+**① 踢人（`updateRollTimers`）**
+- 判据改为 `hypot(speed, fallSpeed) < ROLL_EJECT_UNDER_KMH(20) / 3.6`，累计 `ROLL_EJECT_TICKS = 20`（1 s）；
+  超过 20 km/h 计时清零。不再需要 `hullOnGround()`（那个方法已经删掉）。
+- 效果：还在滑/还在滚的车不踢人；空中坠落时下落速度也算，掉得越久越不会踢；静止躺平 1 秒后弹人。
+
+**② 摩擦力翻滚（`updateVisualTilt` 接地分支）**
+- `rollMode == ROLL_OVER` 且 `speed >= ROLL_TUMBLE_MIN_SPEED(1 m/s)` 时，**用它替代地形拟合的跟随**：
+  `ω = min(120°/s, v / r)`，`r` = 接触棱到重心的距离（`hypot(|along|·halfZ + |side|·halfX, cgY)`），
+  按车身前后/左右轴分解速度方向 → **往前跑就车头往下压、往右跑就右侧往下压**（接触棱咬地、箱子朝行进
+  方向倒）。慢下来后拟合接回来躺平。
+- 连带守卫：翻滚时检测面会转到"底面朝下"的姿势，状态机加了"**还在跑就不退出翻车**"，否则每转一圈会
+  "恢复"多次、把控制和翻滚都切断。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。⚠️ 未做游戏内验证。
+
+#### 2026-11-14 修正 — 翻滚一整圈后"正好回正"视角错位
+
+**用户反馈**：翻滚一圈后如果载具正好回正，视角错位。
+
+**根因**：姿态角是**不折返**的。滚了一整圈（roll ≈ 360°）再回到"车是正的"状态后，状态里存的仍是 360°。
+模型/座位/OBB 都是周期量（360 ≡ 0）所以看不出来，但**相机倾斜不是**——它按 `FP 0.5` / `TP 0.25`
+缩放角度，360° × 0.5 = **180° 的画面滚转**，视角直接翻过来，而且就一直翻着（拟合在 360 附近稳定，
+不会自己回到 0）。同理 `getWheelTerrainLift` 的 `visualPitch - terrainPitch` 残差也会变成 350 之类的疯值。
+
+**修法**
+1. `normaliseAttitude()`：翻车状态重新回到 `NORMAL` 后，把 `pitch/roll` 折进 (-180, 180]；`prev` 一起折，
+   这样渲染插值不会扫一整圈（两个值只差一 tick 的步长）。
+2. `getCameraPitch/getCameraRoll` 再包一层 `Mth.wrapDegrees` 兜底（覆盖过渡那一帧）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。⚠️ 未做游戏内验证。
+
+#### 2026-11-14 调整 — 摩擦翻滚速度减半；翻车状态禁止爬坡
+
+**需求（用户）**：① 翻滚载具模拟摩擦力的旋转速度改为原本的 0.5；② 翻滚状态下不应该爬坡。
+
+**① 摩擦翻滚减半**
+- 几何值 `ω = v / r` 再乘 `ROLL_TUMBLE_GAIN = 0.5`，封顶 `ROLL_TUMBLE_MAX_RATE` 120 → **60 °/s**。
+  两个一起减半，所以任何车速下的转速都正好是原来的一半。
+
+**② 翻车不爬坡**
+- `maxUpStep()` 在 `rollMode != NORMAL` 时返回 **0**：翻着的车壳没有轮子，`Entity.collide` 的自动抬阶
+  不再把它一级一级抬上路沿/斜坡（摩擦翻滚的"钉接触棱"也走同一个 `move`，所以同样受益）。
+- 连带 `airborneClimbLift` 的 `maxUpStep() > 0` 守卫在翻车时失效，空中也不会再"找台阶上"。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。⚠️ 未做游戏内验证。
+
+#### 2026-11-14 调整 — 摩擦翻滚按"边的力臂 / 重心高度"衰减（长边/低重心翻不动）
+
+**需求（用户）**：模拟摩擦力的翻滚力度要跟着对应边长度与重心高度变化；边足够长 / 重心足够低时那个方向
+应该**翻不动**。
+
+**做法**：每个轴一个系数
+```
+strength = clamp(1 − halfExtent / (cgHeight × ROLL_TUMBLE_LIMIT), 0, 1)
+step_pitch = −along × ω × DT × strength(halfZ)
+step_roll  = +side  × ω × DT × strength(halfX)
+```
+`halfExtent` 是从接触棱到重心投影的力臂（横向 `halfX`、纵向 `halfZ`），`ROLL_TUMBLE_LIMIT = 3.0`。
+物理直觉就是"摩擦在接地处产生的翻倒力矩（∝ 重心高度）打不过重力回正力矩（∝ 力臂）时箱子根本不翻"。
+
+**实测系数（8 m/s 时的等效角速度）**
+
+| 底盘 | 横向 strength → °/s | 纵向 strength → °/s |
+| --- | --- | --- |
+| m12（halfX 1.345 / halfZ 2.315 / cg 1.0） | 0.55 → 33 | 0.23 → 14 |
+| m274（0.935 / 1.275 / cg 0.5） | 0.38 → 23 | 0.15 → 9.0 |
+| m808 坦克（3.0 / 4.0 / cg 1.0） | **0 → 0** | **0 → 0** |
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。⚠️ 未做游戏内验证（嫌 m12 翻太慢就把
+`ROLL_TUMBLE_LIMIT` 调大，比如 4 → 横向 0.66 / 纵向 0.42）。
+
+#### 2026-11-14 调整 — 踢人计时改为"贴地 + 10 km/h"
+
+**需求（用户）**：计时器在空中不计时；速度阈值改成 10 km/h。
+
+- 新增 `hullSupported`（`updateVisualTilt` 每 tick 算出来的"车壳下面有地"，= `onGround() || 有顶点贴地`），
+  `updateRollTimers` 用它判断是否贴地——**空中计时暂停**（既不累加也不清零）。
+- `ROLL_EJECT_UNDER_KMH` 20 → **10**；超过阈值仍然清零重算。
+- 净效果：滑行/翻滚中不踢人；掉下悬崖在空中不倒数（落地后才开始）；贴地且 ≤10 km/h 满 1 秒弹人。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。⚠️ 未做游戏内验证。
+
+#### 2026-11-14 调整 — 摩擦翻滚更容易发生（几何系数改成吃满型曲线）
+
+**用户反馈**：翻滚时模拟摩擦力那部分让车更容易翻滚些，而不是现在几乎只剩滑动。
+
+**原因**：上一版的 `strength = clamp(1 − halfExtent / (cgHeight × 3), 0, 1)` 太狠 —— m12 横向只有 0.55、
+纵向 0.23，看起来基本就是滑。
+
+**改法**：换成
+```
+strength = clamp(cgHeight × ROLL_TUMBLE_GRIP(4) / halfExtent − 1, 0, 1)
+```
+力臂小于 **2 倍重心高度**时系数吃满 1（正常车体都是全力翻滚），到 **4 倍**才归 0（那个方向彻底翻不动）。
+`ROLL_TUMBLE_LIMIT = 3.0` 删掉，换成 `ROLL_TUMBLE_GRIP = 4.0`。
+
+| 底盘 | 旧 横向/纵向 | 新 横向/纵向 | 新等效角速度（8 m/s） |
+| --- | --- | --- | --- |
+| m12 | 0.55 / 0.23 | **1.00 / 0.73** | 60 / 44 °/s |
+| m274 | 0.38 / 0.15 | **1.00 / 0.57** | 60 / 34 °/s |
+| m808 坦克 | 0 / 0 | **0.33 / 0** | 20 / 0 °/s |
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。⚠️ 未做游戏内验证。
+
+#### 2026-11-14 移除 — 摩擦翻滚的"按边长度 / 重心高度衰减"
+
+**需求（用户）**：删掉"模拟摩擦力的翻滚力度跟着对应边长度与重心高度变化：当一个边足够长/重心足够低时
+向那个方向应该翻不动"这个功能。
+
+- `VehicleWheelEntity`：删掉 `tumbleStrength()` 与 `ROLL_TUMBLE_GRIP`，摩擦翻滚的 `stepP/stepR` 不再乘
+  每轴的 strength，回到 `−along × ω × DT` / `+side × ω × DT`。
+- 保留的是最初的滚动约束本身：`ω = min(60°/s, 0.5 × v / r)`，`r` 仍然是"接触棱到重心"的距离——
+  所以尺寸还会通过 `r` 影响转速，但**没有"翻不动"的判定**了（坦克现在也会翻滚）。
+- 文档 `m12-animation.md` §4.2 / 参数表同步（参数表删掉 `ROLL_TUMBLE_GRIP` 行）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。⚠️ 未做游戏内验证。
+
+#### 2026-11-14 调整 — 踢人计时的速度阈值 10 → 3 km/h
+
+`ROLL_EJECT_UNDER_KMH` 10 → **3**（贴地 + `hypot(水平速度, 下落速度) < 3 km/h` 满 1 秒才弹人；空中仍不计时）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。
+
+#### 2026-11-15 修正 — 跳峡谷被踢下车；高速爬坡被判成撞墙
+
+用户反馈（含现场描述）：① "开车越过一个峡谷，车没翻，越过峡谷后把我踢下车，下车后车才是翻的样子"；
+② "高速下明明能攀爬的坡还是会触发碰撞"（火花 + 撞击声 + 掉血）。
+
+**① 跳峡谷 → 前空翻 → 踢人（根因找到了）**
+开下悬崖/峡谷时，前两个探点下面是空的 → 按 `ROLL_DEEP_DROP` 规则姿态被拽成**低头**（每 tick 最多 6°，
+峡谷边缘挂 2~4 tick 就是 −12~−24°）。而上一版的"起跳翻滚"把这段低头按 `夹角 × 2` 放大成角速度：
+−24° → −48°/s，滞空 1.5 s 再转 −72°，落地已经 −96° → **砸在车顶上** → 进翻车状态 → 1 秒后踢人。
+玩家没察觉是因为**翻车状态相机不跟着倾斜**，所以是"下车后才发现车是翻的"。
+
+修法：起跳翻滚只认"**从地面上起跳**"——起跳前那一 tick 四个激活探点都要有地面（新字段
+`allProbesSupported`，地面比车体基准低不超过 `ROLL_LAUNCH_DROP = 2` 格）。探点下面是空的/深谷 → 不给角速度，
+车保持离地姿态飞出去（−24° 落地，快恢复拉回，不翻）。坡/土包/路沿这种真正的起跳仍然照旧给翻滚。
+
+**② 高速爬坡被当成撞墙**
+两个叠加原因：
+1. 一 tick 的位移随速度增长（140 km/h = **1.95 格/tick**），而原版 `Entity.collide` 的自动踏步只搜
+   `maxUpStep` **一次**：一趟 1.9 格的位移爬陡坡需要一次抬升 1.9 格，低速明明能爬的坡在高速就踏步失败 →
+   真的被挡停。修法：**分步移动**（`MOVE_SUBSTEP = 0.5` 格/段，逐段 `move()`），每段抬升需求
+   ≤ 0.5×tan(坡度)，爬坡能力与速度无关；顺带消掉高速隧穿。
+2. `impactSpeed = 位移丢失量 / DT`：爬坡被踏步吃掉一点点位移，在高速下 0.2 格/tick 就是 **4 m/s**
+   （= 伤害阈值）→ 火花 + 掉血。修法：撞击（火花/声音/掉血/crash 音效）要求丢失量
+   ≥ `COLLISION_HARD_BLOCK = 50%`；天花板撞击不受限。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。⚠️ 未做游戏内验证。
+
+#### 2026-11-15 修正 — 起跳翻滚改回"用骑在地面时的姿态"，空中旋转恢复
+
+**用户反馈**：载具空中根据角度旋转没了。
+
+**原因**：上一版为了让"跳峡谷不翻车"，把起跳翻滚**整条**用 `allProbesSupported` 门控掉了 —— 而跨越边缘时
+前两个探点常常已经不满足"2 格内有地面"，于是几乎所有起跳都被判成"掉下去"，角速度恒为 0。
+
+**改法**：不加门控，改**取姿态的时刻**。
+- 新增 `launchPitch/launchRoll`：每 tick 在"四个激活探点都在自己地面附近"（`allProbesSupported`）时记录当前
+  姿态，也就是**还骑在地面上那一刻**的车身姿态。
+- `applyTakeoffSpin` 用 `launchPitch/launchRoll` 算夹角与方向，而不是离地那一帧的 `visualPitch/Roll`。
+- 效果：从坡/土包起跳 → 上沿那一刻本来翘头 → **后空翻照旧**；开下峡谷 → 上沿那一刻是平的，之后那段低头
+  是"没有地面"规则拽出来的、不算特技 → **不给角速度**，不会前空翻砸车顶。
+- 只有从来没骑过地面（空中生成）才真的不给翻滚。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。⚠️ 未做游戏内验证。
+
+#### 2026-11-15 修正 — 翻滚回正后"前后颠倒"（yaw-flip 姿态）
+
+**用户反馈**：载具在翻滚一圈后回正还是会出现视角错位，前后颠倒。
+
+**根因（数值验证过）**：`(pitch 180°, roll 180°)` 的模型旋转是 `X(180)·Z(180)`，算出来是
+**绕竖直轴转 180°**：
+
+```
+p=180 r=180 → up=(0, 1, 0)   fwd=(0, 0, -1)   right=(-1, 0, 0)
+p=  0 r=  0 → up=(0, 1, 0)   fwd=(0, 0,  1)   right=( 1, 0, 0)
+```
+
+底面仍然朝下 → 检测面 = 底面 → 状态机认为"已回正"（`rollMode = NORMAL`），但整个车壳**朝向反了**，
+而相机 pitch 也是 180°（`wrapDegrees(180) = -180`）→ 视角朝后看 = "前后颠倒"。
+这个姿态**不是** (0,0) 的另一种写法（`X(180)Z(180)` 只能表示成 180° 偏航），所以上次的取模（wrap 到
+±180）永远修不掉它，而且地形拟合只比较顶点**高度**，在这种姿态下高度和 (0,0) 完全一样 → 是个又平又稳的
+极小值，车会**永久**保持朝后。
+
+**修法**（`normaliseAttitude`）
+- 保留原来的取模；
+- 新增：在 `rollMode == NORMAL` 且 **`|pitch| > 90 && |roll| > 90`** 时，两个角**各折 180°**
+  → 折成朝前的等价姿态。车壳的**倾斜量不变**（up 向量基本不动），只把朝向扳回来。
+- `prevVisual*` 和 `landingFrom*` 同步平移同样的量，所以那一帧读起来是"转 180°"而不是"扫一圈"。
+- 只在 NORMAL 时折：侧躺/倒扣时同样的角度是另一种姿态（而且那时 `rollMode` 也不是 NORMAL）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。⚠️ 未做游戏内验证。
+
+#### 2026-11-15 修正 — 起跳翻滚恢复（改用"修源头"而不是"关功能"）
+
+**用户反馈**：载具在空中根据角度旋转还是没生效。
+
+**原因**：上次为了治"跳峡谷前空翻"，我把起跳翻滚**整条**门控掉了（要求起跳前四个探点都有地面），
+实际上跨边缘时前两个探点常常已经悬空 → `allProbesSupported` 为假 → 角速度恒为 0。
+
+**改法：把源头修掉，功能原样恢复。**
+- `applyTakeoffSpin` 恢复成用户最初要的语义：**用离地那一帧的姿态**（`visualPitch/Roll`）算夹角与方向，
+  删掉 `launchPitch/launchRoll` 与那条门控。
+- 真正的源头是"车挂着悬崖时姿态被拽得太快"：悬空探点的目标在 `ROLL_DEEP_DROP = 24` 格以下，
+  而追随上限是 `ROLL_MAX_STEP = 6°/tick` → 开下峡谷前 2~4 tick 就低头 12~24°，再被 ×2 放大成前空翻。
+  现在新增 `ROLL_HANG_STEP = 2°/tick`：**正常状态**下只要有一个激活探点悬空（`allProbesSupported` 为假），
+  姿态追随上限降到 2°/tick。于是开下峡谷只会低头 4~6° → 翻滚角速度约 10°/s → 落地 −20° 左右，不翻；
+  坡/土包起跳时四个探点都在地面，仍旧 6°/tick 的全速追随 → **翘头照旧后空翻**。
+- 只对**正常状态**生效：已经翻了的车需要 6°/tick 才能滚过去。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；126 个包 JSON 通过。⚠️ 未做游戏内验证。
+
+#### 2026-11-16 新增 — 座位的玩家动画（PlayerAnimator）
+
+**需求（用户）**：落实 `"animation"` 字段：`file` / `get in` / `get out`（播完才下车）/ `get in face` /
+`get out face`（以车头为前方的朝向）/ `idle` / `left`（持续左转播到末帧停住、松开倒放）/ `right`，
+全部用 PlayerAnimator 实现。字段已经写在 m12 的座位数据里。
+
+**依赖**：`libs/player-animation-lib-forge-2.0.4+1.21.1.jar`（NeoForge 构建、`[1.21,1.21.2)`），
+`build.gradle` 用 `implementation files(...)`（版本号进 `gradle.properties`），`neoforge.mods.toml` 加
+`playeranimator` required/AFTER；dev 运行把同一个 jar 放进 `run/mods/`。`runServer` 已验证：
+mod 列表里出现 `Player Animator 2.0.4+1.21.1 (playeranimator)`，包正常加载。
+
+**数据层**
+- 新 `pack/model/PlayerAnimationDef`（record），`SeatDef` 追加 `animation` 分量；
+  `PackManager.parseSeatAnimation` 解析，`file` 必须是 ResourceLocation、`face` 必须是
+  front/back/left/right，违规报 packIssue 并丢弃该项（不废整个底盘）。
+- `PackManager.readAsset(rl)` 公开读包资产（动画 JSON 用同一套磁盘/内置查找）。
+- `VehicleWheelEntity.seatOf(rider)` 公开座位查询（客户端动画层用）。
+
+**客户端 `entity/client/RiderAnimations`**
+- 给每个玩家注册一条 PlayerAnimator 动画层（`PlayerAnimationFactory.ANIMATION_DATA_FACTORY`）。
+- clip 来源：`file` 指向的包 JSON，按动画名建索引（GeckoLib `animations` / Emotecraft `emote` 两种都认，
+  每个文件只解析一次）。
+- 状态机（优先级）：`get out` > `get in` > 转向 > `idle`。
+  - `get in`：检测到骑上/换到该座位时播一次。
+  - `get out`：长按 J 完成时**先不发**下车包，改播 clip；clip 结束（或 10 s 兜底）时由动画层发
+    `DismountVehiclePayload`，所以"动画播完才下车"。
+  - `left`/`right`：按 `player.xxa`（>0 = 左）逐帧拖动，末帧定格，松开倒放，回到 0 再回 idle。
+  - `idle`：播完自动重播（不依赖 clip 自身的 loop 标记）。
+- `get in/out face`：每 tick 把玩家身体 yaw 锁到 `车体 yaw + 0/180/-90/+90`（`yRotO` 让渲染平滑转过去）。
+- 只有本人能看到 idle/转向（clip 选择是本地状态，不上行同步）；`get in/out` 每个客户端各自检测，所有人可见。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 检查通过；`runServer` 正常（PlayerAnimator 已加载）。
+⚠️ 未做游戏内验证（动画资源本身还需要作者提供）。
+
+#### 2026-11-16 修正 — 玩家动画"没生效"的两个真实原因
+
+**日志证据**（用户客户端 `run/logs/latest.log`）：
+```
+Player animation clip 'drive_sit_lide' not found in default_vehicle:animations/player.animation.json - that animation is skipped
+```
+- 文件**读取成功**（没有 "Failed to read"）；
+- `get_in` / `get_out` **没有**报缺 → 说明它们确实被播放了；
+- 只有 `idle` 的名字对不上。
+
+**原因 1（关键）：骨骼名不匹配。** 文件里是 Blockbench 的人类可读名：
+`"Left Leg"`、`"Right Arm"`、`"Head"`、`"Body"`、`"Right Leg"`…… 而 PlayerAnimator 只认自己的部位名
+（`head` / `body` / `rightArm` / `leftArm` / `rightLeg` / `leftLeg` / `*Item`），它把骨骼名按
+`snake2Camel`（只处理下划线）转换 —— `"Right Arm"` 带着空格和首字母大写，查不到 → **动画被"播放"但一根骨骼都不动**。
+
+修法：读文件时先把骨骼名规范化（`Right Arm` / `RightArm` / `right_arm` / `right arm` 全部 → `right_arm`
+→ 库转成 `rightArm`）。躯干额外同时喂 `body` 和 `torso`（关键帧数据用 `body`、模型侧查 `torso`）。
+
+**原因 2：数据里 idle 的 clip 名有拼写错误。** 文件里的名字是
+`drive_sit_idle` / `passanger_standgun_idle`（用户资产里 `passanger` 少个 e），m12.json 写的是
+`drive_sit_lide` / `passenger_standgun_lide`。已把 m12.json 改成与资产一致（`drive_sit_idle`、
+`passanger_standgun_idle`）。
+
+**附带**：缺 clip 的警告改成"每个 file|clip 只报一次"并列出文件里已知的 clip 名（原来每 tick 刷屏）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。⚠️ 未做游戏内验证。
+
+#### 2026-11-16 排查 — 坐在座位上时玩家模型上下抽搐
+
+**症状（用户）**：第三人称下，坐在座位上时**玩家模型上下抽搐**，频率很快（每秒十几次 = 每 tick）。
+
+**判断**：PlayerAnimator 在 `PlayerRendererMixin.applyBodyTransforms` 里把**整个玩家模型**按动画的 `body`
+位移量平移（`y + 0.7`，约 0.69 格）。"坐着"的姿势几乎全部来自这个平移，所以模型上下 0.7 格地抖 =
+**动画在"生效 / 不生效"之间每 tick 翻转**（层里的动画被清掉/重设，或 `isActive()` 抖动）。
+
+**顺手修掉一个确定存在的 bug**：转向动画的倒放**从来没执行过** —— 松开 A/D 后 `name` 变成 null，
+`steerClip` 为 null，倒放的 `-1` 分支永远进不去。现在记住"最后按下的方向"，松开后继续用那条 clip 往回倒。
+同时把"按住时每 tick 都重设动画"改成"**只有 scrub 到的帧真的变了才重设**"，减少不必要的 churn。
+
+**加了诊断日志**（每次状态**变化**打一行，不是每 tick）：
+```
+[rider-anim] <玩家> mode=<0..4> clip=<名字> layer=<层里实际的 clip> active=<true/false> tick=<n>
+```
+如果抽搐是"每 tick 翻转"，日志会立刻出现两行交替刷屏；如果是别的原因，日志会显示状态平稳 —— 两种情况都能定位。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。⚠️ 待用户复现并回传日志。
+
+#### 2026-11-16 修复 — "坐姿上下抽搐"：静态循环 clip 是 0 时长动画
+
+**线索（用户）**：只有**驾驶座**抽搐；中途换到别的座位就没有。
+
+**根因**：`drive_sit_idle` 这类坐姿动画在 JSON 里是**纯静态值 + 没有 `animation_length`**：
+```json
+"drive_sit_idle": { "loop": true, "bones": { "Body": { "rotation": [-5,0,0], "position": [0,-11.06813,0.56042] }, ... } }
+```
+解析出来就是 **0 tick 的动画**。库对循环动画的处理是"到末帧就绕回起始帧"，而末帧 = 起始帧 = tick 0，
+于是**每一 tick 都算一次"循环开始"**，库在循环开始时的那一步（从静息姿势重新缓入）就每 tick 重放一遍 ——
+而"坐着"这个姿势几乎全部来自 `body` 的位移平移（-11 像素 ≈ 0.69 格），所以模型在"坐着"和"站着"之间以
+20 Hz 翻转 = **上下抽搐**。
+
+**为什么只有驾驶座**：`drive_sit_idle` 只有驾驶座声明了 `"idle"`；其余座位（除炮手座）坐着时**不播任何动画**，
+没有循环自然不抽。炮手座的 `passanger_standgun_idle` 同样是静态无时长，属于同一个坑，这次一起修了。
+
+**修法（代码里做，不动用户的资产）**：读 GeckoLib 文件时给每个 clip 补齐"时长 + 两端关键帧"：
+- 静态数组（`[x,y,z]`）→ `{"0.0": v, "<length>": v}`；
+- 没有 `animation_length` 的 clip 补上 `animation_length = 1.0`。
+于是静态姿势变成"1 秒的正常保持"，循环一秒一次而不是每 tick 一次。已经数值验证过转换结果
+（`drive_sit_idle` 变成 `len=1.0`、`Body.position` 两端都是 `[0,-11.06813,0.56042]`）。
+
+**同时**：删掉上一轮加的 `[rider-anim]` / `[rider-pos]` 诊断日志（排查用，已无用）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 修复 — "玩家直接沉地下去了"：GeckoLib 的 per-bone position 被误读
+
+**线索（用户）**：不是抽，是玩家**直接沉到地下**；只有驾驶座。
+
+**方法**：写了个 JVM 探针，直接调本库的 `GeckoLibSerializer.deserialize` + `KeyframeAnimationPlayer`
+打印解析结果（`%TEMP%\panim\Probe*.java`，用 libs 里的 jar + gson + 合并 MC jar 当 classpath）：
+
+```
+输入 position = [0, 16, 0]
+  body      → (0, 1.0, 0)             ← ÷16，单位是"格"，整模型平移
+  head      → (0, -16, 0)             ← 取反，仍是"像素"
+  left_leg  → (1.9, -4, 0.1)          ← pivot − value，仍是"像素"
+  未知骨骼名 → (0,0,0)                ← 静默丢弃（这也再次证明骨骼名必须规范化）
+```
+
+GeckoLib 的骨骼是**绝对位置**，库按 `pivot − value` 反算；而**原版玩家**的 pivot 很大（头 y=24、手臂 x=±5/y=2、
+腿 x=±1.9/y=12），于是作者写的 `[0,-8.36,-5.34]` 这种偏移被放大成 **1~1.3 格的位移**，腿脚被拽到车底以下 ——
+就是"沉地下去了"。`body` 是唯一走 ÷16 的通道（整模型平移），所以它的 -11 像素 = -0.69 格是**作者想要的下沉量**。
+
+**修法**：加载 GeckoLib clip 时**保留 `body.position`**，其余骨骼的 `position` 全部删除，四肢只用 rotation
+摆姿势（文件里每个部位本来都有 rotation）。同时保留上一轮的"静态 clip 补时长"（治抽搐）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 回滚 — 不要删 per-bone position（会头身分离）
+
+**用户反馈**：上一轮"只保留 body.position、删掉其它骨骼 position"的更改变得更诡异 —— **头身分离**。已**回滚**。
+
+**原因**：原版玩家模型是**扁平**的（所有部位直接挂在 root 下，没有父子继承）。"坐着"这个姿势是靠
+**每根骨骼各自的 position 一起下沉**实现的；只留 body 的位移时，躯干相对头/手/腿往下走 → 头身分离。
+保留 position 时各部位同步下沉，所以"整体沉下去"而不是"分离"。
+
+探针实测（同一库版本）：
+```
+输入 position=[0,0,0] → 库使用的 pivot：head(0,0,0) body(0,0,0)
+                        leftArm(5,2,0) rightArm(-5,2,0) leftLeg(1.9,12,0.1) rightLeg(-1.9,12,0.1)
+静态数组    → 传出 pivot − value（像素）
+关键帧对象  → 传出 value 原样（像素）
+body        → value/16（格，整模型平移）
+```
+所以"静态值补成关键帧"那一步（治抽搐用的）同时让每根骨骼的偏移变成**原样传递** = 作者在 Blockbench 摆的姿势。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 修复 — 转向动画播完不保住最后一帧
+
+**用户反馈**：打方向的动画播到最后没有停在最后一帧，而是直接回到原版姿势。
+
+**原因**：库的 `KeyframeAnimationPlayer.tick()` 在 `currentTick > stopTick` 时会 **`stop()` 自己**
+（`isActive()` 变 false），层随即不再提供姿势 → 模型回到原版。我上一版为了减少 churn，只在
+"scrub 到的帧变了"时才重设动画，于是**停在最后一帧时不再重设**，几 tick 后那条 clip 就被库退租了。
+
+**修法**：转向动画**每 tick 都重设**（`play(player, clip, round(steer))`），保持"活着"并钉在 scrub 位置；
+夹取上限改成 clip 的最后一个作者关键帧 `endTick`（而不是库内部的 `stopTick = endTick + 3`）。
+重设的是同一帧，所以不会有视觉跳变。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 修复 — 转向动画"过程没了 + 持续时轻微上下抖"（改成"只上一次动画，永不退租"）
+
+**用户反馈**：打方向的过程看不到（直接到位），并且按住时玩家小幅上下抖。
+
+**原因**：上一版为了保住最后一帧，改成**每 tick 重设一次** `KeyframeAnimationPlayer`。重设会新建一个
+player（`tickDelta` 归零），于是每 tick 的姿势都在"当前帧 → 下一帧"之间被重置 —— 就是那点小抖动；
+而抖动盖过了本来 1 帧/tick 的推进，看起来就像"没有过程"。
+
+**改法**：转向动画**只在按下瞬间上一次**，之后交给库自己推进：
+- 给左/右 clip 生成一个"**永不退租**"的副本：`AnimationBuilder.stopTick = 1_000_000`（库在
+  `currentTick > stopTick` 时会 `stop()` 自己、姿势随即掉回原版 —— 这正是"到末帧就弹回去"的原因）。
+  副本在越过最后一个作者关键帧后，姿势自然是最后一帧（库对超出范围的状态取末端值）。
+- 按住期间**完全不写层**，只把 `track.steer` 同步成层里实际的 tick（供松开时倒放用）。
+- 松开后：库不能倒放，所以倒放仍然是"每 tick 重设到递减的帧"，但用的是同一个变体副本，所以快速
+  再按下能接着走而不是从头开始。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 新增 — `animation.lock body`（躯干转动 ±30°）
+
+**需求（用户）**：落实 `"lock body"`，为真时玩家身体只能向左/右各转 30°。
+
+数据里这个键写在座位的 `"animation"` 对象里（m12 的驾驶座和炮手座已经是 `true`）。
+
+- `PlayerAnimationDef` 追加 `boolean lockBody` + 常量 `BODY_LOCK_DEG = 30`；
+  `PackManager.parseSeatAnimation` 解析 `"lock body"`，并且**即使没有 `file` 也保留它**
+  （所以"只锁身体、不播动画"的座位也合法，不会报 issue）。
+- 客户端 `RiderAnimations.clampBodyYaw`：把骑手的 **`yBodyRot`**（躯干）夹到 `车体 yaw ± 30°`，
+  `yBodyRotO` 同步夹住（否则快速转头会有一帧甩过限位）。**头/视线不受影响**（MC 的头 yaw = 视线 − 躯干）。
+- 对**每一个骑手**应用（不是只对本地玩家）：每个客户端自己算 body yaw，只夹本地玩家的话别人看还是没锁。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 修复 — 转向"过程缺失"的真凶：永不退租副本破坏了插值
+
+**证据（JVM 探针，同一个库版本、同一份资产）**：
+
+```
+原版 clip 按 tick 采样 rightArm：
+  startTick= 0 → x=-1.3090   4 → x=-1.6494   8 → x=-1.9899   10 → x=-2.1601   ← 平滑插值 ✓
+stopTick=1_000_000 的副本：
+  tick 0..7 → x=-1.3090 恒定                                          ← 插值失效 ✗
+```
+
+所以上一版"生成永不退租副本、只上一次"的做法，等于把动画变成了**定格在第一帧** —— 这就是"过程没了"。
+
+**修法（回到逐帧 scrub，并保住末帧）**
+- 删掉副本与 `layerTick` 同步；转向恢复成"每 tick 推进 1，帧变了才重设"。
+- **末帧额外每 tick 重设一次**（`tick >= length`）：库在 `currentTick > stopTick` 时会自己 `stop()`、姿势掉回原版；
+  每一 tick 重新喂一个"活着的" player 就能定住。末帧前后两帧的姿势相同，所以这点重设看不出抖动。
+
+**`get in face` / `get out face` 的偏差**
+`lock body` 每 tick 把躯干夹在车头 ±30°，而上下车动画要求的朝向可能是 `right`/`left`（±90°）——
+两者互相打架，所以看到的方向不是设定的那个。现在 **get-in / get-out 期间跳过 `lock body`**，让 face 生效。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 修复 — 下车视角不平滑 + 下车动画结束后"又回到车上"一帧
+
+**用户反馈**：① 下车的视角平滑出问题；② 下车动画播完后会有一帧看到玩家又坐回车上。
+
+**② 原因**：下车是"客户端播完 get_out → 发 `DismountVehiclePayload` → 服务端真正下车"，中间有**一个来回的延迟**。
+动画一播完我就把层清掉（回到原版姿势），玩家却还在座位上 —— 于是那几帧看到"人站在座位上/又坐回去了"。
+**修法**：`get_out` 播完后**保留在最后一帧**（`play(player, out, out.endTick)`，每 tick 重设以保住 live），
+直到玩家真的离开（`getVehicle()` 不再是我们这辆车时由清理分支收尾）。`beginGetOut` 里重置 `outSent`。
+
+**① 原因**：`get in face` / `get out face` 之前用 `player.setYRot(...)` 实现 —— 而**玩家的 yaw 就是相机的 yaw**，
+于是动画期间（尤其下车时）视角被硬拧，`vision` 的平滑过渡自然就乱了。
+**修法**：face 改成只写 **`yBodyRot`（躯干）**，完全不碰视线的 yaw；相机和平滑过渡不再被打断。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 修复 — 转向"定住末帧"改用派生静态循环 clip（抖动根除）
+
+**用户反馈**：按住方向时的小幅抖动又回来了。
+
+**原因**：上一版为了定住末帧，在 `tick >= length` 时**每 tick 重设** `KeyframeAnimationPlayer`。重设会让
+`tickDelta` 归零，于是每 tick 的姿势都在"末帧 → 下一帧"之间重置 = 1 帧锯齿 = 抖动。
+
+**三条路的实测结论**
+| 方案 | 结果 |
+| --- | --- |
+| 每 tick 重设同一帧 | 保住了末帧，但姿势 1 帧锯齿 → **抖** ✗ |
+| 生成 `stopTick=1_000_000` 的永不退租副本 | 探针实测：整个 clip **插值失效**，定格在第一帧 → 过程消失 ✗ |
+| **派生"末姿势"静态循环 clip** | ✓ 采用 |
+
+**修法**：加载 GeckoLib 文件时，给每个 clip 额外生成 `<名字>__hold`：
+- 取每根骨骼每个通道（rotation/position/scale）**最后一个关键帧的值**，写成静态值；
+- `"loop": true` + `animation_length: 1.0`。
+静态循环 clip 正是座位 `idle` 用的那套（不会退租、也不需要每 tick 重设）。按住方向键放到最后一帧时切到这个
+hold clip，姿势完全静止；松开后切回原 clip 从末帧开始倒放。
+
+**探针验证（末帧与 hold 逐部位对比，完全一致）**
+```
+rightArm  steerLast=(-2.160,-0.214,0.944)  hold=(-2.160,-0.214,0.944)
+leftArm   steerLast=(-0.992,-0.146,0.859)  hold=(-0.992,-0.146,0.859)
+body      steerLast=( 0.087, 0.000,0.000)  hold=( 0.087, 0.000,0.000)
+rightLeg  steerLast=(-0.654, 0.000,0.000)  hold=(-0.654, 0.000,0.000)
+hold: end=19 infinite=true
+```
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 新增 — 左转 ↔ 右转之间加过渡（交叉淡化）
+
+**需求（用户）**：从向左打方向切到向右打方向应该有过渡，而不是直接切换。
+
+**原因**：`left` / `right` 是两个不同的 clip（姿势不同），切换时只是 `setAnimation` 换了一个，所以是硬切。
+
+**修法**：方向变化（含第一次按下）时用库的**淡化修饰器**交叉过渡：
+```java
+layer.replaceAnimationWithFade(AbstractFadeModifier.standardFadeIn(FADE_TICKS = 3, Ease.INOUTSINE), next);
+```
+它会以"当前层上的姿势"为起点，在 3 tick 内混到新 clip 的第 0 帧，所以左转姿势会**平滑**变到右转姿势。
+
+配套：
+- 按住期间不再逐帧 scrub，而是"上一次 + 让库自己推进"（探针已验证库对正常 clip 的插值是好的），
+  每 tick 只把 `track.steer` 同步成层里的实际 tick —— 零逐帧写入，零锯齿。
+- 到末帧切到派生的静态循环 `__hold` clip（上一轮加的），完全静止。
+- 松开仍逐帧倒放（库不支持倒放）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 修复 — 下车动画结束后"被拉回车上 1 帧"：库的"回原点尾巴"
+
+**用户反馈**：下车动画播完后玩家被拉回车上 1 帧，动画与下车时机没对齐。
+
+**探针证据**（同一个 `get_out`，按 tick 采样 body 位置）：
+```
+tick= 6  body.pos=(0.000, 0.228,-0.370)
+tick= 8  body.pos=(0.000, 0.180,-0.485)   ← endTick = 最后一个作者关键帧
+tick= 9  body.pos=(0.000, 0.120,-0.324)
+tick=10  body.pos=(0.000, 0.060,-0.162)
+tick=11  body.pos=(0.000, 0.000, 0.000)   ← stopTick：姿势被缓回"原点"
+```
+库会把 `endTick` → `stopTick`（多 3 tick）这段用来**把姿势缓回原点**。对骑手来说"原点"就是座位 →
+于是动画末尾那 3 tick 看到的正是"被拉回车上"。我之前把交接放在 `stopTick + 1`，正好把这段尾巴播了出来。
+
+**修法**：**在最后一个作者关键帧（`endTick`）就交接**
+- `get out`：`clock >= endTick` 时立刻切到派生的静态循环 `get_out__hold`（= tick 8 的姿势，探针核对完全一致），
+  同时发下车包；不再经过 9~11 的回原点尾巴。
+- `get in`：同样在 `endTick` 停下，然后**淡入** `idle`（用 `replaceAnimationWithFade`），不再回原点再突变。
+- `idle` 首次进入也改成淡化，衔接更顺。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 数据修正 — 座位玩家动画块统一为 `"animation"`
+
+**用户反馈**：其他载具（m274 / m808）没有玩家动画，怀疑没有自动适配。
+
+**原因**：解析器读的是座位里的 `"animation"`（m12 的写法），而 m274（2 个座位）和 m808（6 个座位）写的是
+**`"animations"`（复数）** —— 键名对不上，整块被当成"没有声明动画"，所以那些座位一条动画都不播。
+代码本身是数据驱动的、没有任何 m12 特判，所以不是"没适配"，是**数据键名不统一**。
+
+**修法（用户选择：统一为 `"animation"`）**：把 m274 与 m808 的所有座位块 `"animations"` → `"animation"`。
+注意**不能**动底盘顶层的 `"animation": "default_vehicle:animations/mN.animation.json"`（那是载具自己的
+GeckoLib 动画文件，值是字符串，不是座位块）。
+
+**验证**：`m12 9/9`、`m274 2/2`、`m808 6/6` 座位现在都带 `animation`；包 JSON 检查通过（127）。
+
+#### 2026-11-16 修复 — `body` 旋转被库应用两次（m274 坐姿过度前倾）
+
+**用户反馈**：m274 驾驶位的动画比填的更前倾（整体角度问题）。
+
+**根因（库字节码）**：`PlayerRendererMixin.applyBodyTransforms()` 在 `PlayerRenderer.render` 头部把 `body` 的
+SCALE / POSITION / **ROTATION** 乘到**整个 PoseStack**：
+```
+159: Axis.ZP.rotation(body.rot.z) → poseStack.mulPose(...)
+182: Axis.YP.rotation(body.rot.y) → poseStack.mulPose(...)
+205: Axis.XP.rotation(body.rot.x) → poseStack.mulPose(...)
+```
+而躯干部位（`torso`）又会从逐部位姿势里再拿一次 `body` 旋转 → **躯干 2 倍、其它部位 1 倍**。
+PlayerAnimator 是按表情动画设计的（`body` 旋转 = 整个人前倾），GeckoLib 的扁平骨骼里转 `body` 不会带动
+兄弟骨 —— 两套语义撞车。
+
+数据对照：m12 `drive_sit_idle` body **−5°**（翻倍也看不出）；m274 `drive_ride_idle` body **+37.5°**（翻倍到
+~75°，四肢也白转 37.5°）。
+
+**修法**：加载时 `splitBodyRotation()` 把 `body` 的旋转**减半**，其它骨骼各自**减去这半**
+（没有旋转通道的骨骼补一条反向通道）。合成结果：躯干 = half+half = 作者值；四肢 = half+(作者−half) = 作者值。
+**只拆旋转**：position 不动（m274/m808 的位置是按库的双倍平移调好的，动它会破坏已正确的手感）。
+
+**探针核对（drive_ride_idle，弧度）**
+```
+body -0.33 (≈18.75° 一半)   head -0.33 (= 0 − 18.75)   rightArm -1.64 (≈ −75 − 18.75)
+leftArm -1.68 (≈ −77.5 − 18.75)   rightLeg -0.97   leftLeg -0.88   ← 全部按设计偏移
+```
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 回滚 — `body` 旋转减半的拆分方案
+
+**用户反馈**：这个修法有问题，还原。
+
+已移除 `splitBodyRotation()` 及其辅助函数（`scaleChannel` / `subtractChannel` / `sampleVector` /
+`parseTick`），加载流程恢复为 `normaliseBoneNames → padStaticClips → addHoldClips`。
+文档里对应那段说明也删掉了。
+
+**保留**（与本次无关，仍然生效）：`body` 旋转被库应用两次这个**事实**已记录在 devlog 里（上一条），
+后续如果要再处理，按数据侧（作者把 `body` 只写一半）或另找方案。
+
+#### 2026-11-16 修正 — 去掉 `torso` 别名（`body` = 整角色，`torso` = 躯干部位）
+
+**用户确认选 A**：只删掉加载器里给 `body` 加的 `torso` 别名。
+
+**依据（探针实测，`drive_ride_idle`）**
+```
+不加别名： body rot=-0.654(-37.5°) pos.y=-0.006   torso rot=0.000 pos.y=0.000
+加别名后： body rot=-0.654          pos.y=-0.006   torso rot=+0.654 pos.y=+0.101   ← 躯干多拿一次
+```
+库的语义：`body` = **整角色**变换（`applyBodyTransforms` 把它乘到整个 PoseStack），`torso` = 躯干部位；
+GeckoLib 适配器只写 `body`。再加 `torso` 别名 → 躯干比头/手/腿多转一倍。
+
+**现在**：只剩"整个人前倾 37.5°"（= 作者在 Blockbench 里给 `body` 的值），躯干不再翻倍，数据无需改动。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 改为方案 B — `body` 映射到 `torso`（只影响躯干）
+
+**用户要求**：只有躯干前倾、头手腿不动；编辑器里的扁平骨骼要与游戏一一对应（`body` 只代表躯干）。
+
+**做法**：`normaliseBoneNames` 里把 GeckoLib 的 `body` 骨骼**改写进 `torso` 通道，绝不写 `body`**：
+- `body`（整角色）通道因此没有数据 → `applyBodyTransforms` 拿到全 0 → **不再有整体倾斜/整体位移**；
+- 躯干通过 `torso` 通道拿到旋转/位移/缩放 → 只有躯干动；
+- 头/手/腿仍走各自通道，互不影响 = 扁平语义 ✓。
+- 库对两个通道的**符号相反**（`body` 取反、`torso` 直传），所以写入前把 rotation/position/scale 向量
+  **取反一次**，保持原来的倾斜与偏移方向（`negateBone` / `negateVector`）。
+
+**探针核对（`drive_ride_idle`）**
+```
+body  rot=(0,0,0)            pos=(0,0,0)              ← 整角色变换已消失
+torso rot=(-0.654,0,0)       pos=(0,-0.101,2.428)     ← 作者 +37.5° 的躯干倾斜，方向与原来一致
+head  rot=(0,0,0)            pos=(0,-1,-3)            ← 各自独立
+rightArm rot=(-1.309,0,0)    pos=(-5,2.035,-3.864)
+rightLeg rot=(-0.643,0.132,0.174) pos=(-2.947,8.919,2.504)
+```
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 回滚 B — `torso` 通道会让躯干"脱离"
+
+**用户反馈**：换成 B（`body` → `torso`）后躯干完全脱离，和编辑器里完全不一样。
+
+**查明原因**：`PlayerModelMixin` 对 6 个部位一律调用 `AnimationApplier.updatePart(name, part)`
+（`head` / `leftArm` / `rightArm` / `leftLeg` / `rightLeg` / **`torso`**），所以 `torso` 通道本身是通的；
+问题是**原版玩家模型里 `body` 这个 ModelPart 的 pivot 在脖子（y=0）**，绕它转 37.5° 会让躯干下缘摆出去
+`12·sin37.5° ≈ 7.3px ≈ 0.46 格` —— 腰部和腿之间就裂开了，看起来就是"躯干脱离"。
+
+库真正用来"弯腰"的是 **`bend`** 通道（`BendHelper.initBend` 会把躯干拆成几段再弯，所以不会裂），
+它是 `Pair<Float,Float>`（弯曲量 + 方向），不是三轴旋转。所以"只弯腰、腿不动"不能用 `torso` 旋转实现。
+
+**处理**：回滚到 A（`body` 保留在 `body` 通道 = 整角色前倾/位移），并删除 `negateBone` / `negateVector`。
+文档里把这条坑写清楚了。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 再试 B — `body` → `torso`，**这次不取反**
+
+**用户要求**：还原 `body` → `torso` 的映射，但这次不要给躯干取反。
+
+**做法**：`normaliseBoneNames` 把 GeckoLib 的 `body` 写进 `torso` 通道（绝不写 `body`），**数值原样直传**，
+不做 `negateBone`。
+
+**探针核对（原样到达）**
+```
+drive_ride_idle : body rot=(0,0,0) pos=(0,0,0)        ← 整角色通道无数据
+                  torso rot=(+0.654,0,0) pos=(0,+0.101,-2.428)   ← 作者 +37.5° 与位移，原样
+drive_sit_idle  : torso rot=(-0.087,0,0) pos=(0,-0.932,+0.560)   ← 作者 −5° 原样
+head / rightArm / rightLeg 各自独立不变
+```
+
+**已知风险（未消除）**：原版 `body` ModelPart 的 pivot 在脖子（y=0），大角度下腰腿之间可能有缝隙；
+库的 `bend` 通道是专门做弯腰的（会把躯干切段）。这次按用户要求先看原样直传的效果。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 修复 — m274 转向动画"重复最后几帧"
+
+**用户反馈**：m274 的玩家转向动画会重复最后几帧。
+
+**原因**：我在"按住方向"的分支里用**clip 名字**判断"方向变没变"：
+```java
+if (!name.equals(track.clip)) { track.steer = 0; fadeTo(...); }
+```
+但转到最后一帧后，层里放的是派生的 `__hold` clip，它的名字是 `drive_ride_left__hold`，永远不等于
+`drive_ride_left` → **每一 tick 都判定成"方向变了"** → 每 tick 都 `fadeTo` 从第 0 帧重新淡入 → 于是动画
+反复重播开头、卡在末尾附近来回 = "重复最后几帧"。（m274 的转向 clip 只有 0.3 s / 6 tick，所以特别明显。）
+
+**修法**：比较**屏幕上正在播的方向**而不是 clip 名 —— 新增 `track.steerPlayedDir`，只在 `steerDir` 真的变了
+时淡入并记录；倒放回到 0、离开转向时清 0。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 新增 — 底盘 `spring force rate`（G 力倾斜的除倍率）
+
+**需求（用户）**：落实 m274 的 `"spring force rate"`，作为 g 力倾斜的除倍率（2 = 原本的 0.5）。
+
+- `BaseVehicleData` 追加组件 `double springForceRate` + 默认值 `DEFAULT_SPRING_FORCE_RATE = 1.0`；
+  `PackManager` 解析 `"spring force rate"`（下限 0.05，防手误把车掀翻），传进构造。
+- `VehicleWheelEntity`：字段 `springForceRate`（默认 1）在 `applyResolved` 里读取，
+  `tiltDegPerG()` 改成 `angle per g × REF_MASS / mass / springForceRate`。
+  该方法**只被 G 力倾斜使用**（`updateVisualTilt` 里算 `targetPitch/targetRoll`），所以地形拟合、翻车判定、
+  物理都不受影响。
+- m274 现在是 `"spring force rate": 2` → G 力倾斜减半（横向过弯侧倾、纵向加速抬头/刹车点头都减半）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 新增 — 换座位动画（X）：反向 get out → 换座 → 反向 get in
+
+**需求（用户）**：换座位时先播"方向反过来"的下车动画 → 换座 → 再播"方向反过来"的上车动画，并且视角平滑。
+确认过的三个选择：① 反向 = 朝向翻转 180°；② 等第一个动画播完再换座；③ 视角沿用座位的 `vision` 平滑。
+
+**做法（`RiderAnimations`）**
+- 新增模式 `MODE_SWITCH_OUT` / `MODE_SWITCH_WAIT` 与入口 `beginSeatSwitch(player)`；
+  `HaloOmniMotiveClient` 的 X 键改成：`beginSeatSwitch` 返回 false 才直接发 `SwitchSeatPayload`（老行为）。
+- `MODE_SWITCH_OUT`：在旧座位播 `get out`，`yawOffset = faceYaw(get out face) + 180°`；到 `endTick`
+  定格并发出换座包，转入 `MODE_SWITCH_WAIT`（记录 `switchFrom` 座位号）。
+- `MODE_SWITCH_WAIT`：每 tick 比对 `seatIndexOf(player)`，变了就播**新座位**的 `get in`（朝向同样 +180°）
+  并转入既有的 `MODE_IN`（末帧后淡入 idle）；超时 `SWITCH_WAIT_TICKS = 40`（2 s）兜底。
+- 朝向仍只写 `yBodyRot`，不碰视线 yaw，所以 `vision` 的平滑换视角不被打断；换座本身由 `VehicleVision` 处理滑移。
+- 等待期间停在 `get out` 最后一帧，不会闪回坐姿。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过；文档 §5.1c 已补。
+
+#### 2026-11-16 移除 — 换座位动画
+
+**用户要求**：移除换座动画。
+
+- `HaloOmniMotiveClient`：X 键恢复为直接发 `SwitchSeatPayload`。
+- `RiderAnimations`：删除 `beginSeatSwitch()`、`MODE_SWITCH_OUT` / `MODE_SWITCH_WAIT`、两个模式处理块、
+  `switchOut` / `switchFrom` / `waitTicks` 字段、`SWITCH_WAIT_TICKS` 常量、`facingClip` 里的对应模式，
+  以及 `SwitchSeatPayload` 的 import。
+- 文档 §5.1c 已删。
+
+**保留**：换座时**视角仍然平滑**（`VehicleVision` 的 `vision` 机制与本次改动无关，从未被移除）。
+
+#### 2026-11-16 移除踢人 + 修复前后翻转落地"拧车头"
+
+**需求（用户）**：① 删除把人踢下车的功能；② 空中转一圈、前后相反地平稳落地后，车头会被转到反方向。
+
+**① 踢人已移除**
+- 删掉 `ROLL_EJECT_TICKS`、`ROLL_EJECT_UNDER_KMH`、`rollGroundTicks`（含 NBT 读写与三处清零）、
+  `hullSupported`（含两处赋值）；`updateRollTimers()` 现在只做状态发布（远程客户端读姿态用）。
+- `ejectPassengers()` 保留给"载具被摧毁"用。
+- 翻车后乘员一直留在车里，直到右键回正或车被摧毁。
+
+**② 拧车头的原因**：姿态 `(180,180)` = `X(180)Z(180)` = 绕竖直轴 180°，底面朝下 → 判定"已回正"，但朝向反了
+（"前后颠倒"）。`normaliseAttitude()` 把它折叠成朝前的代表时会**瞬间把模型拧 180°** —— 用户看到的就是
+"落地平稳后车头被转到反方向"。
+
+**修法**：折叠时**同时把车头朝向与动量一起翻 180°**：
+```java
+setYRot(wrap(getYRot() + 180)); yRotO += 180;
+velocityYaw = wrap(velocityYaw + 180); speed = -speed;   // 动量向量不变
+followYaw += 180;                                        // 追尾相机不跳
+```
+因为 `Y(180-yaw)·X(p∓180)Z(r∓180) == Y(-yaw)`，与折叠前**完全等价**：屏幕上**一帧都不变**，
+但车头/朝向从此与模型一致，不会再出现"落地后被拧到反方向"的瞬间。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 应用 `crosshair` 新语义 — 屏幕中心扩散准心
+
+**需求（用户）**：`crosshair` 不再是"投影准心"，而是**准心扩散**：扩散中心是屏幕中心，扩散到原来的投影位置。
+
+**数据（用户已写好的对象形式）**
+```json
+"crosshair": {
+  "center dot": "default_vehicle:textures/hud/center_dot1.png",
+  "outer": { "way": "x-cross", "left-top": "...", "right-top": "...", "left-bottom": "...", "right-bottom": "..." }
+}
+```
+`way` 另有 `"horziontal"`（左右两件 `left` / `right`）。贴图件都是原来 16×16 准心的切件
+（`*1..4` 为 8×8 四角、`*1/*2` 为 8×16 左右半）。
+
+**实现**
+- 新记录 `CrosshairDef(centerDot, way, outer)`；`PartAppearance` / `WeaponMount` / `WeaponEntry` 各加一个
+  组件并按"子层覆盖父层"的既有规则合并；`PackManager.parseCrosshairDef()` 解析对象形式，
+  **旧的字符串形式仍兼容**（= 画在弹着点的单张准心）。
+- `GunnerCrosshair.render()`：取预测弹着点 `scr`，算它与屏幕中心的偏差 `(dx, dy)`；每件按**件名的
+  left/right/top/bottom** 决定推的方向，位置 = `中心 ± (自身半宽 + |dx|, 自身半高 + |dy|)` ——
+  零偏差时各件拼回原准心，偏差越大推得越开，且每件**内边缘正好落在原投影位置**。
+  不裁剪（用户要求"照实放大"），弹着点在相机后面时不画。
+- 每件按**贴图原生像素尺寸**绘制：首次读取 PNG 头（IHDR）拿宽高并缓存，避免 8×8 / 8×16 被拉变形。
+- `gunnerCenterDot()` 优先取 `crosshair.center dot`，其次旧的 `crosshair center dot`，最后模组自带点。
+- 文档 `attachmentsdatasample.md` 的 `crosshair` 段改写为新语义 + 兼容说明。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 调整 — 扩散改用统一半径（围成圆）
+
+**用户反馈**：扩散半径应统一，而不是各扩散各的，最终应围成一个圆。
+
+**改法**：所有 `outer` 件共用**同一个扩散半径** `radius = hypot(弹着点 - 屏幕中心)`，每件的位置 =
+`中心 + 自身基准偏移 × (base + radius) / base`：
+
+- `base` = 该件在"完整准心"里的偏移长度（`hypot(±半宽, ±半高)`，由件名的 left/right/top/bottom 决定）；
+- 所以零偏差时 `scale = 1` → 各件拼回原准心；
+- 偏差增大时所有件的偏移**按同一比例**向外放大 → 各件中心始终落在 `base + radius` 的**同一个圆**上，
+  不会像之前那样 X/Y 各自按 `|dx|`/`|dy|` 张开变成矩形。
+- 件名没有方向词（如 `center`）的件留在正中心。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过；文档措辞同步更新。
+
+#### 2026-11-16 修复 — 开镜后中心准心左移 1 px
+
+**原因**：开镜时中心准心（`center dot` + 热条）不是画在屏幕正中，而是重定位到"瞄准方向的投影点"：
+```java
+int[] marker = GunnerCrosshair.scopeMarkerScreen(mc);
+cx = Mth.clamp(marker[0], ...);  cy = Mth.clamp(marker[1], ...);
+```
+投影是 `(int)` 取整，屏幕中心到投影点在这种半像素情形下会算成 `cx - 1`，于是开镜瞬间准心往左跳 1 px。
+
+**修法**：中心准心**永远钉在屏幕正中**（`width / 2`, `height / 2`），不再用投影点重定位 —— 开镜相机本身就把
+瞄准射线压在中心射线上，所以"中心"本来就是瞄准点。删掉 `gunnerZoomWasActive` 那段重定位（含
+`marker == null` 时隐藏准心的分支）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。
+
+#### 2026-11-16 新增 — 乘员随车体倾斜（PlayerAnimator 层）
+
+**需求（用户）**：用 PlayerAnimator 给载具成员加上"旋转"（跟车体一起倾）。
+
+**可行性核实（字节码）**
+- `PlayerRendererMixin.applyBodyTransforms()` 把 `body` 通道的 scale/position/**rotation** 乘到整个 PoseStack
+  → `body` 的 rotation 就是**整模型旋转**。
+- `AnimationStack.addAnimLayer(priority, layer)` 按 `priority` **升序插入**，`get3DTransform` 顺序累加
+  （每层拿下层结果当默认值）→ 高优先级层可以**叠加**在座位 clip 之上。
+- `Vec3f.add` 可用。
+
+**实现**
+- `VehicleWheelEntity`：新增 `visualPitchAt(pt)` / `visualRollAt(pt)`（带渲染插值的公开读取）。
+- 新类 `RiderTilt implements IAnimation`：`get3DTransform` 只处理 `body` + `ROTATION`，返回
+  `def.add((rad(pitch), 0, rad(roll)))` —— 与车体模型同一套 `X(pitch)·Z(roll)` 约定（正 pitch = 抬头）；
+  第一人称 pass 直接返回原值；角度**钳制 ±40°**。
+- 注册：`PlayerAnimationFactory.ANIMATION_DATA_FACTORY.registerFactory(rider_tilt, **1500**, …)`
+  （> 座位 clip 层的 1000，所以叠在上面），在 `HaloOmniMotiveClient` 客户端初始化里 `RiderTilt.register()`。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。文档 §5.1d 已补。
+
+#### 2026-11-16 修复 — 翻车时乘员翻滚方向"反了"：旋转顺序不一致
+
+**原因**：车体模型用 `Y(180-yaw) · X(pitch) · Z(roll)`；而 PlayerAnimator 的 `body` 通道**固定按
+Z → Y → X 顺序**应用（字节码：`Axis.ZP` → `Axis.YP` → `Axis.XP`，都是 `mulPose` 后乘）。单轴时两者相同，
+但翻车时 pitch/roll 同时很大，`X·Z` 与 `Z·X` 是两个不同朝向 → 看起来就是翻滚方向反了。
+
+**修法**：把目标朝向建成四元数
+`Y(bodyYaw − vehicleYaw) · X(pitch) · Z(roll)`（多出的 yaw 项让朝后的座位也翻对方向），
+再分解成库需要的 Z-Y-X 欧拉角：
+```java
+Matrix4f m = wanted.get(new Matrix4f());
+z = atan2(m01, m00);  y = asin(−m02);  x = atan2(m12, m22);   // 返回 Vec3f(x, y, z)
+```
+分解公式先用 JOML 独立做了数值校验：600 组随机姿态最大轴误差 **0.028°**（无 gimbal 崩坏）。
+另外角度改为读 `vehicle.getPitch/getRoll(partialTick)` —— 正是车体模型渲染用的值（含落地回弹）。
+角度**不钳制**，翻车时乘员跟着翻。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过。文档 §5.1d 同步。
+
+#### 2026-11-16 新增 — `lock body` 时头部最多再转 ±45°
+
+**需求（用户）**：`lock body` 时，玩家模型上的头最多只能再相对身体转 45°。
+
+**实现**：在 `RiderAnimations.clampBodyYaw()` 里，躯干锁定之后追加头部限制：
+```java
+HEAD_LOCK_DEG = 45;
+yHeadRot  = yBodyRot  + clamp(wrap(yHeadRot  − yBodyRot ), ±45);
+yHeadRotO = yBodyRotO + clamp(wrap(yHeadRotO − yBodyRotO), ±45);   // 渲染插值也用夹过的值
+```
+- 只改**模型头部**的 `yHeadRot`，不动视线 yaw（`getYRot`），所以相机/瞄准不受影响。
+- `yHeadRotO` 同步夹紧，否则渲染会在一帧内扫过整个角度。
+- 仅对声明 `lock body` 的座位生效；get-in / get-out 期间仍然跳过整个锁定（那两段要按 face 转身体）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过；文档 §5.1b-2 已补。
+
+#### 2026-11-16 修正 — 头锁改为**纯渲染层**（不碰任何实体字段）
+
+**用户强调**：不要锁玩家视角转动，玩家视角可以任意转，只是第三人称模型上的头看起来不跟着转。
+
+**上一版的问题**：我在 tick 里改了 `yHeadRot` / `yHeadRotO`（实体字段），虽然相机不读它，但那是"改状态"而不是"改渲染"，
+存在被其它系统读取的风险，也违背"纯视觉"的要求。
+
+**现在的做法**：删除 tick 里对 `yHeadRot`/`yHeadRotO` 的写入，改到 `RiderTilt` 层的 `head` 通道：
+- 返回 `Vec3f(玩家的 xRot, clamp(yHeadRot − yBodyRot, ±45), 0)`（弧度，带渲染插值）；
+- 该值**替换**渲染时的头部姿势，**不写回实体** —— `yRot`/`xRot`（视线、相机、炮塔请求）完全没被碰过；
+- 若 clip 自己给 `head` 写了旋转（累加值非零），尊重 clip、不覆盖；
+- 仅对声明了 `lock body` 的座位生效。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过；文档 §5.1b-2 已改写。
+
+#### 2026-11-16 修复 — 头锁"没生效"：`def` 就是当前头姿势
+
+**用户反馈**：外观上的头还是能任意旋转。
+
+**原因**：`AnimationApplier.updatePart(name, part)` 的字节码显示它把**部件当前值当作默认值**传进链条：
+```java
+get3DTransform(name, POSITION, new Vec3f(part.x, part.y, part.z))   // 旋转同理用 xRot/yRot/zRot
+```
+所以 `def` 里已经有香草算好的"视线 − 躯干"头部 yaw（或 clip 自己的头部值）。我上一版写了"def 非零就当成
+clip 在动 → 直接返回"，结果**每次都被跳过** → 头自然还能任意转 ✗。
+
+**修法**：不再看 def 是否为零，而是**直接夹 def 的 yaw**：
+```java
+float yaw = wrapDegrees(def.getY() 转成度);
+return new Vec3f(def.getX(), clamp(yaw, ±45°) 转回弧度, def.getZ());
+```
+pitch / roll 原样透传；只写回 ModelPart，**不写回实体**（视线/相机/炮塔请求完全不受影响）；仅 `lock body` 生效。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过；文档 §5.1b-2 同步。
+
+#### 2026-11-16 调整 — 头锁 45° → 120°（左右合计）
+
+`HEAD_LOCK_DEG` 从 **45** 改为 **60**：头部相对躯干**左右各 60°，合计 120°**。
+（代码里夹的是"偏离躯干的角度"，所以单侧值 = 总角度的一半。）
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过；文档同步为 ±60°/合计 120°。
+
+#### 2026-11-16 调整 — 头锁 120° → 240°（左右合计）
+
+`HEAD_LOCK_DEG` 从 60 改为 **120**：头部相对躯干**左右各 120°，合计 240°**（单侧值 = 总角度的一半）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过；文档同步。
+
+#### 2026-11-16 修复 — 所有座位都像被 `lock body`：倾斜层多了 yaw 项
+
+**用户反馈**：m12 驾驶员以外的座位（数据里**没有** `lock body`）也处于锁定身体的状态，且是最近两次改动后出现。
+
+**原因**：`RiderTilt` 里为了让乘员"和车体朝向完全一致"，把目标姿态写成
+`Y(bodyYaw − vehicleYaw) · X(pitch) · Z(roll)` 再分解进 `body` 通道。那个 **yaw 项会抵消玩家自己的
+`yBodyRot`**，等于把**每个乘员的身体都强行转到车头方向** —— 所有座位看起来都被 `lock body` 锁住了。
+而且该层对**所有乘员**生效，与座位是否声明 `lock body` 无关。
+
+**修法**：删掉 yaw 项，只保留姿态部分 `X(pitch) · Z(roll)`（仍然走四元数 → Z-Y-X 欧拉分解，顺序问题照旧解决）。
+乘员朝向仍由玩家自己的 `yBodyRot` 决定；`lock body` 依旧只影响声明了它的座位。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；包 JSON 通过；文档 §5.1d 加了"不要加 yaw 项"的警告。
+
+#### 2026-11-22 新增 — 翻滚时的扶正力矩（只在翻滚中、大小 ∝ 翻滚角速度）
+
+**需求（用户）**："载具在地面翻滚时给一个持续的微弱的力让检测面回到底面，也就是说让载具看起来有时
+自己滚着滚着就翻回来了。" → 澄清："我的意思是在载具还在翻滚的时候才存在这个力，并且大点，当载具停下后
+这个力应该消失，这个力大小应该跟着载具翻滚速度挂钩。"
+
+**实现**（`VehicleWheelEntity.updateVisualTilt`，写在**摩擦翻滚分支内部**）：
+
+```java
+double rate = min(ROLL_TUMBLE_MAX_RATE, toDegrees(speed / radius) * ROLL_TUMBLE_GAIN); // 翻滚角速度
+stepP = -along * rate * DT;   stepR = side * rate * DT;                                 // 翻滚本体
+float push = (float) (ROLL_RIGHTING_GAIN * rate * DT);                                  // 扶正力矩
+stepP += rightingStep(pitch0, push);   stepR += rightingStep(roll0, push);
+```
+
+- **只在翻滚时存在**：整支分支要求 `rollMode == ROLL_OVER && speed >= ROLL_TUMBLE_MIN_SPEED (1 m/s)`，
+  所以车一停下力**直接为 0**，车壳保持停下的姿态（不再"躺着自愈"，要起来得右键 1.5 s）。
+- **大小 ∝ 翻滚角速度**：`push = 0.5 × ω`，ω 就是这一 tick 翻滚用的角速度（封顶 60 °/s → 满速 ≈30 °/s）。
+- **方向**：把检测面往底面推——`pitch`/`roll` 各朝**最近的整圈代表**（0/360），误差取 `-wrapDegrees(angle)`
+  （翻滚会把整圈留在状态里，370° 只往回走 10°），并 `min(|误差|, push)` 不越过目标（最后一 tick 不会甩过水平）。
+
+**为什么 GAIN 必须 < 1（探针实测，`%TEMP%\panim\TumbleProbe.java`：平地、m12 的 `roll` 数据、
+速度按 `ROLL_SLIDE_FRICTION` 衰减，逐 tick 复算本方法）**
+
+| GAIN（×ω） | 满速时的力矩 | 观感 / 结局 |
+| --- | --- | --- |
+| 0（旧） | 0 | 翻滚 60 °/s，滚约 8 圈，停在哪算哪（9/17 恰好落在轮子上） |
+| **0.5（现在）** | ≈30 °/s | 翻滚仍在，角速度减半（60°→−47° 用 45 tick），后半圈推力同向而加速；结局看速度掉到 1 m/s 那一刻 |
+| 1.0 | ≈60 °/s | **推力与翻滚正好抵消**：卡在离水平 ≈3° 贴地滑行、不转（400 tick 不变）→ 不能选 |
+| 1.2 / 1.5 | 72 / 90 °/s | 力压过翻滚：55° 的翻车 10 tick 就被拽回 ≈0°，之后贴地滑行；**高速翻车翻不过 ~55°，翻滚动作消失** |
+
+**中间先试过一版（已废弃）**：力只在"已经停下"时以 8 °/s 恒定推、并**覆盖**拟合的地形回拉——那版是
+"躺着自愈"（侧躺 2.7 s、倒扣 10 s 自己起来），与"停下就该没力"正好相反，已整套删除
+（`ROLL_RIGHTING_ASSIST_RATE` / `rightingAssist()`）。
+
+**文档**：`new-physics.md` 新增 §3.3（含上表的取值理由）；`m12-animation.md` §4.2 加了同一条目，并把那里
+**早就删掉**的"贴地 1 秒踢人"（`ROLL_EJECT_TICKS` 等）改写成"不踢人"；`content.md` 勾选行补一句。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；jar 已覆盖。
+**待游戏内确认**：翻滚观感（减半后是否太慢/太"沉"）；若想让它真的"必被推回底面"，把 `ROLL_RIGHTING_GAIN`
+改到 >1（但代价见上表：翻滚动作会消失）；想完全不干扰翻滚就设 0。
+#### 2026-11-22 修复 — 翻着的车右键"直接上车"：判据用的是延迟 3 tick 的状态
+
+**用户反馈**："车子翻了下车后右键应该反转载具而不是上车，载具在某些角度会直接上车。"
+澄清后的判据（用户原话）："检测面不为底面就为翻车"。
+
+**根因**：`interact` 用的是 `isRolledOver()`，也就是状态机的 `rollMode`，它有三种"落后"：
+1. 进 `ROLL_OVER` 需要连续 `ROLL_MODE_HYST = 3` tick 检测面 ≠ 底面（防平衡角抖动），
+   所以刚翻过去的那 0.15 s 里 `rollMode` 仍是 NORMAL；
+2. **腾空时 `updateVisualTilt` 在 `updateRollMode` 之前就 return 了**，状态完全不更新——
+   被抛出/翻滚中的翻壳读到的还是离地那一刻的值；
+3. 远程副本的 `rollMode` 来自 `hullSync` 的 `WEAPON_SELECTION` 标签，天生晚一个来回。
+
+这三种情况下 `rollMode == NORMAL`，右键就走进了上车分支（`canAddPassenger` 用的也是同一个状态，所以也放行）。
+
+**修法**：新增 `hullFlipped()`——**当场**用和射线同一套 8 个顶点 + 重心算"竖直垂线从哪个面穿出"，
+不走状态机；`interact` 与 `canAddPassenger` 都改用它：
+
+```java
+public boolean hullFlipped() {
+    if (this.rollMode != ROLL_NORMAL) return true;          // 已经在翻车/回正中
+    Vec3[] world = new Vec3[8];  this.hullCornersAt(this.visualPitch, this.visualRoll, world);
+    return this.rollDetectionFace(world, centre, ...) != FACE_BOTTOM;
+}
+```
+
+- `interact`：`hullFlipped()` → 右键一律 `/回正`（`CONSUME`），**空中**只吞点击、不启动回正
+  （`startRighting()` 会把 `speed` 清零，会毁掉飞行）；
+- `canAddPassenger`：同一个判据再挡一次，任何上车路径都过不去；
+- `startRighting()` 的前提从 `rollMode == ROLL_OVER` 放宽为 `!= ROLL_RIGHTING`（状态可能还落后）；
+- `syncRollState()` 的本地回正快照从 `rollMode == ROLL_OVER` 改为 `!= ROLL_RIGHTING`——
+  否则"状态还是 NORMAL 就开始回正"的那种副本会 0 → 0 动画，车壳瞬间立起来（旧 bug 复现）。
+
+代价：一次点击多算 8 个顶点变换（只在右键/上车尝试时跑），以及**空中翻壳右键不会立刻扶正**（落地后再点）。
+**检测面判据本身没改**：车壳在 70°（侧倾）/ 78°（前后倾）以内仍算"正着"，这是 `roll` 长方体 + 重心决定的
+物理平衡角，不属于本 bug。
+
+**文档**：`m12-animation.md` §4.2 的右键条目改写。
+**验证**：`./gradlew build` BUILD SUCCESSFUL；jar 已覆盖。
+**待游戏内确认**：翻车后下车，右键一定扶正、绝不接手；空中翻滚的翻壳右键只吞点击。
+#### 2026-11-22 修复 — 翻车后下车"载具错位"：车壳姿态两侧各跑一套拟合
+
+**用户反馈**："翻车之后下车载具会错位，也就是说在车上时和下车之后载具的姿态不同。"
+（追问现象时用户选了"说不清，反正姿态整体不对"，所以按"两侧数据不一致"这个共同根因修。）
+
+**根因**：车壳姿态（`visualPitch` / `visualRoll` / `rollMode`）在**两侧各跑一套**：
+驾驶者的客户端是预测、服务端也是权威，两者都从自己的位置/速度/射线里跑 `updateVisualTilt` 的拟合。
+翻滚的角速度直接来自**预测速度**（`rate = 0.5 × v / r`，外加 `pinHullCorner` 的位移与 `restHullOnGround`
+的抬升），两侧一定会漂开。以前看不出来，是因为玩家只看自己客户端那一份；**下车**那一刻客户端不再是
+`hullAuthoritative()`，`syncRollState()` 开始按同步标签里的 `hull pitch/roll`（超过 8° 就吸附）把姿态换成
+服务端那份 → 车壳当场变成另一副姿态。
+
+**修法**：把姿态的**所有权**和位置对齐——驾驶者的客户端拥有，服务端镜像。
+
+- 新包 `VehicleHullStatePayload`（客户端 → 服务端：`pitch` / `roll` / `mode`）：
+  翻车中**每 tick 发一次**，并且**松开控制权的那一 tick 再发一次终帧**（`syncHullToServer`，
+  用 `wasLocallyControlled && !controlled` 判断交接）。上行平静时（直立驾驶）不发，零额外流量。
+- 服务端 `acceptDriverHullState()`：只接受**本车自己的驾驶者**（`getControllingPassenger() == sender`），
+  **回正中一律不接受**（扶正是服务端行为）；收到后直接写 `visualPitch/visualRoll`、
+  把 `pitchRate/rollRate` 归零、置 `hullMirrorTicks = 3`，模式若变了立即 `flashHullState()` 发布。
+- `updateVisualTilt()` 在 `hullMirrorTicks > 0` 时**不跑拟合、不跑状态机**（模式由客户端随姿态一起报来），
+  只调用 `restHullOnGround()` 把车壳摆到地面上，然后 return。这样服务端的姿态不会在 3 tick 内被自己的拟合
+  拽回去（那正是要修的那个跳变）。
+- 版本号：payload 注册器 `5` → **`6`**（新旧客户端握手时直接失败，不会互相读错包）。
+
+**副作用（都是想要的）**：① 翻滚期间**别人看到的姿态 = 驾驶者看到的姿态**（此前是两份不同的翻滚）；
+② 下车时服务端手里已经是玩家看到的那一帧，交接无缝；③ 右键扶正、状态机照旧在服务端跑。
+
+- 标签保鲜：镜像来的姿态与上次发布会差超过 `ROLL_PUBLISH_STEP = 4°` 就立刻重发（否则静止态 5 tick 一次的发布节奏
+  会让旁观副本攒到 >8° 再"吸附"一下）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；jar 已覆盖。
+**待游戏内确认**：翻车中 / 刚翻完就下车，车壳**一帧都不跳**；多人时旁观者看到的翻滚姿态与驾驶者一致。
+#### 2026-11-22 重做 — 驾驶 HUD：静态表盘 + 旋转指针 + 字体
+
+**需求（用户）**：重做速度表与增压表——表盘用 `speed_dial.png`（64×64）/ `tb_dial.png`（128×64）、
+指针用 `speed_pointer.png`（64×64）/ `tb_pointer.png`（31×31），两个表盘**圆心重合**；
+指针**绕贴图中心**旋转；速度指针贴图中心与速度表中心重合，增压指针中心对齐增压贴图的 (16,48)；
+**指针朝正下 = 0°，顺时针扫 225° / 230°**；速度数字区 (40,32)-(60,46)、下方 `kmh` 为数字的 0.5、
+挡位区 (42,24)-(62,31) 且 **D/N/R 改用字体**；文字按**转速百分比**变红（红线 100%，0 转 0%，
+<65% 白色，65%→100% 逐渐变红），并在**换挡转速下方 5% 红线**开始红白闪烁。
+（中途先按"×0.5、扫角对称于正上方"做过一版，用户随后更正为**取消缩放、0° = 指针垂直向下**。）
+
+**澄清确认**（用户选择）：① 指针读**转速**（有动力总成时）——和旧 HUD 一样"表扫转速、中间数字读车速"；
+② 旧 `hp0..28` 血条与 `g-6..6` 侧向 G 指示**去掉**；③ 闪烁窗口的 5% 是**红线 ×5%**。
+
+**实现**（`HaloOmniMotiveClient`，整体重写 `onRenderGui`）：
+
+- 所有坐标都写在**速度表自己的 64×64 贴图空间**里并**1:1 绘制**（不缩放，所以贴图坐标 = 屏幕像素）：
+  表盘画在 (0,0)-(63,63)，增压图 128 宽、**以速度表圆心为中心**（左上角 x = −32），
+  所以小表盘自然落在速度表左下 48px/16px 处（贴图怎么画就怎么落），增压指针按贴图的 (16,48) 为轴。
+- `drawNeedle()`：**朝正下 = 0°**，`angle = sweep × fraction`，`mulPose(ZP.rotationDegrees(angle))`——
+  GUI 的 y 轴向下，**+Z 旋转就是屏幕顺时针**；指针绕**贴图中心**转（`translate(pivot)` → 旋转 →
+  `translate(-half, -half)` → blit）。
+- 速度表指针：`hasDrivetrain() && redline > 0` → `rpm / redline`，否则退回 `车速 / 极速`。
+  **不再自己缓动**（`getDisplayRpm()` 在实体里已按 `displayEase` 缓动过一次）。
+- 文字：`drawCentredText()`（按字号缩放后居中）——挡位 R/N/D/挡位数字、车速数字、`kmh`。
+  字号常量：`SPEED_TEXT_SCALE = 1.0` / `GEAR_TEXT_SCALE = 0.75` / `UNIT_TEXT_SCALE = 0.5`。
+- 颜色：`rpmColour(frac)`：≤0.65 白；0.65→1 线性把 G/B 从 255 压到 0（→ 纯红 `0xFFFF0000`）。
+  闪烁窗口：`rpm >= shiftUp − 0.05 × redline` 时按 `gameTime / 3` 交替白/红。
+  新增 `VehicleWheelEntity.getShiftUpRpm()`（= `Powertrain.shiftUpRpm()`，功率峰值，见 powertrain.md §2.3）。
+- 删除整条旧链路：`HUD_SCALE`、`tachFrame`/`boostFrame`/`*FrameVehicleId`/`BOOST_FRAMES`、
+  `updateTachNeedle()`/`dialFrame()`/`boostDialFrame()`，以及预载 57+29+13+3+31 张帧图的循环
+  （现在只预载 4 张表盘/指针 + 准星 + 热量帧）。
+- 武器 HUD 的右对齐基准从 `width − 32*HUD_SCALE − margin − 8` 改为 `dialRightEdge(mc)`——
+  **数值完全一致**（都是 width−84），因为 1:1 的表盘正好占回旧 64px 帧图表盘的位置（右下角不变）。
+- **离线预览**（`%TEMP%\hudzoom\preview.py`，按同一套几何合成、6× 放大）：确认圆心、指针轴 (16,48)、
+  0° = 指针正下方、225°/230° 落在右上；整条扫程都在表盘的"亮"半区，**不压右下那块数字面板**。
+
+**文档**：`powertrain.md` §6.1 重写（贴图尺寸/坐标/扫角/颜色规则/已移除项）、`GUIDE.md`、`overview.md`、
+`roadmap.md`（E 项状态改为"驾驶 HUD 已完成"，并注明旧帧图已不再绘制）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；jar 已覆盖。
+**待游戏内确认**：① 数字与 `kmh` 大小（`SPEED_TEXT_SCALE`/`UNIT_TEXT_SCALE` 可调）；
+② 变红/闪烁的节奏（`SHIFT_BLINK_WINDOW` = 0.05 红线，闪烁 `gameTime/3`）；
+③ 增压小表盘叠在速度表左下是否符合预期。
+
+#### 2026-11-22 调整 — HUD 右对齐 + 指针旋转中心改成实测轴心
+
+**用户反馈**："仪表改为对齐右边缘，注意到两个指针的旋转中心存在偏移，并不在我的表盘中心。"
+
+**① 右对齐**：`dialRightEdge(mc)` 改为 `窗口宽 − HUD_MARGIN(12)`（原来沿用旧 HUD 的
+`宽 − 84`，即离右边缘 84px）。武器 HUD 的右对齐基准就是这条线，所以它跟着一起贴到右边缘。
+
+**② 旋转中心**：之前用的是**贴图几何中心**（速度针 32,32；增压针用户给的 16,48），而两张表盘的
+白色轴心点并不在那里。逐像素量了四张图：
+
+| 元素 | 实测跨度（像素索引） | 连续坐标中心 |
+| --- | --- | --- |
+| `speed_dial` 面盘 | 0..63 | (32.0, 32.0) |
+| `speed_dial` 白色轴心圈/点 | x30..33 / y29..32 | **(32.0, 31.0)** |
+| `speed_pointer` 针身 | x31..32 / y31..61 | 轴线 x=32.0，基部 y≈31 |
+| `tb_dial` 小表轴心点 | x15..17 / y47..49 | **(16.5, 48.5)** |
+| `tb_pointer` 针身 | x=15 / y15..30 | 轴线 x=15.5，基部 y=15 |
+
+所以改成 `SPEED_PIVOT = (32.0, 31.0)`、`BOOST_PIVOT = (16.5, 48.5)`（增压那两个值在**增压图自己的
+坐标空间**里，绘制时和表盘图共用同一个 translate，所以不会引入额外偏移）。
+
+**验证**：`preview.py` 新增 `pivot_check()`——把两根针在 0 / 25% / 50% / 75% / 100% 五个角度叠画在
+同一张图上，青色点标出轴心：针根全部精确重合在轴心上（截图见回帖）。`./gradlew build` BUILD SUCCESSFUL。
+
+**文档**：`powertrain.md` §6.1 补"右对齐"与"轴心实测值"两条。
+
+#### 2026-11-22 修复 — 翻车后踩油门应该空转（原来只有怠速）
+
+**用户反馈**："载具翻车之后踩油门载具应该空转。"
+
+**根因**：`runPhysicsAndMove` 的翻车分支把发动机写死成"降到怠速"：
+
+```java
+this.throttleLevel = 0.0f;
+this.updateEngineSpeed(false, 0.0f, false);   // pedal 恒为 0 → airborneRpm(0) → 怠速
+```
+
+所以车躺在侧面/车顶时，怎么踩油门都只有怠速，听感上像熄火。而车壳翻过来时轮子确实没有载荷，
+物理上**本来就该是空转**（和腾空同一条路径，见 powertrain.md §1.4）。
+
+**修法**：翻车分支按腾空分支那样读驾驶者的踏板：
+
+```java
+Player rolledDriver = this.getControllingPassenger() instanceof Player p ? p : null;
+boolean rolledHandbrake = this.isHandbrakeHeld(rolledDriver);
+float rolledPedal = acceleratorPedal(rolledDriver, false, rolledHandbrake);  // 翻车时挡位无意义 → W 就是油门
+this.throttleLevel = rolledPedal;
+this.updateEngineSpeed(false, rolledPedal, rolledHandbrake);   // grounded=false → airborneRpm 空转
+```
+
+- **不产生任何推力**：`speed` 仍然只按 `ROLL_SLIDE_FRICTION` 衰减，车壳还是刮到停；
+- 转速表、排气声（`throttleLevel` 也喂给音效的 loaded/coasting 混合）、涡轮 `boost` 都会跟着油门走；
+- 手刹按住依旧切断油门（`acceleratorPedal` 里 handbrake → 0）；
+- 翻车分支里 `reversing` 传 `false`：躺着的车没有"倒挡"概念，W 就是油门、S 读 0。
+
+**文档**：`powertrain.md` §1.4 把"翻滚"加进空转的适用状态；`m12-animation.md` §4.2 那句"油门/转向/刹车全部失效"
+改成"驱动失效但发动机空转"。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；jar 已覆盖。
+**待游戏内确认**：翻车后按住 W → 转速拉到红线、有排气声、增压表跟着上来，车**不动**；松开回怠速；按空格（手刹）切断。
+
+#### 2026-11-22 修复 — 仪表指针"帧数低"：20 Hz 步进
+
+**用户反馈**："仪表盘指针帧数有点低。"
+
+**根因**：指针角度是每帧算的，但读的 `displayRpm` / `boost` / `speed` 都是**每 tick（20 Hz）**积分一次的量，
+所以 60 FPS 下指针会**停 2~3 帧再跳一格**。旧 HUD 之所以看起来顺，是因为它把读数落成 57 帧再靠
+frame 缓动，而新表盘是连续角度，步进就一眼能看出来。
+
+**修法**：只做**帧间插值**，不额外缓动（缓动已经在源头：`Powertrain.displayEase` / `airborneRpm`，
+再叠一层指数会把换挡掉转提前收完，见 powertrain.md §1.3/§2.5）。
+
+- 实体 `tick()` 开头（物理之前）快照上一 tick 的读数：`prevDisplayRpm` / `prevBoost` / `prevHudSpeed`；
+- 新增三个按 partial tick 插值的读取口：
+  `displayRpmAt(pt)` / `displayBoostAt(pt)` / `displaySpeedKmhAt(pt)`；
+- HUD 用 `event.getPartialTick().getGameTimeDeltaPartialTick(false)` 取 `pt`，指针角度与文字变色
+  （`hudTextColour(vehicle, rpm, gameTime)`）都改用插值后的读数。
+- 和 `getPitch`/`getRoll`/`getKickOffset*` 同一套约定（`prev` 在 tick 内先快照，再 lerp），所以不会引入
+  额外一 tick 的延迟误差。
+
+**文档**：`powertrain.md` §6.1 补"指针按 partial tick 插值"一条。
+**验证**：`./gradlew build` BUILD SUCCESSFUL；jar 已覆盖。
+**待游戏内确认**：低速 / 换挡 / 空转时指针应是连续滑动（不再是 20 Hz 台阶）。
+
+#### 2026-11-22 重做 — 扶正力矩改为"每个翻滚轴各自一份、按轴定力"
+
+**需求（用户）**：把原来的扶正力改成按翻滚轴分别给：
+① 绕左右轴的前后翻跟头一直给回正力；② 绕前后轴的侧滚只在大约转到"底面朝下"时给（加或减）；
+③ 第三种同侧滚；④ 力的大小跟着翻滚速度、停下就消失、能感觉到但不保证每次都能翻回来。
+澄清（用户选择）：**都一直给，只是方向/大小不同**；回正力矩**加在同一个翻滚轴上**。
+
+**实现**（`VehicleWheelEntity` 的摩擦翻滚分支）：把翻滚角速度 `ω` 按速度方向分解成两轴的角速度
+`|along|·ω`（pitch 轴）与 `|side|·ω`（roll 轴），每轴各加一份回正步长：
+
+| 常量 | 值 | 作用 |
+| --- | --- | --- |
+| `ROLL_RIGHTING_GAIN_PITCH` | 0.5 | 前后翻跟头：全程 `0.5 ×` 该轴角速度 |
+| `ROLL_RIGHTING_GAIN_ROLL_NEAR` | 0.5 | 侧滚、`|wrapDegrees(roll)| ≤ ROLL_RIGHTING_NEAR_DEG` 时 |
+| `ROLL_RIGHTING_GAIN_ROLL_FAR` | 0.15 | 侧滚的其余相位 |
+| `ROLL_RIGHTING_NEAR_DEG` | 45° | "快到地面朝下"的窗口（每转一圈经过一次） |
+
+- 方向仍取**最近的整圈代表**（`-wrapDegrees(angle)`）——从 350° 那边来就"加"（往 360 推）、从 10° 那边来就
+  "减"（往 0 推），这正是需求里的"加或减"；`min(|误差|, push)` 保证不会推过头。
+- 力只写在翻滚分支里（`speed >= ROLL_TUMBLE_MIN_SPEED`），所以**车一停力就为 0**。
+
+**离线探针**（`%TEMP%\panim\TumbleProbe2.java`，平地 + m12 `roll` 数据，v=15 m/s、按 6 m/s² 衰减，
+每种 17 组起始姿态）：
+
+| 翻滚类型 | 自己回到轮子上 | 其余 |
+| --- | --- | --- |
+| 侧滚（绕前后轴） | **11/17** | 6 组保持侧躺/倒扣 |
+| 前后翻跟头（绕左右轴） | **10/17** | 7 组保持倒扣/侧躺 |
+
+即"能感觉到，但不保证每次翻回来"✓。增益仍然全部 < 1（`1.0` 会与翻滚正好抵消、卡住不转；`>= 1.2` 会压过翻滚）。
+
+**文档**：`new-physics.md` §3.3 整节重写（含常量表与探针数字）；`m12-animation.md` §4.2 对应条目同步。
+**验证**：`./gradlew build` BUILD SUCCESSFUL；jar 已覆盖。
+**待游戏内确认**：① 侧滚时"最后被接住"的感觉；② 翻跟头全程有阻力是否有"沉"的感觉；③ 若侧滚接住得太少/太多，
+调 `ROLL_RIGHTING_GAIN_ROLL_NEAR` 或窗口 `ROLL_RIGHTING_NEAR_DEG`。
+
+#### 2026-11-22 新增 — 增压改为"有负载才建压"：松油门 / 换挡断扭会泄压（BOV）
+
+**背景（上一轮的分析）**：换挡时增压几乎不抖。原因是 `boost` 的唯一输入是 `displayRpm`，而 `target` 在
+`full boost ratio × redline` 之上是**饱和**的，自动挡又在功率峰值（≈红线）升挡 → 挡后转速仍高于满压点；
+默认三件里 `turbo_twin`/`supercharger` 是完全不动，`turbo_std` 也只有 1.000 → 0.949（≈12° 指针，且用 1.5 s
+才走完）。用户选择方案 2：**让 target 也看油门，松油门/断扭时归零，做出真正的 BOV 感觉**。
+
+**模型**（`TurboSpec.step(boost, rpm, redline, loaded, dt)`）：
+
+```
+target = loaded ? clamp01((rpm - spinUp) / (fullBoost - spinUp)) : 0
+τ      = loaded ? lag : dumpLag
+boost += (target - boost) × (1 - exp(-DT / τ))
+```
+
+- `loaded` = **加速踏板 > `BOOST_LOAD_PEDAL_MIN`(0.05) 且 `shiftTimer <= 0` 且非手刹**（`updateEngineSpeed`）。
+  也就是"脚在油门上 + 箱没在断扭"。没有负载就没有排气能量，blow-off 放气 → 目标 0 + 更快的 `dumpLag`。
+- 新增数据字段 **`"dump lag"`**（秒，缺省 `0.1`）：`PackManager.parseTurbo` 解析，`TurboSpec.validate` 校验非负。
+  出货数据：`turbo_std` **0.12**、`turbo_twin` **0.07**、`supercharger` **0.35**（皮带直驱泄得慢）。
+- 键盘踏板只有 0/1，所以对键鼠玩家等价于**开关式 BOV**；手柄可以踩出中间值，`BOOST_LOAD_PEDAL_MIN`
+  让最底部那点行程不建压。
+- **设计台的无头仿真同规则**：`Powertrain.timeToSpeed` 在 `shiftTimer > 0` 时按无负载步进，所以它报的 0-100
+  也含换挡掉压。
+
+**实测**（`%TEMP%\panim\BoostSimProbe.java`，直接跑 `build/classes` 里真正的 `Powertrain`）：
+
+| 配置 | 0-100 |
+| --- | --- |
+| 无泄压（dump lag = ∞） | 7.50 s |
+| `dump lag` 0.12 s（现在） | **7.85 s**（+0.35 s，约 +5%） |
+
+V8 + 6sp + `turbo_std` 一个 10 tick 的升挡窗口里的 boost：`1.000 → 0.659 → 0.287 → 0.016`（窗口结束），
+之后按 0.40 s 建压：+2 tick 0.22、+10 tick 0.68、+30 tick 0.93。**每次升挡都会在仪表上掉一下再补回来。**
+
+**注意**：`boost` 目前只有 HUD 增压表在读（引擎音效系统不读 boost），所以泄压**没有声音**；想要"呲——"
+的放气声需要在 `EngineSoundManager` 里接一个 boost 下降沿的音效。
+
+**文档**：`powertrain.md` §3（字段表/实测表/公式/换挡联动）、`attachmentsdatasample.md`（turbo 注释与三件对照表）、
+`new-physics.md`、`GUIDE.md`、`design.md` 的字段清单都补了 `dump lag`。
+**验证**：`./gradlew build` BUILD SUCCESSFUL；三个 turbo JSON 通过 JSON 校验。
+**待游戏内确认**：① 升挡时增压表是否明显掉一下（想更脆就调小 `dump lag`，想更缓就调大）；② 0-100 变慢约 5% 是否可接受；③ 松油门滑行时增压归零的手感。
+
+#### 2026-11-22 重做 — 涡轮改成两状态（涡轮轴 + 歧管压力）
+
+**用户提问**："涡轮是一次性掉到底的吗？这是否拟真" → 选方案 **B**（真正的两状态模型）。
+
+**为什么不拟真**：上一版只有一个 `boost`，把**涡轮轴转速**和**歧管压力**混成了一个一阶状态。真车这两个量
+的时间尺度差一个量级：
+
+| 量 | 真实 | 上一版 |
+| --- | --- | --- |
+| 涡轮轴转速 | 建压 0.2–0.5 s；无负载时秒级滑落 | 混在 boost 里 |
+| 歧管压力（表读的） | 节气门一关几十毫秒泄光（BOV）；一开又几乎瞬间充满 | 只能用同一个 τ |
+
+于是一个 τ 只能二选一：要么"换挡什么都看不出来"（慢），要么"换挡掉到 1.5% 还要等 1.5 s 才回来"（快，即上一版）。
+
+**新模型**（`TurboSpec`，状态都在实体上）：
+
+```
+demand = clamp01((rpm - spinUp) / (fullBoost - spinUp))
+shaft += (goal - shaft) × (1 - exp(-DT/τ_shaft))
+        goal = loaded ? demand : 0 ;  τ_shaft = loaded ? lag : coast
+boost += (shaft × gate - boost) × (1 - exp(-DT/τ_boost))
+        gate = !loaded ? 0 : (cutting ? shiftDrop : 1) ;  τ_boost = 在涨 ? 0.05 s : dumpLag
+```
+
+- `loaded` = 踏板 > 0.05 且非手刹；`cutting` = `shiftTimer > 0`。**断扭不再等于松油门**：gate 只降到
+  `shift drop`（0.45~0.60），所以歧管只掉一部分，断扭一结束**立刻弹回**，之后才跟轴慢慢补满。
+- `lag = 0`（机械增压）时轴速**直接等于 demand**（皮带直驱，轴就是引擎），只有歧管在抖。
+- 新增数据字段：**`coast`**（轴惯性，缺省 1.5 s）、**`shift drop`**（断扭时气门开度，缺省 0.5）。
+  出货：std `1.6 / 0.45`、twin `1.2 / 0.50`、supercharger `1.0 / 0.60`。
+- `boost` 仍是 HUD 与 `driveAccel` 读数；`turboShaft` 只在实体里（不联网，两端同 tick 序列一致）。
+- 引擎不转 / 换动力总成 / 重新上车时 `turboShaft` 一并归零。
+
+**实测**（`%TEMP%\panim\TurboTwoStateProbe.java`，直接跑 `build/classes` 里的真 `Powertrain`）：
+
+| 工况（turbo_std） | shaft | boost |
+| --- | --- | --- |
+| 10 tick 升挡断扭结束瞬间 | 1.000 → **0.732** | 1.000 → **0.359** |
+| 断扭结束后 2 tick | 0.780 | **0.718**（弹回） |
+| +10 tick / +40 tick | 0.887 / 0.944 | 0.882 / 0.944 |
+
+`supercharger`（无轴惯性）只掉到 0.696、6 tick 回到 0.999 —— 机械增压最"硬"。
+
+0-100（V8 + 6sp，整车 2865 kg）：NA **9.45** / `turbo_std` **7.70** / `turbo_twin` **7.35** / `supercharger` **7.65**。
+上一版单状态 + 全泄压是 7.85（turbo_std），现在 7.70——**抖动更明显、代价更小**。
+
+**文档**：`powertrain.md` §3（字段表/三件对照/公式改两状态/换挡联动 + 实测）、`attachmentsdatasample.md`
+（turbo 注释与对照表）、`new-physics.md`/`GUIDE.md`/`design.md` 字段清单都补了 `coast` / `shift drop`。
+**验证**：`./gradlew build` BUILD SUCCESSFUL；turbo JSON 通过校验。
+**待游戏内确认**：① 升挡时表针是不是"抖一下立刻回"而不是长塌；② 松油门再踩是否立刻有压（轴还在转）；
+③ `shift drop` / `coast` 的手感调节范围。
+
+#### 2026-11-22 修复 + 新增 — 下车动画里按 J 不再倒计时；载具打火/熄火状态
+
+**① Bug：下车动画播放时按 J 还会起倒计时**
+`updateDismountHold` 每 tick 数 `dismountHoldTicks`，满了就调 `RiderAnimations.beginGetOut()`。可是
+`MODE_OUT` 播放期间**请求已经在路上了**（`RiderAnimations` 在 clip 最后一帧才发 `DismountVehiclePayload`），
+再按住 J 就会每秒重新 `beginGetOut` 一次 → clip 从第一帧重播、`outSent` 被清掉 → **真正的下车被无限推后**。
+修法：`updateDismountHold` 开头判 `RiderAnimations.isGettingOut(mc.player)`，是就清零计数并直接返回
+（司机与乘客两个调用点都走这里）。
+
+**② 新增：打火 / 熄火状态（`ignitionOn`）**
+
+| 规则 | 实现 |
+| --- | --- |
+| 默认**熄火** | 字段默认 false；不从 NBT 恢复 |
+| 坐上**驾驶座**自动打火 | `updateEngineStart()`：钥匙关 + 驾驶座有人 → `ignitionOn = true`、`startupTicksLeft = startupTicksTotal` |
+| **换座不熄火** | 钥匙锁在"车上还有玩家"（`hasCrew()`，遍历乘客）而不是"驾驶座有人" |
+| **无人自动熄火** | `!hasCrew()` → `ignitionOn = false`、`startupTicksLeft = 0` |
+| 熄火后**转速归零** | `updateEngineSpeed` 在 `!isEngineRunning()` 时 `displayRpm = boost = turboShaft = 0`（**速度不动**） |
+| 熄火后**停止耗油** | `updateFuel` 本来就以 `isEngineRunning()` 为门槛 ✓ |
+| 熄火后**保持手刹** | 新入口 `handbrakeApplied(driver)` = `!ignitionOn \|\| isHandbrakeHeld(driver)`；地面/腾空/翻车三个分支都改走它 |
+| **只有打火才亮灯** | `VehicleLightBloomRenderer.matches()` 开头 `if (!vehicle.isEngineRunning()) return false;`，并把 `driving` 条件简化为 `isEngineRunning()` |
+| 引擎音效跟随点火 | `EngineSoundManager` 的门槛从 `hasDriver()` 改成 `isIgnitionOn()`（换座时引擎声不断） |
+
+`isEngineRunning()` 现在是 `ignitionOn && startupTicksLeft <= 0 && !isEngineDamaged() && hasFuel()`——
+不再要求"驾驶座有人"，所以只剩乘客时引擎继续怠速（钥匙还拧着，符合"无人=熄火"的定义）。
+
+**关键点：仍然不需要新增同步字段。** `ignitionOn` 与倒计时都从**已同步的乘客列表**推导，两端在同一 tick 得出
+同一结果——推力是驾驶端预测的物理量，状态不一致会造成速度分叉。
+
+**文档**：`powertrain.md` §1.2 加了"打火/熄火状态"小节与对照表；`new-physics.md` §9 补"熄火强制手刹"；
+`engine-sound.md` §2.4 的判定表改成按点火状态（含换座那一行）；`overview.md` 同步。
+**验证**：`./gradlew build` BUILD SUCCESSFUL；jar 已覆盖。
+**待游戏内确认**：① 召唤/落地后车是熄火的、灯不亮；② 坐上驾驶座按 `startup time` 打火（`start.ogg`），打火完才亮灯；
+③ 按 X 换到乘客座引擎不断、再换回来不重新打火；④ 全员下车 → 引擎停、转速归零、灯灭、车被手刹按住不会溜；
+⑤ 下车动画播放期间按住 J 不会重播动画。
+
+#### 2026-11-22 新增 — 玩家自选座位（准心标记 + 强制换座 + 被赶者受击）
+
+**需求**：玩家用准心挑座位。手能摸到（3 格）的座位在屏幕上用 `mark_down.png` 标出，离准心最近的那个换成
+`mark_up.png`；此时右键载具坐进那一格。那格已经有人 → 标记变红，右键则**强制换座**：原乘客被赶下车
+（播下车动画）、点击者上车（播上车动画），被赶者吃**一次近战伤害**（点击者的手持物品与效果生效）。
+没有任何座位被点亮时右键**不上车**。动画选择：**两段动画同时进行，两个人都跟着载具走**。
+
+**实现**
+
+| 部分 | 落点 |
+| --- | --- |
+| 屏幕标记 | 新类 `entity/client/SeatMarkers`（屏幕空间 HUD 层，世界坐标投影 + 染红），挂在 `onRenderGunnerCrosshair` 末尾 |
+| 座位世界坐标 | `VehicleWheelEntity.seatAnchorWorld(seat, partialTick)`（车壳倾斜 + −yaw + 插值位置，与乘客挂点同一套变换） |
+| "离准心最近" | `VehicleWheelEntity.pickSeatNearCrosshair(level, player)`：**夹角**度量（屏幕距离 ∝ tan 夹角），客户端与服务端**共用同一个函数**，所以"标的"和"坐进的"永远一致 |
+| 右键入口 | `interact`：无点亮 → `PASS`（不上车）；空座 → `seatPlayer`；有人 → `swapSeat` |
+| 强制换座 | `swapSeat`：`clicker.attack(victim)`（完整近战：武器/附魔/暴击/蓄力/击退）→ 座位易主 → 两人**同时**播动画 |
+| 两人同时挂在同一座位 | `SEATS` 值改成 `"<车主>[;<临时>...]"`：车主控制/占位，临时=正在被赶、仍随车走的乘客；`seatIndexOf` 两者都返回该座位，`passengerAt` 只看车主；`hasFreeSeat()` 为每个临时条目多算一个容量，整辆车坐满时用 `swapSeatPending` 单次放行 |
+| 被赶者的动画 | `RiderAnimations.tickRider` 检测 `isBeingEjected` → 自己 `beginGetOut`；clip 最后一帧照旧发 `DismountVehiclePayload` → 服务端摘人（`isBeingEjected` 时先 `allowForcedDismount`，免得被按着 Shift 卡住） |
+
+**为什么能"两个人同时跟着车走"**：老机制里 `RiderAnimations` 的 `get out` 是在**还骑着**的时候播的，
+下车包在 clip 最后一帧才发。强制换座沿用这条路径：座位易主后，被赶的人仍以**临时条目**挂在同一座位上，
+于是 `getPassengerAttachmentPoint` 照旧把他放在那一格、载具跑他就跟着跑；同时点的人已经是车主、也在车上。
+两支 clip 并行播（一支往外、一支往里），播完才真正摘人。
+
+**文档**：`m12-animation.md` 新增 §4.4（标记表、右键三分支、绑定格式、为什么能同乘）。
+**验证**：`./gradlew build` BUILD SUCCESSFUL；jar 已覆盖。
+**待游戏内确认**：① 3 格内标记出现、准心最近的那个换成 `mark_up`、有人的变红；② 空格上车（原"随便塞第一个
+空位"已移除）；③ 强换时两人同时播动画且行进中不掉队；④ 伤害按手持武器结算（含击退）；⑤ 整辆车坐满时强换
+依然能进（`swapSeatPending` 那条路径）；⑥ 被赶者在动画期间按 Shift 也能正常下车。
+
+#### 2026-11-22 修复 — 乘客座的上车/换座镜头不再"瞬移"（只有驾驶座会滑）
+
+**现象**：除了登上驾驶座，其它座位（自选座位后直接坐进去）镜头没有平滑过渡。
+
+**根因（两处，缺一不可）**：
+
+1. `VehicleVision.applySeat` 只在**相机类型真的变化**时才 `startBlend`。m12 的**所有**座位
+   `vision.default` 都是 `"TP"`，站在地上本来就在第三人称，类型没变 → **根本不启动滑行**。驾驶座看起来
+   "会滑"，是因为它还额外有 `advanced third-person offset`（见第 2 点的另一半）。
+2. `CameraMixin` 的追尾分支要求座位**有 `advanced third-person offset`**（`chasePose` 走
+   `SeatCameraAnchor.thirdPersonWorld` → 需要炮塔 `view.thirdPersonAnchor`；否则退回
+   `vehicle.thirdPersonCameraAnchor`，而它只要座位没开 `advanced third-person` 就返回 null）。
+   m12 只有驾驶座写了这个块，**所有乘客座都没有** → `chase == null` → 原代码直接 `return`，
+   连滑行（`from.lerp(chase, progress)`）都跳过 → 相机瞬间跳到原版追尾机位。
+
+**修法**：
+- `applySeat`：每次上车 / 换座都 `startBlend`（不再以"类型变了"为前提）。两端重合时等于没动。
+- `CameraMixin`：`chase == null` 时目标改成**原版这一帧的追尾机位**（`this.position`，`setup` 的 TAIL 上
+  它已经是原版算好的），照样从旧机位插值过去。
+
+**副作用检查**：滑行只在"上车 / 下车 / 换座"时启动（`tick()` 里按 `vehicle`/`seat` 变化触发），不会
+在行驶中每帧抢相机；手动 F5 仍然取消滑行；`smooth time = 0` 的座位仍然硬切。
+**文档**：`m12-animation.md` §4.3 补了两条（为什么类型不变也要滑、没有高级追尾锚点的座位怎么滑）。
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 站在地上（第三人称）直接坐乘客座 → 镜头应平滑推过去；② 驾驶座 ↔ 乘客座按 X 互切也要滑；
+③ 上下车仍然滑；④ 手动 F5 不被抢回。
+
+#### 2026-11-22 调整 — 翻滚扶正力度加大（0.5/0.5/0.15 → 0.75/0.75/0.30）
+
+**需求**："翻滚回正的力度再大点"。
+
+**改法**：`ROLL_RIGHTING_GAIN_PITCH` 0.5→**0.75**、`ROLL_RIGHTING_GAIN_ROLL_NEAR` 0.5→**0.75**、
+`ROLL_RIGHTING_GAIN_ROLL_FAR` 0.15→**0.30**（窗口 `NEAR_DEG` 45° 与 `DONE` 1° 不变）。
+
+**离线探针**（`%TEMP%\panim\TumbleProbe2.java`，平地 + m12 `roll` 数据，v=15 m/s，17 组起始姿态/轴）：
+
+| 指标 | 0.5 / 0.5 / 0.15 | 0.75 / 0.75 / 0.30 |
+| --- | --- | --- |
+| 侧滚自己回到轮子上 | 11/17 | 11/17 |
+| 翻跟头自己回到轮子上 | 10/17 | 10/17 |
+| 60° 侧滚停下的离水平角度 | 33.6° | **16.7°** |
+| 180° 侧滚停下的离水平角度 | 16.2° | **0.0°** |
+| 60° 翻跟头停下的离水平角度 | 31.3° | **15.8°** |
+| 翻滚总行程（度，越大说明翻转越完整） | 120~181 | 94~189 |
+
+即：**"抓回来"的次数不变，但每一次拉得更狠、停得更接近水平**——这正是"力度更大"该有的效果。
+
+**上限**：0.85 以上开始出现副作用（部分姿态被**推过头**成倒扣，如 210° 翻跟头从 89° 变成 180°），
+所以 0.75 是这一轮的推荐值；`1.0` 仍然会让车壳卡住不转（历史结论不变）。
+
+**文档**：`new-physics.md` §3.3 的常量表与正文数字同步。
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：翻滚时"被往回拉"的手感是否够，若还想更强在 0.75~0.85 之间微调（再往上会出现推过头）。
+
+#### 2026-11-23 新增 — 牧师第 2 级卖柴油 / 汽油（8 绿宝石 1 桶，每轮 4 次）
+
+**需求**："给村民牧师的第2级添加柴油和汽油的交易方式，8绿宝石1桶，单次最多交易4次"。
+
+**实现**：新类 `VillagerTradeEvents`（`@EventBusSubscriber(modid = MODID)`），监听 `VillagerTradesEvent`，
+`type == VillagerProfession.CLERIC` 时往 `getTrades().get(2)` 追加两条
+`new VillagerTrades.ItemsForEmeralds(bucket, 8, 1, 4, 5)`（成本 8、数量 1、`maxUses` 4、村民经验 5）。
+价格乘数取构造函数的默认 **0.05**（原版浮动，按需求保留）。
+
+**服务器实机验证**（`runServer` + 临时 `ServerStartedEvent` 探针，探针已删除，日志为当时输出）：
+
+```
+[trade-probe] cost=minecraft:emerald x8 -> result=haloomnimotive:diesel_bucket x1 maxUses=4 xp=5 priceMultiplier=0.05 demand=0
+[trade-probe] cost=minecraft:emerald x8 -> result=haloomnimotive:gasoline_bucket x1 maxUses=4 xp=5 priceMultiplier=0.05 demand=0
+[trade-probe] cleric level-2 listings after event = 4
+```
+
+**关于"不一定两条都有"**（已知且按需求保留）：`Villager.updateTrades` 调
+`addOffersFromItemListings(offers, listings, 2)`，每次升级只从该级数组里**随机抽 2 条**。牧师二级原有
+2 条（3 金锭→1 绿宝石、1 绿宝石→1 青金石），加上这 2 条后共 4 条，抽中的组合概率：
+**两条都有 1/6、只有一条 4/6、一条都没有 1/6**（即至少有一条 5/6）。另外已经升过级的老牧师不再重抽，
+只影响新牧师 / 让它再升一级。
+
+**价格**：`MerchantOffer.getModifiedCostCount` 按 `8 + floor(8 × demand × 0.05) + specialPriceDiff` 计算，
+所以连续买又不补货会从 8 慢慢涨到 9~11；补货重置 `uses` 与声望/降价照常生效。
+
+**文档**：`new-physics.md` §1 燃料段加了"燃料的来源"一条，`content.md` §3 燃料条目补了一句。
+**验证**：`./gradlew build` BUILD SUCCESSFUL，jar 已重新生成（探针代码不在成品里）。
+**待游戏内确认**：① 新刷的牧师升到 2 级后交易界面出现这两条（受随机抽取影响，可能只有一条）；
+② 每条用满 4 次后变灰、补货后恢复；③ 价格随需求轻微上浮。
+#### 2026-11-23 新增 — 起步打滑（动力过大）与上坡打滑合并成一条公式
+
+**需求**："动力太大的车起步应该打滑，将打滑与上坡打滑写到一起"。
+
+**根因（两处叠加）**：
+
+1. `Powertrain.rpmAt(v, gear)` 把转速**下限钳在怠速**（800 rpm），静止时查到的是扭矩曲线的**首节点**
+   （1000 rpm），只有峰值的 35%~84%（柴油 V12 只用到 **35%**）。于是 1 挡起步推力只有 0.4~0.9 g，
+   **永远低于任何轮胎的上限**——真正"动力太大"的那部分扭矩从来没进过模型。
+2. `LONGITUDINAL_GRIP_SCALE = 1.15` 当年就是为了"让出货载具恰好不打滑"定的系数（见 2026-10-08 的条目）。
+   两件事叠起来，起步必然抓得住。
+
+**改法（缺一不可）**：
+
+1. **离合打滑起步**：`Powertrain.rpmUnderLoad(speed, gear, pedalDown)` =
+   `1 挡 && 给油 ? max(rpmAt, launchRpm) : rpmAt`，`launchRpm = EngineCurve.torquePeakRpm()`；
+   `driveAccelLaunching` / `driveAccelReverseLaunching` 走这个转速。**自限**：车速把转速拖过峰值后
+   `max` 把控制权交回曲线（V8 6.0 m/s、柴油 V12 2.7 m/s、电动机 13.5 m/s）；**只作用于 1 挡 / R1**
+   （离合只在静止起步时打滑）；**松油门不成立**。`forwardDriveAccel` / `reverseDriveAccel` 换用新入口，
+   `updateEngineSpeed` 的接地分支也换成 `rpmUnderLoad`（仪表与引擎音跟着喷到峰值转速）。
+2. **`LONGITUDINAL_GRIP_SCALE` 1.15 → 1.0**：`maximum lateral g` 写多少就是上限。履带仍 1.30
+   （钢制履带不是充气胎，且 m808 的 200:1 会永远空转）。
+
+判据一个字都没改（本来就是一条）：
+
+```
+推力 × 油门 + max(0, 重力沿坡分量)  >  mu × g × cos(θ)   →   wheelSpin，可传的力 = 上限 × 0.75
+```
+
+"起步打滑"只是这条公式里**坡 = 0** 的那个极端，所以两者现在写在 `grade.md` 同一节里。
+
+**探针**（`tools/SlipProbe.java`，真实 `Powertrain` + 出货数据 + m12 底盘）：
+
+起步推力（1 挡全油门静止，单位 g；"旧"= 怠速扭矩口径，"新"= 峰值扭矩口径）：
+
+| 引擎 | 箱 | 旧 | 新 | 越野 0.8 | 街道 1.0 | 运动 1.5 | 竞赛 2.0 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `carengine_l4` | `trans_6sp` | 0.42 | 0.52 | 抓 | 抓 | 抓 | 抓 |
+| `carengine_v6` | `trans_6sp` | 0.56 | 0.71 | 抓 | 抓 | 抓 | 抓 |
+| `carengine_l6` | `trans_8sp` | 0.74 | 0.84 | 打 | 抓 | 抓 | 抓 |
+| `carengine_v8` | `trans_8sp` | 0.90 | 1.07 | 打 | 打 | 抓 | 抓 |
+| `carengine_v12` | `trans_12sp` | 0.89 | 1.38 | 打 | 打 | 抓 | 抓 |
+| `dieselengine_l4` | `trans_6sp` | 0.80 | 1.04 | 打 | 打 | 抓 | 抓 |
+| `dieselengine_v6` | `trans_6sp` | 0.81 | 1.24 | 打 | 打 | 抓 | 抓 |
+| `dieselengine_l6` | `trans_6sp` | 0.81 | 1.45 | 打 | 打 | 抓 | 抓 |
+| `dieselengine_v8` | `trans_8sp` | 0.85 | 1.89 | 打 | 打 | 打 | 抓 |
+| `dieselengine_v12` | `trans_12sp` | 0.82 | 2.43 | 打 | 打 | 打 | 打 |
+| `electricmotor` | `trans_ele` | 0.92 | 1.19 | 打 | 打 | 抓 | 抓 |
+
+打滑的代价（平地全油门 0-100；"不滑"= 同车竞赛胎）：
+
+| 胎 | 引擎 | 空转持续 | 空转结束车速 | 打滑 0-100 | 不滑 0-100 |
+| --- | --- | --- | --- | --- | --- |
+| 越野 | `carengine_v8` | 1.55 s | 9.1 m/s | 10.15 s | 9.45 s |
+| 越野 | `carengine_v12` | 2.05 s | 12.1 m/s | 9.85 s | 8.80 s |
+| 越野 | `dieselengine_v12` | 2.25 s | 13.2 m/s | 10.70 s | 9.50 s |
+| 街道 | `carengine_v8` | 1.00 s | 7.4 m/s | 9.75 s | 9.45 s |
+| 街道 | `electricmotor` | 2.50 s | 18.4 m/s | 3.60 s | 2.85 s |
+| 竞赛 | `dieselengine_v12` | 0.35 s | 5.2 m/s | 9.50 s | 9.50 s |
+
+上坡打滑门槛（1 挡 1.4 m/s 全油门；`0.0°` = **平地就已经在滑**）：V6+越野 5.1°、L4+越野 14.3°、
+V8+竞赛 32.4°、柴油 V12 全绿 `0.0°`。完整矩阵见 `grade.md` §6.3。
+
+离合打滑本身对 0-100 的贡献（不含轮胎，`timeToSpeed` 口径）只有 **−0.05 ~ −0.25 s**，所以这条特性
+**几乎不改既有的加速手感**，改的是起步那一瞬间的抓地。
+
+**文档**：`grade.md` §6 整体重写为"打滑：一条公式，两个来源"（6.1 上限 / 6.2 起步 / 6.3 坡道 + 矩阵 /
+6.4 滑后抓地 / 6.5 画面音效 / 6.6 实测），§9.2 参数表、§10 公式、§11 验证清单同步；`powertrain.md`
+§1.3（转速例外）、§1.4（与起步打滑的区别）、**§4.3 整节重写（0.8 g 填写规则退役）**、§7.2 的
+"不做/可扩展"两张表同步；`new-physics.md` §4 与 §11.2（履带）；`attachmentsdatasample.md` 两处旧说明。
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 越野胎 + V8/V12/柴油 1 挡地板油 → 轮子空转、胎烟、引擎吼、车速缓慢爬升；
+② 同车换竞赛胎 → 只有柴油 V12 还会滑；③ 仪表在起步瞬间喷到峰值转速、随后被车速接管；
+④ 松开油门立刻停止空转；⑤ 空转时打方向能原地转圈（甜甜圈）。
+#### 2026-11-23 调整 — 异常提示从文字改回图标（四张专用 16×16）
+
+**需求**："将燃油泄漏从文字提示改为图标"——给了四张图：
+`fuel_lost.png`（燃油泄漏）、`engine_down.png`（传动故障）、`temp_high.png`（着火）、`ele_down.png`（电子设备损坏）。
+
+**改动**：
+
+- `HaloOmniMotiveClient.onRenderFaultHud` 不再 `drawString`，改成**竖排图标**：左边缘 x = 8、整体垂直居中、
+  16×16 **1:1 不缩放**（GUI 采样是 nearest，非整数倍会让有的源像素占 1 px、相邻的占 2 px）、间距 3 px。
+- 异常 → 图标（`FAULT_ICONS` 表）：
+
+  | 异常 | 图标 |
+  | --- | --- |
+  | 着火 `FIRE` | `textures/hud/temp_high.png` |
+  | 燃油泄漏 `FUEL_LEAK` | `textures/hud/fuel_lost.png` |
+  | 电子设备损坏 `ELECTRONICS` | `textures/hud/ele_down.png` |
+  | 传动系统损坏 `DRIVETRAIN` | `textures/hud/engine_down.png` |
+
+- 四张图在 `preloadHudTextures()` 里预载（遍历 `FAULT_ICONS.values()`），故障出现的第一个 tick 不会闪紫黑格。
+- 每张先画一层 **1 px 黑色剪影**（alpha 0.45）再画本体：原来那列文字带 drop shadow，这列图标同样压在世界上
+  （雪地 / 岩浆 / 天空），只有红色本体在亮背景上会糊掉。
+- 名称键 `haloomnimotive.fault.*` **保留**：维修界面（`VehicleScreen` 箭头条左侧）仍然显示"正在修的那个异常"的文字名。
+
+**与 2026-10-30 的关系**：那一版用的是 32×32 图标（`textures/hud/fault/<id>.png`），当天按"只要文字不要图标"
+删掉了；这轮按新画质恢复成图标。**16 而不是 32** 是因为这四张是 16×16 像素画，按原生尺寸画最清晰；
+想放大只改 `FAULT_ICON_SIZE` 一个常量。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 四个异常各自出现时左边缘出现对应图标（从上到下 = 修复顺序：着火 → 漏油 → 电子 → 传动）；
+② 多个同时存在时垂直居中、间距均匀；③ 压在雪地/岩浆上仍看得清；④ 乘客也能看到；⑤ 维修界面里仍显示文字名称。
+#### 2026-11-23 新增 — Shift 定速辅助（模拟"油门力度"，不是定速巡航）
+
+**需求**："按住 shift 时自动稳定油门轴在允许范围内保持当前速度；shift+油门或刹车时不稳定速度，松开油门或刹车后以松开时的速度稳定；稳定启用时挡位字符前显示 `+`（当前速度比稳定低）/ `-`（比稳定高）。注意：按住 shift 时的稳定是模拟玩家控制油门力度，而不是让载具完全定速巡航。"
+
+**实现**（`VehicleWheelEntity.updateCruiseAssist`，两端各自从已同步输入算，不需要新包）：
+
+- 状态机：`Shift` 按住 && 无 W/S && 无手刹 && 引擎运转 → 接管；接管那一刻 `target = 当前车速`。
+  手动（W/S/手刹）期间**每 tick 把 target 更新成当前车速** —— 所以"松开踏板就以松开时的速度稳定"
+  不需要单独检测"松开"事件。松 Shift / 熄火 / 无人 → 关闭。
+- 控制律用**前馈 + P**，不是积分器：踏板→推力→车速是双积分，`踏板 += k·误差` 会变成一个没有阻尼的
+  振子。改成解出踏板：`pedal* = (want + drag + grade)/(thrust + drag)`，`want = 0.6 × 误差`，
+  再按"踩 1.5 / 抬 4.0 踏板每秒"逼近（抬脚比踩脚快）。
+- `thrust` 必须用**不含换挡断油**的值（新增 `fullPedalThrust`）。用断油后的值当分母时，每次换挡都会把
+  可用推力读成 0、把踏板一路收到 0——探针显示车在每个挡位掉 2 m/s、20 s 都到不了目标。
+- HUD：`gearLabel` 前加 `+`/`-`（`cruiseIndicator()`，死区 0.25 m/s ≈ 1 km/h 并记忆上一次符号，
+  避免稳态时逐 tick 闪烁；接管瞬间正好相等不显示）。
+
+**为此改动的物理（对键盘零影响）**：踏板现在是真正的 0..1 模拟量，所以
+① `applyTractionLimit` 交出的推力 = `driveAccel × pedal`（以前只拿踏板判打滑、实际给全推力）；
+② 驱动分支加 `− NATURAL_DECEL × (1 − pedal)`（踩满 = 0，全松 = 与滑行分支同一个 2.5 m/s²）。
+
+**顺带修的蹲姿副作用**：Shift 是潜行键，原版 `Player.updatePlayerPose` 会让按住它的骑手变成
+`Pose.CROUCHING`（眼高 1.62 → 1.27）。新建 `PlayerRiderPoseMixin`（`updatePlayerPose` 的 TAIL）把**我们
+载具上**的蹲姿改回站立；潜行标志本身不动（服务端同步 + 阻止原版 Shift 下车都还要它）。船/矿车不受影响。
+
+**探针**（`tools/CruiseProbe.java`，m12 + V8 + 8sp + 越野胎，2780 kg，20 Hz）：
+
+| 场景 | 结果 |
+| --- | --- |
+| 45 km/h 平路接管（从踏板 1.0 开始） | 0.55 s 进入 ±1 km/h，超调 1.0 km/h，稳态踏板 0.376 |
+| −10° / −5° / 0° / +3° / +6° / +10° | 全部误差 **0.00 km/h**，踏板 0.158 / 0.268 / 0.376 / 0.441 / 0.507 / 0.595 |
+| 被撞到 5 km/h（目标仍 45） | 1.9 s 回到 30 km/h，9.7 s 回到 45 km/h，无超调、无打滑 |
+
+**文档**：`new-physics.md` 新增 **§12**（状态机 / 控制律推导 / 物理改动 / HUD / 实测 / 常量 / mixin 说明）；
+`powertrain.md` §1.3 补"油门是 0..1 模拟量"；`grade.md` §9.2 与 §10 的 `applyTractionLimit` 公式改为
+`a·pedal`；`GUIDE.md` §4.3 与 §10 按键表、§11.2 调参速查。
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 启动无异常，mixin 正常织入
+（日志 `Mixing PlayerRiderPoseMixin ... into net.minecraft.world.entity.player.Player`）。
+**待游戏内确认**：① 按住 Shift 不碰 W/S → 车速稳住、挡位前出现 `+`/`-`；② 按 W 或 S 期间辅助退出、
+松开后以当时车速重新稳住；③ 上坡/下坡稳住时 `+`/`-` 的切换方向正确；④ 按住 Shift 时骑手不蹲、第一人称
+视角不下坠；⑤ 倒挡里同样能用。
+#### 2026-11-24 修复 — Shift 定速辅助"完全没反应"（原版会吃掉骑乘时的潜行位）
+
+**用户反馈**："并没有起作用"。
+
+**根因（不是逻辑写错，而是输入源根本读不到）**：第一版用 `driver.isShiftKeyDown()` 当"按住 Shift"。
+但原版在骑乘时**会主动清掉这一位**：
+
+- `Player.wantsToStopRiding()` 直接返回 `isShiftKeyDown()` → 一按住 Shift 就等于"想下车"；
+- 客户端 `LocalPlayer.rideTick()`：`if (wantsToStopRiding() && isPassenger()) input.shiftKeyDown = false;`
+  而 `LocalPlayer.isShiftKeyDown()` 返回的**就是这个字段**；
+- 服务端 `Player.rideTick()` 在尝试下车后 `setShiftKeyDown(false)`，`ServerboundPlayerInputPacket`
+  携带的也是被清掉的值。
+
+所以按住 Shift 一两 tick 之后**两端读到的都是"没按"** → `held` 永远 false → 辅助从不接管；HUD 也没有
+`+`/`-`。这解释了"完全没有反应"，也解释了为什么手刹（空格）没这个问题：`input.jumping` 不会被清。
+
+**修法**：这一位自己管。
+
+| 端 | 来源 |
+| --- | --- |
+| 客户端（预测） | `Options.keyShift.isDown()`（**物理按键**，原版清理碰不到），在新增的 `ClientTickEvent.Pre`（**早于实体 tick**，所以同一 tick 的预测就用上）写进 `VehicleWheelEntity.cruiseKey` |
+| 服务端（权威） | 新动作 `VehicleActionPayload.CRUISE`（`key` = `"1"`/`"0"`），只在**状态变化**或**换车**时发一次；
+  处理器只接受"发件人 == 当前 `getControllingPassenger()`" |
+
+`cruiseKey` 是普通字段（本类不能再加 `SynchedEntityData`）；没有驾驶员时 `updateCruiseAssist` 会清它，
+避免"上一任司机的按住状态"传给下一任。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；`runServer` 启动无异常（`Done (0.845s)`、数据包正常加载）。
+**待游戏内确认**：① 按住 Shift 不碰 W/S → 挡位前出现 `+`/`-` 且车速稳住（这一条是整条特性的开关，
+   出现 `+`/`-` 就说明按键到位了）；② 按 W 或 S 期间 `+`/`-` 消失、辅助退出；③ 松开 W/S 后重新稳住；
+④ 松开 Shift 后 `+`/`-` 立刻消失。
+#### 2026-11-24 改行为 — Shift 从"稳速度"改成"踩住油门"，HUD 标记改成速度两侧的 `-`
+
+**需求**："现在改为踩住这个速度，由于甩尾、上坡等掉速度或下坡等加速度将不再自动升或降回去；并且把仪表盘的 +/- 改为在速度数字前后的 '-'，只要按下 shift 就显示，shift+油门或刹车也显示。"
+
+**改法**：
+
+1. **控制律从"速度反馈"改成"油门保持"**：接管那一 tick 解一次
+   `pedal* = (drag + grade) / (thrust + drag)`（`thrust` 用不含换挡断油的 `fullPedalThrust`），
+   然后 `cruisePedal` **冻结**——坡变、速度变，踏板不动。上一版的 `CRUISE_SPEED_GAIN` /
+   `CRUISE_SLEW_UP` / `CRUISE_SLEW_DOWN` / `CRUISE_HUD_BAND` / `cruiseTarget` / `cruiseSign` / `cruiseIndicator()`
+   **全部删除**（反馈正是这次要取消的东西）。
+2. **接管时直接吸附**到解出的踏板，不做缓动：没有反馈之后，缓动期间那 0.25 s 的欠油门会**永久**损失速度
+   （探针实测：缓动版在平地接管 45 km/h，最后稳定在 **43.9** 回不来；吸附版稳定在 **45.00**）。
+3. **HUD**：挡位前缀的 `+`/`-` 移除；改为**速度读数两侧各一个短横**（`-45-`），由 `isCruiseKeyHeld()`
+   驱动，所以**按住就显示**、`Shift+W`/`Shift+S` 也显示、松开立刻消失。读数居中绘制，可用横向空间
+   26 px（三位数 + 两侧短横正好 26 px），所以数字大小不变，只有更离谱的值才等比缩小（`SPEED_TEXT_MAX_W`）。
+
+**探针**（`tools/CruiseProbe.java` 按新律重写）：
+
+| 场景 | 结果 |
+| --- | --- |
+| 平地接管 45 km/h | 踏板 **0.376**，6 s 后仍 **45.00 km/h** |
+| 接管后坡度改成 −15/−10/−5/0/+5/+10/+15°（踏板不动） | 15 s 后 135.26 / 98.66 / 67.54 / 45.00 / 30.50 / 23.38 / **0.00** km/h |
+| 在 −10/−5/+5/+10° 上接管、随后变平 | 踏板 0.158/0.268/0.485/0.595 → 变平后 0.00 / 20.29 / 63.39 / 82.20 km/h |
+
+也就是说"接管那一刻的地形决定了脚踩多深"，之后**不再修正**——正是这次要的行为。
+
+**文档**：`new-physics.md` §12 整节按新律重写（12.2 公式与"为什么解一次"、12.4 HUD、12.5 实测、12.6 明说
+没有可调常量了）；`GUIDE.md` §4.3 / §10 按键表 / §11.2 同步。
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 按住 Shift 不碰 W/S → 速度读数变 `-45-`、车速稳住；② 上坡掉速/下坡加速时
+`-` 仍在、速度**不回来**（这是本次的核心）；③ Shift+W / Shift+S 时 `-` 照样显示但辅助不介入；
+④ 松 Shift 后恢复成纯数字。
+#### 2026-11-24 新增 — 挡位字符前的换挡临近标记（换挡转速前后各 5%）
+
+**需求**："在升/降挡转速的前/后 5% 的时候在挡位字符前方加上 '+'/'-'。"（= 以换挡转速为基准，**前后各 5%**）
+
+**实现**：
+
+- **升挡侧**：`|rpm − shiftUpRpm| <= shiftUpRpm × 5%` → 挡位数字前加 **`+`**（`+3`）。`shiftUpRpm` 就是
+  `Powertrain.shiftUpRpm()`（功率峰值，§2.3），和已有的"换挡前红白闪烁"同一个基准。
+- **降挡侧**：新增 `VehicleWheelEntity.getShiftDownRpm()`：
+
+  ```
+  downshiftRpm = shiftUpRpm × totalRatio(gear) / totalRatio(gear − 1)
+  ```
+
+  即"降到低一挡的那条车速，用**当前挡**的齿比读出来的转速"（`gearFor` 在车速掉到低一挡升挡车速时降挡）。
+  当 `|rpm − downshiftRpm| <= downshiftRpm × 5%` 时加 **`-`**（`-4`）。**两侧都要**是有意的：带挡减速时有 1 s 降挡保持，转速可能**低于**降挡点却还在这个挡里，那段时间也该显示 `-`。
+- 标记读的是**显示转速**（partial tick 插值，和指针同源），所以跟着指针出现/消失，不按 20 Hz 跳。
+- R / N / 无动力总成 / 静止（< 0.5 km/h）不带标记；**最高挡不出 `+`（没有可升的挡，红白闪烁保留）、1 挡不出 `-`**（`getShiftDownRpm()` 在 1 挡返回 0）。
+- 两条带子不会重叠：同一挡里 `-` 的上界（≈0.88×shiftUp）远低于 `+` 的下界（0.95×shiftUp）。
+
+**探针**（`tools/ShiftMarkProbe.java`，真实 `Powertrain`）：
+
+| 组合 | 挡 | 升挡 km/h | 降挡 km/h | `+` band (rpm) | `-` band (rpm) |
+| --- | --- | --- | --- | --- | --- |
+| V8 + 8sp（shiftUp 4925） | 2 | 32.7 | 26.7 | 4679..5171 | 4018..4219 |
+| | 5 | 65.4 | 54.8 | 4679..5171 | 4126..4333 |
+| | 8 | 123.6 | 96.6 | 4679..5171 | 3846..4039 |
+| 柴油 V8 + 12sp（shiftUp 3650） | 2 | 22.9 | 19.8 | 3468..3833 | 3160..3318 |
+| | 12 | 96.4 | 83.6 | 3468..3833 | 3166..3325 |
+
+**文档**：`powertrain.md` §6.1（HUD 那一节，与红白闪烁写在一起）、`GUIDE.md` §10 的 HUD 说明。
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 拉到接近换挡点时挡位数字前出现 `+`，换挡后消失；② 松油门掉转时在降挡点上方出现 `-`；
+③ 两条标记与红白闪烁的时机基本重合（汽油机 shiftUp ≈ redline，窗口本来就几乎一样）。
+#### 2026-11-24 翻滚 — 扶正力再加大 + "底面回到探测面且翻不动"时立刻收平（带 G 冲击）【收平部分已回退】
+
+**需求**："翻滚时让载具力回来的力应该再大点，并且载具在底面成为探测面之后如果此时翻滚速度*1.5不足以将载具掀翻时就应该让载具立刻回正并且有悬挂回弹效果。"
+追问后确认：判据用"角速度 × 1.5 s = 还能转过的角度" vs "重心平衡角"；"立刻回正" = **当 tick 归零**；
+"回弹" = **直接塞进现有的 `angle per g` 车身倾斜**，并且**对应 G 要真的存在**（可能带出侧滑）。
+
+**改动**：
+
+1. **扶正增益 0.75/0.75/0.30 → 0.90/0.90/0.40**。探针（每轴 17 组起始姿态、15 m/s）：
+   侧滚抓回 11/17、翻跟头抓回 10/17（与 0.75 完全一致），但"被接住后的残余倾角"从 16.7°/15.8° 降到
+   **7.9°/7.5°**；1.00/1.00/0.50 会开始把车壳推过头（侧滚 10/17、翻跟头 180° 变倒扣），所以 0.90 是上限。
+2. **新增收平判定**（`VehicleWheelEntity.tumbleCannotFlip` / `settleTumble`）：
+   - 条件：`rollMode == ROLL_OVER` + 本 tick 探测面 == 底面 + `|rate| × 1.5 < 平衡角 − 当前倾角`（两个轴都不够）；
+   - **平衡角不写死**：`atan(半宽 / 重心高)`，取自同一块 `roll` 棱柱 → m12 侧滚 69.6°、前后 77.8°；
+   - 动作：`visualPitch/Roll` 当 tick 归零、贴回地面、`rollMode = ROLL_NORMAL`、`flashHullState()` 立刻同步给远端。
+3. **冲击走现有 G 倾斜**：收掉的角度 × 35%（上限 8°）→ 用 `tiltDegPerG()` 反算成 g（m12 约 1.3 g），
+   写进 `updateGForces` 的 `signedLatG` / `longG`，8 tick（0.4 s）半正弦衰减——所以车身倾斜、HUD、远端同步
+   用的是同一对 G，没有新增"垂直偏移"那套渲染改动。
+4. **G 不是纯视觉**：同一瞬间按角度给车体一次真实速度冲量（`0.035 m/s/°`，上限 1.8 m/s，< 4° 不给），
+   方向 = 车壳倒向那侧，加在 forward/lateral 上、交给 `updateLateral` 的抓地上限处理 → 冲量大就**突破抓地侧滑**。
+
+**探针**（`%TEMP%\panim\TumbleProbe2.java` 加了同一条规则）：**被抓住的姿态现在全部停在 0.0°**
+（之前 7.9~16.7°），抓回次数不变、没有"收平时被推过头"的新案例。
+
+**文档**：`new-physics.md` §3.3（增益表 + 探针对比表）与新增 §3.4（收平判定 / G 冲击 / 侧推）。
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 翻车后车壳回到轮子上、还在滑但已翻不过去时**啪一下水平**并晃一下（不是慢慢滚着停在十几度）；
+② 收平瞬间能看到车身朝倒向那侧**甩一下**，必要时**侧滑/甩尾**；③ 高速侧滚该滚的还是会滚（没有被提前收平）；
+④ 顶挡/1 挡的换挡标记、Shift 速度两侧 `-` 不受影响。
+#### 2026-11-24 攀爬判定放松 — 用"这一 tick 有没有爬升"当闸门，别再把踏步当墙【已回退】
+
+**需求**："把攀爬判定改松点，很多能爬上去的坡会触发碰撞。"（先出方案，确认后"试试"= 做 A + C）
+
+**根因**：原版 `maxUpStep` 踏步的做法是"水平被挡 → 抬整车 → 继续走水平"，抬完之后那段水平**仍然被削短**，
+所以爬坡时 `horizontalCollision` 每 tick 都为真；旧判据只看"水平位移变短了多少"（`achievedH < 0.5 × intendedH`），
+而踏步**必然**削短水平位移 → 能爬的坡被判成撞墙（火花 + 撞击声 + 掉血），并且每 tick 触发
+`clampVelocityToWall` 把朝坡的速度清零（爬坡发闷掉速）。判据里**没有任何"我确实爬上去了"的证据**。
+
+**改动**（`VehicleWheelEntity.runPhysicsAndMove`）：
+
+1. **爬升闸（核心）**：`move()` 前记 `oldY`，之后 `climbed = getY() - oldY`；`climbed > CLIMB_STEP_EPS(0.02 格)`
+   → 判定"骑上了一级台阶"，**跳过整个墙体处理**（不清速度、不 wallSliding、不火花、不伤害），`blockedTicks` 归零、
+   `wasInCollision` 归零（保住之后真墙的上升沿）。竖直位移里只有重力向下，所以向上增益只可能来自踏步。
+2. **持续闸**：没爬升的阻挡要连续 `COLLISION_HIT_TICKS = 2` tick 才算撞击（单 tick 磕碰不算）。
+   天花板撞击 `upCollision` 仍然即时生效。
+3. **比例闸放宽**：`COLLISION_HARD_BLOCK` 0.5 → **0.75**（只作为"没爬升"情况的第二道防线）。
+
+**副作用 / 取舍**：一边爬坡一边擦侧墙时那一 tick 不出火花（爬升停下后照常出）；真墙仍然 1~2 tick 内触发。
+**几何范围**（m12，`hitbox` 2.5 → 半长 1.25）：踏步需抬升 ≈ `1.25 × tanθ` → 越野胎 `maxUpStep 2` 格约 **58°** 以内、
+街道/运动胎（1 格）**38.6°**、竞速胎（0.5 格）**21.8°**；更陡的坡照样判墙（真爬不上去）。
+
+**文档**：`new-physics.md` §4.2 整节重写（三道闸 + 为什么爬升是可靠证据 + 几何范围表）。
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 之前会误报的土坡/路沿现在**不冒火花、不掉血、也不发闷**；② 正面撞墙 / 撞 2 格以上高出
+轮胎上限的墙**仍然**冒火花掉血；③ 爬坡速度不被"滑墙"吃掉；④ 顶到天花板/悬空物仍然即时撞击。
+#### 2026-11-24 回退 — "躺着开"：撤掉"立刻收平"与"攀爬闸门"两套改动，回到已知可用状态
+
+**现象**：车出现"躺着开"（车壳躺着却还能开），并且原来的"能爬的坡误报撞击"并没有解决。
+
+**处理**：把最近两批改动**整条撤回**，只保留明确要过的"扶正力加大（0.75/0.75/0.30 → 0.90/0.90/0.40）"：
+
+1. 回退 **收平判定**：删掉 `tumbleCannotFlip` / `settleTumble` / `stepSettleImpact` / `balanceAngleDeg`、
+   `ROLL_SETTLE_*` 与 `SETTLE_*` 常量、`settleAmp*/settleLatG/settleLonG/settleGTicks/settleSlide*` 字段、
+   `updateVisualTilt` 里的收平分支与 `stepSettleImpact()` 调用、`updateGForces` 里的 G 叠加、
+   轮式/履带两条物理路径里的"侧推"注入。翻滚回到"摩擦翻滚 + 扶正力矩 + 停在原地，右键 1.5 s 扶正"。
+2. 回退 **攀爬闸门**：删掉 `CLIMB_STEP_EPS` / `COLLISION_HIT_TICKS` / `blockedTicks` / `oldY` / `climbedStep`，
+   `COLLISION_HARD_BLOCK` 回到 **0.5**，碰撞判定回到"水平位移丢失 ≥ 50% + 上升沿"。
+3. 文档同步：`new-physics.md` §3.3 去掉 settle 常量与 §3.4 整节；§4.2 恢复原文并注明"试过、已回退、待重新分析"。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；代码里已无 `settle*` / `climbedStep` / `blockedTicks` 残留。
+
+**下一步（重新分析"躺着开"）**：可驾驶与"躺着"的矛盾只可能出在
+① `rollMode` 与视觉姿态不一致（`updateRollMode` 在**空中**和**服务端镜像**两条路径上根本不跑）；
+② `hullFlipped()`（实时探测面）判成"没翻"；
+③ 纯渲染（模型/骑手姿态）。
+需要二分确认：回退后的版本**是否还躺着开**——还在，则是既有问题，加一行 `rollMode/face/visualPitch/Roll/hullMirrorTicks/airborne/hullGrounded` 日志定位；
+不在了，则确认是这两套改动之一，再分批单独加回（先加力，再加收平），每次进游戏验一次。
+#### 2026-11-24 斜对角爬坡误报撞击 — 对角踏步补丁（物理）+ 撞击反馈闸门
+
+**需求**："高速沿方块斜对角爬坡时会错误触发撞击"；确认后选择"两步一起做"。
+
+**根因**：原版 `Entity.collide` 的踏步在两轴同时被挡时**会**触发（`xBlocked || zBlocked`），但它"抬整车 +
+重试 dx/lift/dz"的搜索在**方块棱角**上失败（抬起来仍被相邻那一列挡住）→ 子步被削短 → ① 掉速、
+② `wallSliding` + `clampVelocityToWall()`（发闷）、③ `achievedH < 50%` 判成 `hardHit`（火花/掉血）。
+
+**改动 1（物理）：`moveWithStepAssist(piece)`**
+- 子步水平只做到 < 90% 且车有地面支撑时，用 `0.08/0.2/0.45/0.9/1.6` 格由小到大抬起来重试这一小步，
+  **只有真把水平位移找回来（≥97%）才保留**；否则还原位置并补一次原来的 `move()`（保证碰撞标志描述最终位置）。
+- 安全性：树/墙抬起来也不会让水平变好 → 全部失败 → 还原，**车绝不比原版多爬一寸**（上限仍是 `maxUpStep`）；
+  抬升量由小到大，最终离坡面最近（最小 0.08 格）。
+- 效果：`achievedH ≈ intendedH` → `computeWallSides` 不再判"被挡" → **速度不再被钳制**（发闷一起解决）。
+
+**改动 2（纯反馈）：`climbedStep` 闸门**
+- `climbedStep = getY() - oldY > 0.02`，只用在 `if (!wasInCollision && hardHit && !climbedStep)`；
+- **`wallSliding` / `clampVelocityToWall()` / `COLLISION_HARD_BLOCK = 0.5` 完全没动** —— 与上次失败尝试的
+  关键区别：上次把"爬升"也用来跳过速度钳制，结果车顶着树干被踏步送上去，出现"车头朝上/躺着开"。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 高速斜对角爬块状斜坡**不再火花/掉血**、也不再被卡一下；② 正面撞墙/撞树**照样**挡停 +
+火花掉血，且**不会**再出现被送上树（车头朝上）；③ 1 格台阶/路沿照常上；④ 2 格以上墙照常挡；⑤ 爬坡时车壳
+不抖、不弹跳（抬升量最小 0.08 格）。
+#### 2026-11-24 复查 — 删掉"爬升反馈闸门"，修好"头顶方块被当地面"和"抬升撞天花板"
+
+**用户新发现**：① 躺着开 = **车顶上方有方块**；② 手感怪 = **被判定成爬坡**。
+
+**检查结论与本轮处理**：
+
+1. **删（没必要）**：`climbedStep` / `CLIMB_STEP_EPS` / `oldY` 这套"爬升只用于反馈"的闸门**整条删除**。
+   踩踏补丁把斜对角那一路的水平位移找回来了，真正的墙本来就会失败——这道启发式不再需要，碰撞路径回到
+   "纯几何（`achievedH < 50%`）+ `wasInCollision` 上升沿"，没有任何"爬坡"判定参与。
+2. **修（真正的问题 A）**：姿态拟合的探测射线从探测点上方 2.5 格往下打，**车壳正在钻的低天花板/树冠会
+   被打在顶面**上，读回成"高出基准好几格的 ground"，`want[k] = g` 于是把车壳抬到方块顶上（视觉上躺着/立着，
+   物理仍是平放箱子 → 还能开、手感怪）。现在加了上限：
+   `highestGround = base + maxUpStep() + 0.1`，**高于它的"地面"按天花板处理**（用基准面）——只有轮胎真能
+   骑上去的高度才会被抬上去。悬挂/下坡/贴地三支不变。
+3. **修（问题 B）**：`moveWithStepAssist` 每次抬升前加 `level().noCollision(box.move(0, lift, 0))`，
+   **绝不允许把车壳抬进方块**；抬不动直接放弃（更大的抬升只会更糟）。这同时也是"低天花板下不会硬顶"的保险。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；无 `climbedStep`/`CLIMB_STEP_EPS`/`oldY` 残留。
+**待游戏内确认**：① 斜对角爬块状斜坡不再误报撞击、也不再被卡一下；② **开到低天花板/树冠/悬空方块下面**时
+车壳不再被抬到方块顶上（不再"躺着开/立着开"），手感正常；③ 正面撞墙/撞树照常挡停 + 火花掉血；
+④ ≤maxUpStep 的台阶照常爬、>maxUpStep 的墙照常挡。
+#### 2026-11-24 翻滚扶正 — 推力改为按**车速**驱动，不再按翻滚角速度
+
+**需求**："翻滚时使车子回正的力还是太小了，我推测是车子没有滚动起来的原因，将影响因素从翻滚速度改为速度。"
+
+**改法**（`VehicleWheelEntity` 的摩擦翻滚分支）：
+
+1. 新增 `ROLL_RIGHT_RATE_PER_MPS = 20`（每 m/s 给多少 "/s" 推力）与 `ROLL_RIGHT_MAX_RATE = 240`（12 m/s 触顶），
+   扶正力矩用 `rightRate = min(240, speed × 20)`；**翻滚本身仍用原来的 `rate`**（车壳随行进方向滚）。
+   - 3 m/s 以下与旧版等价（那个区间 `rate` 本来就 ∝ 速度）；以上继续线性增长，到 12 m/s 是旧版的 **4 倍**
+     （翻跟头 2.7 → 10.8 °/tick）。
+   - 关键：车壳**没在真转**时（地面拟合架住、接触棱没咬住、姿态恰好平），旧版推力随 `rate → 0` 一起消失；
+     现在只看车速，**还在滑就还有推力**。
+2. `rightingStep(angle, push)` → `rightingStep(angle, push, pastQuarterSign)`：**过了 90° 就沿它正在滚的方向
+   继续推**。原因：从 1/4 圈往上"推回去"和"推过去"路程一样，旧逻辑用 `wrapDegrees` 选边、在**正好 180°** 处
+   符号翻转 —— 推力一变大，180° 就变成一个稳定的"倒扣停车位"（探针实测：180/195/210 全部停在 180°）。
+   现在过 90° 沿翻滚方向推，车壳把这一圈滚完、从另一侧落到轮子上（`mag >= 90` 连 90° 边界一起收进来）。
+
+**探针**（`%TEMP%\panim\TumbleProbe2.java` 同步为"按速度 + 过 90° 顺滚"，每轴 17 组起始姿态、15 m/s）：
+
+| 版本 | 侧滚抓回 | 翻跟头抓回 | 60° 侧滚残余 | 60° 翻跟头残余 |
+| --- | --- | --- | --- | --- |
+| 0.75/0.75/0.30 | 11/17 | 10/17 | 16.7° | 15.8° |
+| 0.90/0.90/0.40（只加增益） | 11/17 | 10/17 | 7.9° | 7.5° |
+| **+ 推力按速度 + 过 90° 顺滚** | **17/17** | **17/17** | **2.9°** | **1.0°** |
+
+**代价**：只要车还在动，翻滚最终都会自己回到轮子上（不再是"停在哪算哪"），最大滚过 275° 才归位——是"滚完一圈"
+而不是"原地弹回"。想弱一点就降 `ROLL_RIGHT_RATE_PER_MPS` / `ROLL_RIGHT_MAX_RATE`。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 侧翻后车壳明显更快被拉回、不再"躺很久/停在哪算哪"；② 倒扣（180°）不会卡住不动，会继续滚一圈
+回到轮子上；③ 翻滚动作仍然看得见（不是瞬间立正）；④ 停下后仍然保持姿态，右键 1.5 s 扶正那条路不变。
+#### 2026-11-24 修 — 侧躺直着滑时完全没有扶正力（推力不再乘方向系数）
+
+**现象**："侧着翻倒，载具不翻滚，向前滑行，载具没有回正的趋势。"
+
+**根因**：扶正推力除了看 `rightRate`（上一轮已改成按车速），**还乘了一份方向系数**：
+
+```java
+rightRoll = rollGain * |side| * rightRate * DT;   // ← |side| 是问题
+```
+
+`side` 是速度在**车体侧向**的分量。车壳侧躺着、沿**车头方向**直着滑时 `side ≈ 0` → **roll 推力恰好为 0**，
+同一时刻 roll 的翻滚也 ∝ `|side|` 所以也不转 —— 于是"不翻滚、一直滑、没有回正的趋势"。pitch 轴拿到了推力，
+但它推的是一个本来就平的轴（`rightingStep` 里有 1° 死区），修不了侧倾。
+
+**改动**：
+
+1. **推力大小只跟车速走**，不再乘 `|along|` / `|side|`。哪个轴真的歪了由 `rightingStep` 逐轴判断（离水平 < 1°
+   返回 0），所以不会去推平的轴，也不会漏掉歪的轴。
+2. `rightingStep` 的**方向**规则细化为：
+   - 0~90°：朝最近的整圈代表（0/360）推；
+   - **过了 90°**：只有该轴**确实在翻滚**（方向系数 > `ROLL_RIGHT_TIE_MIN_FACTOR = 0.3`）才沿它正在滚的方向
+     继续推；只是滑动（`|side| ≈ 0`、侧躺直着滑）则走**最短路径**回正。否则 `wrapDegrees` 在正好 180° 处
+     符号翻转，推力一大就变成"倒扣停车位"。
+
+**探针**（`%TEMP%\panim\TumbleProbe2.java` 同步）：**侧滚 17/17、翻跟头 17/17** 都回到轮子上，
+60° 残余 **2.9° / 1.0°**（之前侧滚 11/17）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 侧躺后**直着往前滑**也会被拉回正位（这次的核心）；② 侧躺横着滑时仍然会边滚边回正；
+③ 倒扣不会停在 180°；④ 停稳（< 1 m/s）后仍保持姿态、右键扶正照旧。
+#### 2026-11-24 修 — 翻倒正回后被切断动力、"转速归零"两秒
+
+**现象**："载具翻倒之后正回来为什么会被切断动力直到转速归零再恢复正常。"
+
+**链路**（代码追踪）：
+- `isEngineRunning()` = 钥匙 ON + 打火完成 + 引擎未损坏 + 有油。只有它成立才有推力、才有转速；它不成立时
+  `updateEngineSpeed()` **直接把 `displayRpm` 置 0**——所以"转速归零"= 引擎没在运转，不是慢慢掉下来的。
+- 钥匙 OFF 时 `handbrakeApplied()` 会**强制手刹** → `acceleratorPedal` 返回 0 → **动力被切断**，踩油门也不响应。
+- 恢复路径只有"重新打火"：`startupTicksLeft = startupTicksTotal`。`carengine_v8` / `dieselengine_v8` 写的是
+  `"startup time": 40` = **40 tick = 2 秒**，期间转速恒为 0、推力为 0——与现象完全吻合。
+- 唯一把钥匙关掉的代码是 `updateEngineStart()` 里的 `if (!hasCrew())`，也就是**乘客列表为空**。
+
+**根因**：`hasCrew()` 判断 `getPassengers()`，而旧代码**一 tick 没人就关钥匙**。翻滚过程正是座位/骑乘状态被
+反复重写的时刻，乘客列表出现**一次瞬时为空**，钥匙就关一 tick、下一 tick 再打开——"再打开"等于**重新打火 2 秒**。
+所以看起来像"翻车后引擎被打坏/要等转速归零"，实际是白白重新启动了一次。
+
+**改动**：`KEY_OFF_EMPTY_TICKS = 10` —— 连续 10 tick（0.5 s）都检测不到乘员才关钥匙。瞬时抖动不再触发重新打火；
+真下车仍在 0.5 s 后熄火（并照旧强制手刹）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 翻倒再正回来**立刻**就能给油（不再 2 秒死油门、转速不钉在 0）；② 正常下车后引擎仍会熄火
+（0.5 s 内），再上车仍会打火（设计行为）；③ 听不到多余的启动声。
+
+#### 2026-11-24 修 — 1 格深的坑在对面"撞墙"（踏步统一为一条路径 + 抬升后落面）
+
+**现象**："载具在开过一个一格深的坑时会在原本能攀爬的坑对面触发碰撞。"
+
+**根因**：车越过坑沿时**腾空**（`onGround()` false，下落也没被挡），而原版 `Entity.collide` 的踏步条件正是
+`onGround() || 下落被挡` —— 两条都不成立，**原版踏步根本不尝试**；唯一能接手的是空中专用的
+`airborneClimbLift`，但它的触发条件狭窄、还要求"抬起来后完全不碰任何方块"，坑沿处恰好卡在极限 → 这一 tick
+不抬 → 水平位移被挡 → `achievedH ≈ 0 < 50%` 判 `hardHit`（火花 + 伤害 + 撞击声）+ `clampVelocityToWall()`
+把速度清零 → 车在坑对面撞停。
+
+**改动（A + B）**：
+
+1. **A：一条踏步路径** —— 删掉 `airborneClimbLift`（以及它的调用点、`CLIMB_STEP` 与 `VoxelShape` 导入），
+   `moveWithStepAssist` 去掉"必须着地"的闸门，**地面和空中都走它**；抬升阶梯补到
+   `{0.08, 0.2, 0.45, 0.9, 1.6, 2.0}`（上限仍是 `maxUpStep`）。安全规则不变：
+   抬升前 `noCollision` 检查、**只有把水平位移找回来（≥97%）才保留**、失败则还原并补一次原来的 `move()`。
+2. **B：抬升后落面** —— 保留抬升后追加 `move(0, -lift, 0)`（碰到地面即停，不会穿下去），让 `onGround()` 同一
+   tick 成立。否则车壳会悬浮 2~3 tick，而腾空分支**切断推力**，等于每上一级台阶都丢掉几 tick 动力，陡坡就爬不动。
+
+**没动的**：`wallSliding` / `clampVelocityToWall()` / `COLLISION_HARD_BLOCK = 0.5` / 火花与伤害的上升沿 —— 物理墙
+响应一个字没改，这次只改"这一步抬不抬得起来"。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 高速开过 **1 格深坑**，对面 1 格坎直接爬出，**不冒火花、不掉血、速度不被清零**；
+② 低速同样能出；③ 2 格深坑（越野胎上限内）能出，3 格以上撞停（正确）；④ 正面撞 3 格墙 / 撞树照常撞停 + 火花，
+不会被送上树；⑤ 斜对角爬方块坡保持上一轮效果；⑥ 爬坡不再出现"上一级台阶掉一次速"。
+#### 2026-11-24 翻滚 — 斜坡上会一路滚到山脚 + 悬空那侧被压下去
+
+**需求**：①"斜坡翻车后载具应该继续向山脚滚下去，而不是翻到一半不动了"；②"载具处于地面时若探测面非水平且被抬起的一边两个探测点没接触地面时，载具应该有将被抬起边向下压的趋势（不是去吸附地面）"。
+
+**① 为什么停在半路**：翻滚由速度驱动（`ω = min(60, deg(v/r) × 0.5)`），而翻滚分支里只有 `speed -= ROLL_SLIDE_FRICTION × DT`（6 m/s²）——**没有重力沿坡分量**，速度衰减到 0 就停；而且 `terrainPitch/Roll` 只在 `face == FACE_BOTTOM` 时更新，车躺着时**根本没有坡度信息**。
+
+**改法**：
+
+1. `updateRollSlope()`（新）：每 tick 用**当前探测面那 4 个探测点**里打到地面的点拟合平面（每个面是平行四边形，用两对中点连线当该面自己的前/右方向，对任意面成立）→ 得**下坡方向**与坡角；有效点 < 3 视为无支撑。
+2. 翻滚分支：`friction = θ ≥ 6° ? ROLL_ROLL_FRICTION(0.5) : ROLL_SLIDE_FRICTION(6.0)`，然后
+   `speed += g·sinθ·0.6·DT`，并把 `velocityYaw` 缓慢转向下坡方向（1.2 s）。翻滚继续由 `ω = v/r` 从速度得到 ——
+   重力和翻滚是**同一条滚动约束的两个方向**，不是两个反馈环。
+   - **摩擦必须分开**：6 m/s² 比任何坡上的重力分量都大（`g×0.6` ≤ 5.9），只留它残骸在坡上永远不会动。
+   - **不朝墙发力**：`wallSliding` 且下坡方向指向被挡侧时不加推力。
+   - **停留门**：θ < 6° 且速度很小 → 速度清零（平地/极缓坡才能真正停住）。
+3. **悬空侧下压**：同一侧的**两个**探测点都没有地面（判据同 `allProbesSupported`）→ 给该侧 `ROLL_HANG_PUSH_DEG = 3.5°/tick`
+   的**额外姿态步进**（前悬空压车头、左悬空压左侧…），方向与拟合目标一致，**只转姿态、不平移、不吸附**；
+   只在**正立**时生效（已翻过去交给重力力矩，叠加会翻倍翻滚速度）；只有一个点悬空仍走 `ROLL_HANG_STEP = 2°/tick`。
+
+**探针** `tools/RollSlopeProbe.java`（20 Hz、40 格坡、20 s）：
+
+| 坡度 | 静止起步 | 已以 8 m/s 在滚 |
+| --- | --- | --- |
+| 0~5° | 立刻停住 | 平地约 5 格后停；5° 能到山脚 |
+| 6° | 20 s 走 23.6 格、末速 2.33 m/s | 到山脚 |
+| 8° | **15.8 s 到山脚、末速 5.05 m/s** | 到山脚 |
+| 10/20/30/45° | 12.4 / 7.2 / 5.7 / 4.6 s 到底，末速 6.5 / 11.0 / 14.0 / 17.1 m/s | 到底 |
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 斜坡上侧翻 → 一路滚到山脚（不再半路停）；② 平地侧翻 → 滚一段后停住；③ 停在棱上、外侧两个探测点悬空 → 那侧被压下去并翻落；④ 卡在沟里/被墙挡住 → 不原地打转；⑤ 正立行驶手感不受影响。
+
+#### 2026-11-24 修 — 溜坡/下压"看起来没实现"的三处结构性失效 + 翻回来的断动力
+
+**反馈**："车子翻倒后两个探测点悬空但是并没有向那边倾斜，更不要说移动了，并且载具翻完再翻回来还是会被断动力一会儿。"
+
+**三处失效（读代码定位）**：
+
+1. **悬空下压被翻滚覆盖**：偏置原来加在拟合步进之后、但**在翻滚分支之前**，而翻滚分支是
+   `stepP = -along * rate * DT`（**替换**而非相加）→ 车一翻过去（正是需要它的场景）偏置被丢掉。
+   → 改到**翻滚/扶正都算完之后**再加；并且不再限定正立（只排除右键扶正）。
+2. **下压方向写死**：原来按"正 pitch 抬头 / 正 roll 向右倾"推符号，容易反。
+   → 改成**方向取自拟合目标**（`sign(targetPitch - pitch0)` / `sign(targetRoll - roll0)`），拟合目标≈0 时才退回按悬空侧。
+3. **坡度拟合用错探测点**：原来用**当前探测面**的 4 点，但车躺下后那个面常有一半竖直、射线打不到地面 →
+   `live < 3` 直接 return → **整条溜坡逻辑静默失效**。
+   → 改成固定用**四个轮位定位点**（`world[0..3]` / `ground[0..3]`），与姿态无关，躺着也总有地面。
+
+**断动力一会儿（新定位）**：车翻着时姿态是被 `restHullOnGround` **摆放**的（`setPos`），不会更新原版
+`onGround`；所以刚正回来那几 tick 走**腾空分支**（冻结速度、无推力）。
+→ `updateRollMode` 翻回 `ROLL_NORMAL` 时立刻做一次 5 cm 向下 `move()`，把 `onGround` 建立起来。
+
+**顺带**：加了一行**临时诊断日志**（`HULL_DEBUG`，每秒最多一条，只在状态机/着地/引擎异常时打）：
+`[hull] mode face air onGround hullGrounded fall speed slope(valid) down pitch roll ign crank running hb gear`。
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认 + 请把日志发我**：斜坡侧翻后一路滚到山脚；棱上两个探测点悬空时那侧被压下去；翻回来立刻能给油。
+若仍不对，`logs/latest.log` 里所有 `[hull]` 行足以定位是哪一步没按预期走（签收后我会删掉这段日志）。
+
+#### 2026-11-24 镜头 — 翻车时的视角变化全部改平滑过渡
+
+**需求**："当载具探测面不再是底面时将取消镜头倾斜（之前已经实现），现在再加上镜头平滑过渡（包括倾斜的平滑），第三人称视角旋转中心回到载具原点并且相机距离增加2格（也要平滑过渡），回正后平滑过渡回来。"
+
+**改动**：
+
+1. **新增 `cameraRolledBlend`（0..1，缓动）**：目标值 = `rollMode != ROLL_NORMAL ? 1 : 0`，按
+   `CAMERA_ROLL_BLEND_SECONDS = 0.35 s` 指数缓动；`prev/cur` 两个值供 `partialTick` 插值，
+   所以是"过渡"而不是一拍切换。每 tick 在 `updateVisualTilt()` 开头推进一次（两侧都算，只被渲染读）。
+2. **倾斜平滑**：`getCameraPitch/Roll` 从 `rollMode == NORMAL ? tilt : 0` 改成
+   `wrapDegrees(tilt) × (1 − blend)`。第一人称（`HaloOmniMotiveClient` 的 `FP_TILT_*`）和第三人称
+   （`CameraMixin` 的 `TP_TILT_*`）都读这两个方法，所以**一套 blend 覆盖两个视角**：翻车时倾斜淡出、回正后淡入。
+3. **第三人称旋转中心回原点 + 拉远 2 格**：
+   - `VehicleWheelEntity.thirdPersonCameraAnchor`：座位锚点按 blend 向**载具原点**（插值后的实体位置）插值；
+   - `thirdPersonCameraDistance`：`seat.distance + CAMERA_ROLLED_EXTRA_DISTANCE(2.0) × blend`；
+   - 炮塔的 `SeatCameraAnchor.thirdPersonWorld/thirdPersonDistance` 同样处理（锚点向原点插值、距离 +2×blend）。
+   回正时 blend 反向缓动 → 锚点与距离一起平滑回来。
+
+**没动的**：镜头位置跟随、地形裁剪（`ClipContext` 那个 0.25 格余量）、受击 kick、FOV、稳定器炮塔视角（`stabilized` 时本来就不吃倾斜）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 翻车瞬间地平线不再"啪"地摆平，而是约 0.35 s 内淡出；② 第三人称在翻车时缓缓退到车体正后方并拉远 2 格，能看到整台车；③ 回正后两者一起缓缓回到原来的机位与倾斜；④ 右键 1.5 s 扶正期间同样走这套过渡；⑤ 稳定器炮塔视角不受影响。
+
+#### 2026-11-24 换挡标记符号 `+`/`-` → `↑`/`↓`
+
+**需求**："把挡位的 '+' '-' 改为 '↑' '↓'。"
+
+**改动**：`HaloOmniMotiveClient.shiftMark` 的两个返回值改成 `"↑"`（升挡点，5% 前后）与 `"↓"`（降挡点，5% 前后）。
+其余逻辑一字未动：只在 `gear < gearCount` 时出 `↑`、只在 `gear > 1` 时出 `↓`，R / N / 无动力总成 / 静止不带，
+档位字符仍是"标记 + 数字"居中绘制。
+
+**字体**：`↑`(U+2191) / `↓`(U+2193) 不在原版 ASCII 表里，由默认字体自带的 unicode 页渲染（比数字略宽，
+居中绘制会自然处理），不需要额外资源。
+
+**文档**：`powertrain.md` §6.1、`GUIDE.md` §10 同步为箭头。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL；已核对编译产物里两个箭头字符串都在。
+**待游戏内确认**：升挡点前显示 `↑3`、降挡点附近显示 `↓4`，最高挡不显示 `↑`、1 挡不显示 `↓`，箭头不压到挡位数字。
+
+#### 2026-11-24 镜头 — 腾空也套用翻车那套视觉处理
+
+**需求**："载具腾空也应用翻车的那套视觉效果。"
+
+**改动**：`stepCameraRolledBlend` 的目标值从
+
+```java
+rollMode != ROLL_NORMAL                                  // 只认翻车
+```
+改成
+```java
+rollMode != ROLL_NORMAL || this.airborne                 // 翻车 或 腾空
+```
+
+于是腾空时自动获得与翻车完全相同的三件事（都已经是平滑的）：
+
+1. 视角倾斜 `getCameraPitch/Roll` 按 `(1 - blend)` **淡出**；
+2. 第三人称**旋转中心回到载具原点**（锚点向原点插值）；
+3. 第三人称**相机距离 +2 格**（`2.0 × blend`）；
+4. 落地后 blend 反向缓动 → 一起平滑回来。
+
+**为什么用 `airborne` 而不是 `onGround()`**：`airborne` 是姿态层按"**所有探测点下方都没有地面**"判的整车腾空，而 `onGround()` 在压路沿、过坑、上台阶时会掉一两 tick —— 用后者会让视角在每次压边时抖一下。再加上 0.35 s 的缓动，单 tick 的小跳几乎不会推动 blend。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 跳台/飞坡起跳后，视角倾斜淡出、第三人称退到车体正后方并拉远 2 格；② 落地后平滑恢复原机位与倾斜；③ 正常压路沿、过 1 格坑、上台阶**不再**触发这套变化（不抖）。
+
+#### 2026-11-24 翻车屏幕效果 — `bolderdark_screen.png` 淡入铺满
+
+**需求**："给翻车视觉效果添加淡入的 `hud/bolderdark_screen.png` 屏幕效果，拉伸覆盖，和开镜的效果一样处理。"
+
+**实现**（`HaloOmniMotiveClient`）：
+
+```java
+private static final ResourceLocation ROLLOVER_SCREEN = hudTexture("bolderdark_screen"); // 256x144
+...
+float alpha = vehicle.cameraRolledBlend(partialTick);      // 0 = 正立着地，1 = 翻车/腾空
+if (alpha <= 0.002f) return;
+RenderSystem.enableBlend(); RenderSystem.defaultBlendFunc();
+RenderSystem.setShaderColor(1, 1, 1, clamp(alpha));
+gui.blit(ROLLOVER_SCREEN, 0, 0, guiW, guiH, 0, 0, 256, 144, 256, 144);   // 拉伸铺满
+RenderSystem.setShaderColor(1, 1, 1, 1); RenderSystem.disableBlend();
+```
+
+- **和开镜一样处理**：借用 `drawGunnerScreenCover` 的做法 —— 拉伸 `blit` + **用 shader 颜色带 alpha**（不是纹理里的 alpha）；
+- **淡入淡出**：alpha 直接取 `cameraRolledBlend`，所以它和"取消倾斜 / 第三人称退回原点 / 拉远 2 格"**同一根缓动**，
+  翻车时 0.35 s 淡入，回正时平滑淡出；因为 blend 现在也含腾空，所以**腾空时同样会淡入**（与上一轮的镜头处理一致）；
+- **绘制顺序**：在 `onRenderGui` 里**最先**画，仪表盘/准星/座位标记都盖在它上面；
+- **给所有乘员看**：这一段放在"只有司机才画 HUD"的判断**之前**（翻车是全车状态，不是司机专属）；
+- 纹理在 `preloadHudTextures()` 里预载，避免首次出现闪缺失贴图。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL（jar 包含该贴图）。
+**待游戏内确认**：① 翻车时四周暗边在 ~0.35 s 内淡入，且不挡仪表盘；② 回正后平滑淡出；③ 腾空（跳台）时同样淡入——
+如果**不想要腾空时出现**，改一行：`alpha` 换成只看 `rollMode != ROLL_NORMAL` 的独立缓动即可。
+
+#### 2026-11-24 镜头 — 翻车/腾空过渡时长 0.35 s → 0.75 s
+
+**需求**："平滑时间改为 0.75 秒。"
+
+**改动**：`CAMERA_ROLL_BLEND_SECONDS = 0.35 → 0.75`。这一根缓动同时驱动：
+
+1. 视角倾斜淡出/淡入（`getCameraPitch/Roll`，第一 + 第三人称）；
+2. 第三人称旋转中心回到载具原点（锚点插值）；
+3. 第三人称相机距离 +2 格（`2.0 × blend`）；
+4. 翻车屏幕效果 `bolderdark_screen.png` 的 alpha（淡入淡出）。
+
+所以四处一起变成 0.75 s，仍然同步。`GUIDE.md` 已同步。
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：翻车/落地的视角、机位、暗边过渡是否够"缓"；觉得拖就把这个常量调回 0.5 左右。
+
+#### 2026-11-24 镜头 — 过渡时长再调：0.75 s → 1.0 s
+
+**需求**："改为 1 秒。"
+
+**改动**：`CAMERA_ROLL_BLEND_SECONDS = 0.75 → 1.0`。同一根缓动仍然同时驱动：视角倾斜淡出/淡入、第三人称旋转中心回原点、
+第三人称距离 +2 格、`bolderdark_screen.png` 的 alpha。`GUIDE.md` 已同步。
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+
+#### 2026-11-24 修（真凶）— 翻车后"没动力一会儿"是变速箱被冻结留下的陈旧挡位
+
+**反馈**："翻车之后切断动力的问题还是没有解决，似乎不是简单的重新打火的问题，注意到每次似乎恰好转速掉底之后再重新接入动力，可能是之前翻车切断动力的代码遗留问题。"
+
+**用户猜对了**。真正的链路：
+
+1. `updateGear()` **只在落地的正常物理里跑**（`runPhysicsAndMove` 的 `else if (grounded) updatePhysics()`）。
+   车壳翻着的那段时间它根本不运行 → **挡位冻结在"翻车那一刻车速"对应的挡**（比如 6 挡）。
+2. 正回来时车速往往已经接近 0。6 挡在 0 车速下推力 ≈ 0 → 踩油门没反应。
+3. 变速箱其实需要**降挡**，但踩油门降挡必须**不间断 1 s**（`GEAR_DOWNSHIFT_HOLD_TICKS = 21`）才执行，
+   之后还有 `shiftTimer` 的断油。
+4. 这段时间 `rpmUnderLoad(0, 6)` 被怠速下限钳住 → **转速表就是"掉到底"**。
+
+所以"转速掉底之后动力才恢复"= 降挡终于执行的那一刻。**动力从来没被切断，是变速箱在错误的挡里等**。
+
+**修法**：新增 `resyncDrivetrain()` —— 按**当前车速**重选挡位（前/倒挡都算），并把
+`shiftTimer` / `gearDownHoldTicks` / `gearCooldownTicks` / `gearCooldownDir` / `reverseShiftCooldown` 全部清零。
+调用点：`updateRollMode` 翻回 `ROLL_NORMAL`（自正回来）与 `stepRighting` 结束（右键扶正）两处。
+
+**没有动**：换挡阈值、两道防横跳闸门、`shift time`、点火/起动机逻辑（那套的 0.75 s→宽限仍然保留，但**不是**本问题的主因）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 翻车正回来**立刻**给油就走（不再等一秒、转速表不再先掉到底）；② 右键扶正后同样立刻能走；
+③ 正常行驶的换挡手感不变（阈值与闸门未改）。
+
+#### 2026-11-24 修（真真凶）— 断动力期间"翻车视角还在"：翻滚状态根本没解除
+
+**反馈**："还是断我动力，注意到断动力的时候翻车视角还在。"
+
+**这条信息直接定位**：翻车镜头效果（倾斜取消 / 机位回原点 / 拉远 / 暗边）由 `cameraRolledBlend` 驱动，
+它只认 `rollMode != NORMAL || airborne`。**镜头还在 = `rollMode` 仍是 `ROLL_OVER`** → 翻滚分支 → 不给推力 → 断动力。
+也就是说动力不是被"切断又恢复"，而是**状态一直没回正**。
+
+**为什么回不了正**：`updateRollMode` 的翻滚→正常判定除了"探测面是底面"，还要求 **`speed < 1 m/s`**：
+
+```java
+boolean stillMoving = this.speed >= ROLL_TUMBLE_MIN_SPEED;
+this.rollFaceTicks = (over || stillMoving) ? 0 : this.rollFaceTicks + 1;
+```
+
+车壳已经压在轮子上、只是还在滑（很常见），`speed` 一直 ≥ 1 → 永远不进 `NORMAL`。
+**而我上一轮加的下坡拉动正好让它永远掉不到 1 m/s 以下**，于是变成"永久断动力 + 永久翻车镜头"。
+
+**改动**：
+
+1. `updateRollMode`：回正判定**只看探测面** —— `rollFaceTicks = over ? 0 : +1`，连 3 tick 底面朝下就交还控制权，
+   速度多快都算。不会"每圈反复交接"：回正后 `rollMode = NORMAL`，而摩擦翻滚只在 `ROLL_OVER` 里跑。
+2. `updateRollGravity` 只在 **`rollFace != FACE_BOTTOM`** 时生效 —— 车壳已经压在轮子上时不再给"残骸"下坡加速度。
+3. 保留上一轮的 `resyncDrivetrain()`（回正那 tick 重选挡位、清降挡保持/冷却/断油），否则会再等 1 s 降挡。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 翻正后**立刻**能开，翻车镜头在 1 s 内淡出（不再一直挂着）；② 斜坡上侧翻仍然会滚下去（侧面/顶面朝下时下坡拉动仍然生效）；
+③ 平地侧翻仍会滚一小段后停下。
+
+#### 2026-11-24 速度效果 — `speed_g_screen.png` 与速度 FOV 同步淡入
+
+**需求**："将 `hud/speed_g_screen.png` 作为速度效果，与 FOV 变化一样淡入。"
+
+**实现**（`HaloOmniMotiveClient`）：
+
+```java
+alpha = clamp(displaySpeed / (maxSpeedKmh / 3.6), 0, 1);   // 与 onComputeFov 里那个 ratio 完全同一个式子
+```
+
+- 正好取 **`onComputeFov` 里驱动车速 FOV 的那个 ratio**（0 静止 → 1 极速，FOV +0..+30°），
+  所以"视野变宽"和"暗角浮现"是同一根曲线，减速时一起退掉；
+- 绘制方式与翻车屏幕效果一致：**拉伸铺满 + shader 颜色带 alpha**（和开镜盖板同一套做法）；
+- **观众与 FOV 一致**：只有司机、且不在稳定器炮塔视野里才画（`stabilized` 时 FOV 不加，这里也不画）；
+- 绘制顺序在 `drawRolloverScreen` 之后、仪表盘之前，HUD 仍然压在最上层；
+- 纹理在 `preloadHudTextures()` 里预载；已确认打进 jar。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 加速时暗角随 FOV 一起平滑浮现，静止时完全没有；② 减速/刹车时一起退掉；③ 不遮挡仪表盘；
+④ 炮塔稳定器视野里不出现。
+
+#### 2026-11-24 功能 — 原地烧胎（刹车 + 油门同时按住）
+
+**需求**："原地同时按住刹车和油门时应该烧胎。"
+
+**关键难点**：原版的移动轴把 **W+S 同时按住塌成 0**（`Input.forwardImpulse = forward == back ? 0 : ...`），
+物理层 `zza` 读到 0 → `w`/`s` 都 false，"两个踏板都踩"和"什么都没踩"**无法区分**。所以必须另开输入位：
+
+- 客户端（`onClientTickEarly`）：读**物理按键** `options.keyUp.isDown()` / `keyDown.isDown()` →
+  `VehicleWheelEntity.setPedalKeys(throttle, brake)`（本地预测），并在**变化/换车**时发
+  `VehicleActionPayload.PEDALS`（`key` = 两位 `"10"`）给服务端；服务端只接受"发件人是当前驾驶员"的那条。
+- 实体：新增 `throttleKeyHeld` / `brakeKeyHeld` / `burnoutActive`，以及
+
+```java
+isBurnout = 油门键 && 刹车键 && !reversing && engineRunning && !handbrake
+            && |speed| < 0.6 m/s && onGround() && rollMode == NORMAL
+```
+
+命中时（`updatePhysics`，在算完 `throttleLevel` 之后覆盖）：`w=false, s=true`（驱动分支整段跳过，车轮只看到刹车 →
+**车不动**）、`braking=true`（刹车灯）、`throttleLevel=1`（全油门进引擎）、`wheelSpin=true`（轮毂转 + 冒烟 +
+转速脱离车轮拉到红线、涡轮起压）。
+
+**踩到的坑**：`updateLongitudinal` 的刹车分支在"停下且按着 S"时会**挂倒挡**，那样烧胎会在下一 tick 变成倒车。
+→ 加 `burnoutActive` 标记，该 tick 跳过挂倒挡那一步。
+
+**退出条件**：松开任一踏板 / 车开始移动（≥0.6 m/s）/ 手刹 / 熄火 / 翻车 → 立刻恢复正常驾驶；倒挡不触发（那里 S 是油门）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 停稳后同时按住 W+S，车不前进、轮子空转、转速拉红、轮胎冒烟；② 松开 S 立刻起步；
+③ 不会自动挂倒挡；④ 正常 W 或 S 单踩的手感不变（其他输入仍走原版轴）。
+
+#### 2026-11-24 镜头 — 翻车/腾空的拉远量 2 格 → 4 格
+
+**需求**："将翻车视角的拉远两格改为拉远 4 格。"
+
+**改动**：`CAMERA_ROLLED_EXTRA_DISTANCE = 2.0 → 4.0`（第三人称追尾吊臂在翻车/腾空时额外增加的距离，
+仍然乘以 `cameraRolledBlend` 平滑过渡，回正/落地后平滑收回）。`GUIDE.md` 已同步。
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+#### 2026-11-24 镜头 — 翻车/腾空拉远量 4 格 → 3 格
+
+**需求**："将距离改为 3 格。"
+
+**改动**：`CAMERA_ROLLED_EXTRA_DISTANCE = 4.0 → 3.0`（仍乘 `cameraRolledBlend` 平滑过渡）。`GUIDE.md` 已同步。
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+#### 2026-11-24 镜头 — 翻车/腾空拉远量改回 2 格
+
+**需求**："改回 2 格。"
+
+**改动**：`CAMERA_ROLLED_EXTRA_DISTANCE = 3.0 → 2.0`（回到最初的值；仍乘 `cameraRolledBlend` 平滑过渡）。`GUIDE.md` 已同步。
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+#### 2026-11-24 移除 — 原地烧胎（W+S）整条撤回
+
+**需求**："移除烧胎。"
+
+**撤回内容**（进游戏验证时轮胎不空转、不冒烟，功能没有达到目的，故整条移除）：
+
+- `VehicleWheelEntity`：`throttleKeyHeld` / `brakeKeyHeld` / `burnoutActive` / `BURNOUT_MAX_SPEED`、
+  `setPedalKeys()`、`isBurnout()`、`updatePhysics` 里的烧胎覆盖块、刹车分支的 `!burnoutActive` 闸门、
+  烟雾条件里的 `|| burnoutActive`、`gearForDisplay()` 里"静止但 wheelSpin 时显示挡位"的特例；
+- `VehicleActionPayload`：`PEDALS` 常量与 `case PEDALS`；
+- `HaloOmniMotiveClient`：`onClientTickEarly` 里发送原始踏板键的那段，以及 `pedalThrottleSent` /
+  `pedalBrakeSent` / `pedalKeysSentVehicle` 三个静态量；
+- 诊断日志里的 `[burnout]` 行（`HULL_DEBUG` 本体保留，用于翻车/着地问题的验证）；
+- 文档：`new-physics.md` 的 §13 整节删除，`GUIDE.md` 驾驶那一条里的"W+S = 烧胎"删除。
+
+**保留**：换挡标记、定速辅助、翻车/腾空镜头与屏幕效果、下坡滚动、回正判定等全部不动。
+**验证**：`./gradlew build` BUILD SUCCESSFUL；全库已无 `burnout` / `PEDALS` / `setPedalKeys` 残留。
+#### 2026-11-24 翻滚 — 扶正推力加"单 tick 上限"（5°/tick）
+
+**需求**："载具翻滚回正的力太大了，应该有一个上限。"
+
+**背景**：上一轮把推力改成按车速驱动后，`rightRate = min(240, speed×20)`，12 m/s 以上单 tick 可推到
+**10.8°**（0.9×240×0.05），读起来是"车壳被猛地掰正"而不是"滚起来"。
+
+**改动**：新增 `ROLL_RIGHT_MAX_STEP_DEG = 5.0`，`rightPitch` / `rightRoll` 各自再 `min` 一层：
+
+```java
+float rightPitch = min(5.0f, GAIN_PITCH * rightRate * DT);
+float rightRoll  = min(5.0f, rollGain   * rightRate * DT);
+```
+
+**取值依据**（`tools`/探针 TumbleProbe2 扫值，17 组起始姿态 ×2 轴）：
+
+| cap | 侧滚回正 | 翻跟头回正 |
+| --- | --- | --- |
+| 3° | 15/17 | 17/17 |
+| 4° | 16/17 | 17/17 |
+| **5°** | **17/17** | **17/17** |
+| 6~99°（≈不设上限） | 17/17 | 17/17 |
+
+所以 5° 是"回正结果一点不变、只砍掉最猛那一下"的最小值。文档 `new-physics.md` §3.3 的常量表与说明已更新。
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：翻滚时车壳是被"滚"回来的而不是"掰"回来的，且仍然会自己回到轮子上。
+#### 2026-11-24 翻滚 — 回正从"额外推力"改为"预期角速度"，并且调小到 2.5°/tick
+
+**需求**："向前翻滚时由于回正力的作用会导致载具向前翻滚非常快，将回正的力作为预期值，而不是直接加上去，并且让这个值小一些。"
+
+**根因**：旧代码在摩擦翻滚分支里 `stepP += rightingStep(...)` —— **相加**。而**翻跟头**时翻滚与回正**同向**
+（都在把它往那一侧翻），于是车壳以"翻滚角速度 **+** 回正推力"在转：翻滚本身上限 60°/s = 3°/tick，
+加上回正 5°/tick → 最多 **8°/tick（160°/s）**，比翻滚快两倍多，读起来就是"向前翻滚非常快"。
+
+**改动**：
+
+1. **语义改为"预期值"**：新增 `expectedTumbleStep(tumble, expect)`，不再相加——
+   - 方向相反 → 用**回正**（回正说了算）；
+   - 同向且翻滚更快 → 用**翻滚**（不再被加速）；
+   - 同向且回正更快 → 用**回正**（慢速残骸被提到预期速度）；
+   - 回正为 0（已水平）→ 用翻滚。
+2. **预期值调小**：`ROLL_RIGHT_MAX_STEP_DEG = 5.0 → 2.5`（50°/s，四分之一圈约 1.8 s）。
+
+**探针**（17 组起始姿态 ×2 轴，`TumbleProbe2` 同步了这套语义）：
+
+| 预期值 | 侧滚自回正 | 翻跟头自回正 |
+| --- | --- | --- |
+| 2.0° | 12/17 | 12/17 |
+| **2.5°** | **12/17** | **12/17** |
+| 3.5° | 13/17 | 14/17 |
+| 4.5° | 14/17 | 16/17 |
+| 5.0° | 14/17 | 17/17 |
+
+代价说明：改成"预期值"之后回正变慢，剩下那些会停在原地等右键扶正——这与最初"只有慢到一定程度才被接住"的设计一致。
+想更强就把 `ROLL_RIGHT_MAX_STEP_DEG` 调回 5（翻跟头 17/17、侧滚 14/17）；因为语义已改，翻跟头**不会**再被加速。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。文档 `new-physics.md` §3.3 已重写这段（含表格）。
+**待游戏内确认**：① 向前翻跟头的转速明显变慢（回到翻滚本身的速度，不再自己加速）；② 侧翻/慢速翻倒仍会被缓缓扶正；
+③ 不再出现"猛地被掰正"。
+
+#### 2026-11-24 翻滚 — 回正预期值 2.5 → 5.0 °/tick（"想更强就调回 5"）
+
+**需求**：把 `ROLL_RIGHT_MAX_STEP_DEG` 调回 5。
+
+**改动**：`ROLL_RIGHT_MAX_STEP_DEG = 2.5 → 5.0`（= 100°/s，四分之一圈约 0.9 s）。
+**注意语义已经是"预期角速度"**（`expectedTumbleStep`，不与翻滚相加），所以 5°/tick 只决定"回正多快"，
+**不会**再把向前翻跟头加速成 8°/tick —— 那条已经修掉了。
+
+**探针**（17 组姿态 ×2 轴）：5.0° → 侧滚 14/17、翻跟头 **17/17**（2.5° 时是 12/17、12/17）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。`new-physics.md` §3.3 的常量表与说明已同步。
+**待游戏内确认**：① 翻跟头不再"自己加速"，但被回正时回得更干脆；② 侧翻大多能自己回正，个别（3/17）仍需右键。
+
+#### 2026-11-24 腾空 — 速度不再冻结，按"松油门自然减速"掉速
+
+**需求**："载具腾空时应该被减速而不是维持腾空前速度，减速率使用松开油门的自然减速率。"
+
+**改动**（`runPhysicsAndMove` 的腾空分支）：
+
+```java
+// 原来：速度整个冻结
+// 现在：
+this.speed = Math.max(0.0, this.speed
+        - this.brakingEfficiencyScaled(massScaled(NATURAL_DECEL)) * DT);
+```
+
+用的是**地面松油门滑行完全同一个式子**（`updateLongitudinal` 的 coast 分支），即
+`NATURAL_DECEL = 2.5 m/s²` 经 `massScaled`（质量越大掉速越慢）与 `brakingEfficiencyScaled`（制动效率越差掉速越慢）缩放。
+所以：**重车、烂刹车的车在空中掉速更慢**——同一套参数，不需要新的常量。
+
+**不变的部分**：飞行**方向** `velocityYaw` 仍然冻结（不会在空中拐弯）；空中转向、引擎空转、落地判定、踏步补丁全部不动。
+副产物：空中转向的角速度 `min(speed / turnRadius, ...)` 现在也会随速度一起衰减，物理上更自然。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① 跳台/坡道起跳后，空中速度明显往下掉（不再原速飞到落点）；② 落点比之前近；
+③ 空中仍然能转向、转速表仍然跟着油门空转。
+
+#### 2026-11-24 翻滚 — 半山腰停住并抖动的真因：回正判定把翻滚打断了
+
+**反馈**："载具还是翻到一半停在半山腰并且抖动，只不过比之前多翻一会儿了。"
+
+**根因：上一轮我为了修"断动力"把速度条件从回正判定里删掉了，结果从另一头翻车。**
+
+- v1 判定 = 底面朝下 **且** `speed < 1 m/s`：车壳回到轮子上但还在滑时永远不交还 → "断动力 + 翻车镜头一直挂着"；
+- v2 判定 = **只看底面朝下 3 tick**（上一轮）→ 但**底面窗口极宽**（m12 横滚 ±69.6°、俯仰 ±77.8°），
+  一个正在下坡翻滚的残骸**每一圈大部分时间都是底面朝下**，于是翻滚走到 3 tick 就被判"回正"、翻滚被打断 ——
+  **"翻到一半停在半山腰并且抖动"**（`ROLL_OVER` ↔ `NORMAL` 反复横跳）。
+
+**真正的修法：不动判定，改摩擦。**
+
+| 车壳状态 | 摩擦 | 下坡拉动 | 结果 |
+| --- | --- | --- | --- |
+| 侧面/顶面朝下（真的在滚） | 0.5 滚动 | 有 | 一路滚到山脚 |
+| **底面朝下（压在轮子上）** | **6 刮擦** | 无 | **0.3 s 内掉到 <1 m/s** → 判定放行 → 交还控制权 |
+
+1. 翻滚分支的摩擦选择从"坡度 ≥ 6° 就给滚动摩擦"改成 **`onWheels = (rollFace == FACE_BOTTOM)` 时一律用刮擦摩擦 6 m/s²** ——
+   趴在轮子上根本不在滚，整个侧面在刮地，本来就不该用滚动阻力；
+2. 回正判定恢复 `stillRolling = speed >= ROLL_TUMBLE_MIN_SPEED`（速度条件回来了）；
+3. 下坡拉动继续只在 `rollFace != FACE_BOTTOM` 时生效（上一轮的修正保留）。
+
+**为什么不会再横跳**：坡上侧躺 → 摩擦 0.5 + 下坡拉力，`speed` 保持 ≥ 1 → 判定拒绝 → 滚到山脚；一旦压在轮子上 →
+摩擦变 6 → 0.3 s 掉到 1 以下 → 3 tick 后交接一次 → 之后 `rollMode = NORMAL`，翻滚分支根本不跑，不会再翻回去。
+
+**探针**（`tools/RollSlopeProbe`，侧躺那条路未变）：8° → 15.8 s 到山脚 5.05 m/s；30° → 13.95；45° → 17.05；
+0~4° 仍然停下（`ROLL_SLOPE_STOP_DEG`）。
+
+**验证**：`./gradlew build` BUILD SUCCESSFUL。`new-physics.md` §3.5 整节重写（把错误 A / 错误 B / 配对表都写进去）。
+**待游戏内确认**：① 坡上侧翻会**一路滚到山脚**，中途不停、不抖；② 一旦压在轮子上，约 0.5 s 内恢复动力且镜头平滑退出；
+③ 平地侧翻仍会滚一小段后停住。
+
+#### 2026-11-26 腾空 — 速度衰减率改由底盘 `air resistance` 字段乘率控制
+
+**需求**："应用 air resistance 字段作为载具腾空时速度减少的乘率。"
+
+**发现**：`"air resistance"` 这个字段**每台车的数据里本来就有**（m12 = 1、m808 = 1、m274 = 0.1），
+但**没有任何代码读取它** —— 是一个写了却从未被用上的字段。所以这条需求 = 把它接上。
+
+**改动**：
+
+1. `PackManager`：解析 `air resistance`（`Math.max(0, finiteOr(o, "air resistance", 1.0))`），
+   作为 `BaseVehicleData.airResistance` 的新成员（插在 `breakingEfficiency` 之后）；
+2. `VehicleWheelEntity`：新字段 `airResistance`，在 `applyVehicleData` 里从底盘数据赋值；
+3. 腾空分支：
+
+```java
+this.speed = Math.max(0.0, this.speed
+        - this.brakingEfficiencyScaled(massScaled(NATURAL_DECEL)) * this.airResistance * DT);
+```
+
+即"地面松油门的自然减速率 × 空阻乘率"。语义：**1** = 与地面同速率、**2** = 两倍、**0.5** = 一半、**0** = 不衰减。
+
+**注意数据现状**：`m274` 的 `air resistance` 是 **0.1**，所以它腾空时几乎不掉速（0.25 m/s²）；
+m12/m808 是 1（= 上一轮的行为）。要更强就改各车 JSON 的这个值，不需要动代码。
+
+**文档**：`GUIDE.md` 的底盘字段表（示例 + 参数说明）与 `new-physics.md` §3 都补了该字段。
+**验证**：`./gradlew build` BUILD SUCCESSFUL。
+**待游戏内确认**：① m12 腾空掉速与上一版一致；② m274 腾空几乎不掉速；③ 改成 3 的车明显"刹车"式掉速。
+
+#### 2026-11-26 协议 — ARR 改为 MIT，默认载具包资源保留且禁止商用
+
+**需求**："将mod开源协议改为MIT，默认载具包资源保留且禁止商用，分析风险。"
+
+**为什么不是"整个项目 MIT"**：默认载具包（模型/贴图/音效/数据）是这个项目的护城河，又恰好是 Halo 同人内容；给它发 MIT 等于把唯一值钱的东西送出去。所以按**目录**切：载具包用命名空间 `default_vehicle`、模组自身用 `haloomnimotive`，jar 里天然分两个目录，边界一眼可查。
+
+**改动**：
+
+1. `LICENSE`：MIT 正文 + 顶部范围表（写明例外目录，`SPDX-License-Identifier: MIT`），末尾注明 MIT 不授予商标权；
+2. `LICENSE-ASSETS`（新建，**不是开源协议**）：默认载具包专用 —— 允许非商业使用、随模组或分支一起分发、进免费整合包（含平台自带广告/创作者分成），禁止售卖、付费墙、单独分发、发布改后的资源；私人改着玩可以，不得外发；
+3. `NOTICE`（新建）：MDK 模板 MIT（`TEMPLATE_LICENSE.txt` 必须保留）、GeckoLib / PlayerAnimator（都不打进 jar）、Halo IP 归属与非官方声明；
+4. `packs/default_vehicle/LICENSE.txt`（新建）：会随 `ensureBundledPacksOnDisk` 同步到 `config/haloomnimotive/packs/default_vehicle/`，改包的人第一眼就看见；
+5. `gradle.properties`：`mod_license=MIT (code); default_vehicle pack assets: All Rights Reserved, non-commercial`，展开进 `neoforge.mods.toml`；
+6. `build.gradle`：`jar` 任务把 `LICENSE` / `LICENSE-ASSETS` / `NOTICE` 打到 **jar 根** —— MIT 要求每个副本带版权与许可声明，只写 toml 字符串不够；
+7. `README.md` 加双协议表；`docs/overview.md`、`docs/README.md`、`docs/GUIDE.md` 的协议描述同步；
+8. 新增 `docs/license.md`：范围表、允许/禁止清单、风险清单 R1–R9。
+
+**验证**：`./gradlew build` 通过；jar 内 `LICENSE` 2530 B、`LICENSE-ASSETS` 3192 B、`NOTICE` 1702 B、`packs/default_vehicle/LICENSE.txt` 292 B 均在；`META-INF/neoforge.mods.toml` 的 `license=` 已是新字符串；jar 内无第三方类（`com/` 下只有 `com/cmhh`）。
+
+**风险摘要（详见 `docs/license.md`）**：R1 默认包是 Halo 同人内容（与协议无关，最大的法律风险）；R2 halovehicle 移植链的资源来源必须确认（唯一能让 MIT 部分失效的点）；R3 MIT 允许别人拿代码去卖，且已发出的授权不可撤回；R4 商用边界与整合包/平台分成的摩擦；R5 NC 执行力有限；R6 GitHub 徽章只会显示 MIT；R7 数据文件按资源归类；R8 上架 SPDX 选 MIT + 简介里贴双协议；R9 `AS IS` 免责保留。
+
+**追加（同日）— 整合包口径定为 A**：作者确认取"更保守"的 A 案。
+
+- **免费整合包一律允许**：平台自己放广告 / 给整合包作者分成都不算商用（钱不是从下载者手里收的）；
+- **付费 / 会员限定 / 捐赠解锁的整合包一律禁止**：哪怕模组本身在别处免费下载，把它装进"要付费才能拿到的东西"里就算商用。
+
+落地：`LICENSE-ASSETS` 第 1 条（"PROVIDED THE MODPACK ITSELF IS FREE OF CHARGE"）、第 2a 条（明确"即使模组别处免费"也算）、第 4 条（付费才可获取的整合包/服务器即商用）按此收紧措辞；`docs/license.md` 的允许/禁止表与 R4 记录了该决策、代价与被否决的 B 案（连付费整合包也放行）。
+
+**追加（同日）— R2 关闭**：作者确认默认包的 geo 模型 / 动画 / 贴图 / 音效 / 数据**全部自建**（含从 halovehicle 移植的部分，halovehicle 也是同一作者的作品）。所以不存在"给别人的东西发许可"的权利链瑕疵，MIT（代码）+ NC（资源）的授予成立。
+
+- `NOTICE` 新增 §5：把"全部由 CMHH 制作、无第三方资源"写进 jar，并附**维护规则** —— 以后只要引入任何非本人制作的资源，必须先在 `NOTICE` 里单独列出它自己的协议再发布；
+- `docs/license.md` 的 R2 改为"已确认，已关闭"，工作口径改为：默认包资源变更时同步核对 NOTICE §5；
+- 结论里只剩 **R1（Halo IP）** 这一条真正的外部风险 —— 自建不等于没有 IP 风险，"是谁做的"和"画的是谁的设计"是两件事。

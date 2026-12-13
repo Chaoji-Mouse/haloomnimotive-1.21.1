@@ -9,10 +9,12 @@
     "boost": 0.34,
     "spin up ratio": 0.08,
     "full boost ratio": 0.45,
-    "lag": 0.0
+    "lag": 0.0,
+    "dump lag": 0.35,
+    "coast": 1.0,
+    "shift drop": 0.6
   },
   "recipe": [
-    "minecraft:iron_block 1",
     "minecraft:redstone 6",
     "minecraft:iron_ingot 4",
     "minecraft:leather 2"

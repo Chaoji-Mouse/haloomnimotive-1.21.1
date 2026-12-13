@@ -3,21 +3,19 @@
   "tag": "heavy weapon",
   "model": "default_vehicle:geo/appearance/m808_cannon.json",
   "texture": "default_vehicle:textures/appearance/m808_cannon.png",
-  "crosshair": "default_vehicle:textures/hud/crosshair_m808.png",
-  "crosshair center dot": "default_vehicle:textures/hud/center_dot3.png",
+  "crosshair":{
+    "center dot":"default_vehicle:textures/hud/center_dot3.png",
+    "outer":{
+      "way":"horziontal",
+      "left":"default_vehicle:textures/hud/crosshair_m8081.png",
+      "right":"default_vehicle:textures/hud/crosshair_m8082.png"
+    }
+  },
   "animation": "default_vehicle:animations/m808_cannon.animation.json",
   "icon":"default_vehicle:textures/hud/m808_can.png",
   "mass": 100,
   "health": 20,
   "reliability": -0.2,
-  "armor":{
-    "front": 2,
-    "rear": 1,
-    "left": 2,
-    "right": 2,
-    "top": 2,
-    "bottom": 2
-  },
   "armor":{
     "front": 3,
     "rear": 3,
@@ -145,10 +143,13 @@
     "axial pitch":[0,0,0]
   },
   "recipe":[
-    "minecraft:iron_ingot 27",
-    "minecraft:slime_ball 6",
-    "minecraft:leather 1",
-    "minecraft:redstone 32"
+    "minecraft:iron_ingot 48",
+    "minecraft:iron_block 4",
+    "minecraft:slime_ball 8",
+    "minecraft:leather 4",
+    "minecraft:redstone 32",
+    "minecraft:glass 4",
+    "minecraft:copper_ingot 16"
   ],
   "attachments":{
     "light weapon":{
@@ -161,10 +162,10 @@
         "hide hand":true,
         "hide inventory":true,
         "zoom distance":1.5,
-        "anmiation info":{
+        "animation info":{
           "idle": "idle",
           "fire"  : "mg_fire"
-        }
+        },
         "view":{
           "screen cover":{
           "default texture":["default_vehicle:textures/hud/m808_screen.png","default_vehicle:textures/hud/tv_screen.png"],

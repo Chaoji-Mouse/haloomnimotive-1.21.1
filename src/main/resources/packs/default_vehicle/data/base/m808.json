@@ -11,9 +11,16 @@
   "dual-flow transmission": true,
   "tank size": 2000,
   "engine efficiency":1,
+  "air resistance":1,
   "breaking efficiency":50,
   "visual wheel radius": 0.45,
   "track locators": [[-3, 0, 4], [3, 0, 4], [-3, 0, -4], [3, 0, -4]],
+  "roll":{
+    "locators": [[-3, 0, 4], [3, 0, 4], [-3, 0, -4], [3, 0, -4]],
+    "height": 2.5,
+    "mass center":[0,1.0,-1],
+    "center":[0,1.0,-1]
+  },
   "storage":"medium",
   "armor":{
     "front": 16,
@@ -134,15 +141,23 @@
     "hanger"
   ],
   "recipe":[
-    "minecraft:iron_block 3",
-    "minecraft:leather 4",
-    "minecraft:redstone 18"
+    "minecraft:iron_block 8",
+    "minecraft:leather 16",
+    "minecraft:redstone 64",
+    "minecraft:glass 4",
+    "minecraft:copper_ingot 64",
+    "minecraft:slime_ball 16",
+    "minecraft:iron_ingot 32"
   ],
   "passenger":[
     {
       "position":[0.5, 1.0, -0.25],
       "is driver":true,
       "advanced first-person":true,
+      "vision":{
+        "default":"TP",
+        "smooth time":0.5
+      },
       "advanced first-person offset":{
         "position":[0.5, 3.0, -0.25]
       },
@@ -151,11 +166,22 @@
         "anchor":[0, 2, 0],
         "distance":6
       },
-      "turret index":0
+      "turret index":0,
+      "animation":{
+        "file":"default_vehicle:animations/player.animation.json",
+        "get in face":"right",
+        "get out face":"left",
+        "get in":"get_in",
+        "get out":"get_out"
+      }
     },
     {
       "position":[-0.7, 1.5, 1],
       "advanced third-person":true,
+      "vision":{
+        "default":"TP",
+        "smooth time":0.5
+      },
       "advanced third-person offset":{
         "anchor":[-0.7, 3, 1],
         "distance":1
@@ -163,51 +189,102 @@
       "prerequisites":[
         "extra seats"
       ],
-      "turret index":1
+      "turret index":1,
+      "animation":{
+        "file":"default_vehicle:animations/player.animation.json",
+        "get in face":"left",
+        "get out face":"right",
+        "get in":"get_in",
+        "get out":"get_out"
+      }
     },
     {
       "position":[-2, 1.5, 1.5],
       "advanced third-person":true,
+      "vision":{
+        "default":"TP",
+        "smooth time":0.5
+      },
       "advanced third-person offset":{
         "anchor":[-2, 3, 1.5],
         "distance":1
       },
       "prerequisites":[
         "extra armor"
-      ]
+      ],
+      "animation":{
+        "file":"default_vehicle:animations/player.animation.json",
+        "get in face":"right",
+        "get out face":"left",
+        "get in":"get_in",
+        "get out":"get_out"
+      }
     },
     {
       "position":[2, 1.5, 1.5],
       "advanced third-person":true,
+      "vision":{
+        "default":"TP",
+        "smooth time":0.5
+      },
       "advanced third-person offset":{
         "anchor":[2, 3, 1.5],
         "distance":1
       },
       "prerequisites":[
         "extra armor"
-      ]
+      ],
+      "animation":{
+        "file":"default_vehicle:animations/player.animation.json",
+        "get in face":"left",
+        "get out face":"right",
+        "get in":"get_in",
+        "get out":"get_out"
+      }
     },
     {
       "position":[-2, 1.5, -2.5],
       "advanced third-person":true,
+      "vision":{
+        "default":"TP",
+        "smooth time":0.5
+      },
       "advanced third-person offset":{
         "anchor":[-2, 3, -2.5],
         "distance":1
       },
       "prerequisites":[
         "extra armor"
-      ]
+      ],
+      "animation":{
+        "file":"default_vehicle:animations/player.animation.json",
+        "get in face":"right",
+        "get out face":"left",
+        "get in":"get_in",
+        "get out":"get_out"
+      }
     },
     {
       "position":[2, 1.5, -2.5],
       "advanced third-person":true,
+      "vision":{
+        "default":"TP",
+        "smooth time":0.5
+      },
       "advanced third-person offset":{
         "anchor":[2, 3, -2.5],
         "distance":1
       },
       "prerequisites":[
         "extra armor"
-      ]
+      ],
+      "animation":{
+        "file":"default_vehicle:animations/player.animation.json",
+        "get in face":"left",
+        "get out face":"right",
+        "get in":"get_in",
+        "get out":"get_out"
+      }
     }
   ],
   "light_bloom":[

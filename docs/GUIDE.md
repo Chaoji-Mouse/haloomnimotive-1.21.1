@@ -110,7 +110,7 @@
 1. **设计台**：手持蓝图右键 `design_desk`（没蓝图会提示“需要蓝图”）。GUI 里选底盘 → 逐个配件标签选配件 → 点“生成设计”把 `{vehicle, parts}` 写进蓝图。
 2. **车床**：手持**已写蓝图**右键 `lathe`（车床只认已写蓝图）。页签列出底盘 / 各配件 / 车钥匙的配方；材料统计玩家背包 + 车床相邻存储方块。全部满足后出现“确认载具”页，点击 → 服务端扣材料（含钥匙配方 1 红石中继器 + 1 铁锭）并**直接给玩家一把绑定该设计的车钥匙**（不再需要空白钥匙）→ 关闭 GUI。
 3. **召唤**：手持已绑钥匙右键地面 → 生成一辆按 `{vehicle, parts}` 配置的 `vehicle_wheel`（钥匙清空）。
-4. **驾驶**：右键上车（首位是司机）；W 加速/S 刹车倒车/A/D 转向；**按住空格手刹**（切断动力、引擎怠速、后轮抱死强制打滑）；第三人称看车、第一人称 advanced 视野；X 换座；长按 J 3 秒下车。
+4. **驾驶**：右键上车（首位是司机）；W 加速/S 刹车倒车/A/D 转向；**按住空格手刹**（切断动力、引擎怠速、后轮抱死强制打滑）；**按住 Shift 定速辅助**（不碰 W/S 时把油门踩到"刚好维持当前车速"的位置并停住；速度数字两侧显示 `-`）；第三人称看车、第一人称 advanced 视野；X 换座；长按 J 3 秒下车。
 5. **收车**：用空白钥匙右键车 → 记下车+parts 并消失（钥匙变已绑）。
 
 ---
@@ -140,6 +140,8 @@
   "tank size": 1000,
   "engine efficiency": 1,   // 传动效率：只乘在轮上力上（不封顶极速）
   "breaking efficiency": 1, // 制动效率（可选）：乘在自然滑行减速与刹车上（含手刹/倒车刹停）
+  "air resistance": 1,      // 空气阻力乘率（可选，默认 1，≥0）：乘在"腾空时速度衰减率"上（1=与地面松油门同速率，2=两倍，0.5=一半）
+  "roll": { "angle per g": 6, "locators": [[-1.345,0,2.315],[1.345,0,2.315],[-1.345,0,-2.315],[1.345,0,-2.315]], "height": 2, "mass center": [0,1,0], "center": [0,1,0] }, // 可选：G 力倾斜比例 + 翻滚盒子（4 个定位点 + height = 长方体，见 m12datasample.md）
   "attachments": { ... },   // 配件标签目录（见下）
   "default appearance": ["base","decal"],  // 默认显示的骨
   "recipe": ["minecraft:iron_block 3", ...],   // 底盘制作材料
@@ -172,7 +174,7 @@
   "acceleration phase": [ {"speed":0,"acceleration":7.5} ],       // 引擎：**无变速箱时的回退曲线**
   "fuel": "gasoline", "max fuel consumption": 0.017,              // 引擎燃料
   "gearbox": { "gears":[...], "final drive":6.19, "reverse ratio":-4.8, "shift time":4 }, // 变速箱
-  "turbo": { "boost":0.45, "spin up ratio":0.42, "full boost ratio":0.75, "lag":0.4 }, // 强制进气（起压/满压是红线比例；lag 0 = 无迟滞，即机械增压）
+  "turbo": { "boost":0.45, "spin up ratio":0.42, "full boost ratio":0.75, "lag":0.4, "dump lag":0.12, "coast":1.6, "shift drop":0.45 }, // 强制进气（起压/满压是红线比例；lag = 建压、dump lag = 松油门/断扭泄压；lag 0 = 无迟滞，即机械增压）
   "turning radius multiplier": 1.0, "high-speed steering lock": {...}, // 悬挂
   "electronic stability": [...],  // 电子设备：甩尾稳定性曲线
   "weapon": [...], "view": {...}, "muzzle": {...}, "crosshair": "...", // 炮塔
@@ -198,7 +200,8 @@
   "advanced first-person": true,           // 可选：第一人称绑到车体（旧名 "use advanced first-person" 仍兼容）
   "advanced first-person offset": { "position": [0.3,2.0,0.3], "bone": "base" },
   "advanced third-person": true,           // 可选：第三人称背面用追尾相机
-  "advanced third-person offset": { "anchor": [0,2,0], "distance": 4, "bone": "base" }
+  "advanced third-person offset": { "anchor": [0,2,0], "distance": 4, "bone": "base" },
+  "vision": { "default": "TP", "smooth time": 0.5 }   // 可选：上车自动切视角（"TP"/"FP"），平滑秒数；下车恢复原视角
 }
 ```
 
@@ -328,10 +331,12 @@
 | --- | --- | --- |
 | `J`（长按 3s） | 下车 | 司机与乘客 |
 | `X` | 换到下一空闲座位 | 司机与乘客 |
+| `Shift`（潜行键，按住） | **油门保持（定速辅助）**：不碰 W/S 时把油门踩到刚好维持当前车速的位置然后**冻结**——上坡掉速、下坡加速都不再自动补回去；速度读数两侧显示 `-`（`-45-`），按住就显示（详见 [new-physics.md](new-physics.md) §12） | 司机 |
 
-- **HUD**：只有司机看到（右下仪表：速度表 `hud/0..56.png`、血条 `hp0..28`、侧向 G `g-6..6`、档位 r/d/n）。帧图在 `textures/hud/`。
+- **HUD**：只有司机看到（右下仪表：**静态表盘 + 旋转指针 + 字体**——`hud/speed_dial.png` + `hud/speed_pointer.png`（转速）、`hud/tb_dial.png` + `hud/tb_pointer.png`（增压，仅强制进气）、中央车速 + `kmh`、字体挡位 R/N/D/数字；**挡位数字前的 `↑`/`↓` 是换挡临近标记**（升挡前 5% 显示 `↑`、降挡后 5% 显示 `↓`）；按住 Shift 时车速两侧显示 `-`（`-45-`）；按转速变红并有换挡前红白闪烁）。血条与侧向 G 指示已移除。详见 [powertrain.md](powertrain.md) §6.1。
 - **镜头**：司机速度 >15km/h 后相机沿速度方向跟随（可鼠标自由视角，1s 无操作回中）；受击镜头 kick；第一人称随车 pitch/roll 倾斜；第三人称 advanced 追尾相机（Mixin）。
-- **FOV**：速度到极速 +30°。
+  - **翻车时（探测面不再是底面）与腾空时**：视角倾斜**取消**，第三人称**旋转中心回到载具原点、相机拉远 +2 格**；这些按 **1.0 s** 的缓动**平滑过渡**，落地/回正后再平滑过渡回来（`cameraRolledBlend`，见 `VehicleWheelEntity.getCameraPitch/Roll`、`thirdPersonCameraAnchor/Distance`、`SeatCameraAnchor`）。腾空用的是车壳自己的 `airborne`（所有探测点下方都没地面），所以压路沿/过坑那一两 tick 不会抖。另外**屏幕四周会淡入 `hud/bolderdark_screen.png`**（拉伸铺满、alpha 跟同一根缓动走，和开镜的屏幕盖板同样处理），回正/落地后平滑淡出。
+- **FOV / 速度效果**：速度从 0 到极速时 FOV +30°，同时 hud/speed_g_screen.png 暗角按**同一条比率**淡入（静止为 0、极速为 1），减速时一起退掉；只有司机、且不在稳定器炮塔视野里才画。
 
 ---
 
@@ -349,11 +354,14 @@
 
 改 `m12.json`/配件 JSON 的数值，无需改 Java：
 
-- **动力/极速**：引擎 `engine` 扭矩曲线（`idle rpm`/`redline`/`torque`）、变速箱 `gearbox`（`gears`/`final drive`/`reverse ratio`/`shift time`）、涡轮 `turbo`（`boost`/起压/满压/`lag`）、轮胎 `wheel radius`。**换挡转速不用填**（由引擎功率峰值自动推导）。详见 [powertrain.md](powertrain.md)。
+- **动力/极速**：引擎 `engine` 扭矩曲线（`idle rpm`/`redline`/`torque`）、变速箱 `gearbox`（`gears`/`final drive`/`reverse ratio`/`shift time`）、涡轮 `turbo`（`boost`/起压/满压/`lag`/`dump lag`/`coast`/`shift drop`）、轮胎 `wheel radius`。**换挡转速不用填**（由引擎功率峰值自动推导）。详见 [powertrain.md](powertrain.md)。
 - **抓地/爬坡**：轮胎 `maximum lateral g`（抓地上限 + 滚阻）、`overcoming heights`（台阶）；坡度极限还受 `engine efficiency`、齿比与质量（动力上限）影响。
+- **起步打滑**：不再有单独的旋钮——**轮胎 `maximum lateral g` 就是上限**（系数 1.0），而起步推力取**扭矩峰值**。所以"动力太大"是数据自己算出来的：峰值扭矩 × 1 挡 ÷ (半径 × 质量) 超过 `maximum lateral g × 9.81` 就会起步空转。想让它不空转就换抓地更高的胎，或降低 `engine efficiency`（[grade.md](grade.md) §6.2 有全部出货组合的表）。
+- **定速辅助（Shift）**：**没有可调常量**了——它只在接管那一 tick 解一次"维持当前车速的踏板"，之后冻结（公式见 [new-physics.md](new-physics.md) §12.2）。想要更"顶"或更"轻"，改的是 `NATURAL_DECEL`（拖阻）或轮胎/引擎数据。
 - **转向**：底盘 `turning radius`、悬挂 `turning radius multiplier`、`high-speed steering lock`。
 - **传动效率**：底盘 `engine efficiency`（只影响加速，不封顶极速）。
 - **制动效率**：底盘 `breaking efficiency`（可选，默认 1；乘在自然滑行减速与刹车，含手刹与倒车刹停）。
+- **空气阻力**：底盘 `air resistance`（可选，默认 1，≥0；乘在**腾空时速度衰减率**上——1 与地面松油门同一速率、2 两倍、0.5 一半、0 不衰减）。
 - **质量**：底盘 `mass` + 各配件 `mass`（轮胎按 `number` 计 4 个）。
 
 极限手感常量在 `VehicleWheelEntity` 顶部（换挡推力削减 `SHIFT_TORQUE_SCALE`、腾空空转 `AIRBORNE_SPINUP_SECONDS`、刹车/滑行常量等）。
@@ -389,6 +397,7 @@
 | [roadmap.md](roadmap.md) | S 阶段进度、待办、待决策 | 规划 |
 | [devlog.md](devlog.md) | 按日期记录的开发日志（含大量“为什么这么改”） | 回溯某改动 |
 | [dev-guide.md](dev-guide.md) | 环境搭建、构建运行、网络/代理排错 | 环境出问题时 |
+| [license.md](license.md) | 协议：MIT 代码 + 默认包资源禁商用的范围与风险 | 发布 / 被问商用 |
 
 > 考古建议：对“某个奇怪设计”，先 `git log`/查 [devlog.md](devlog.md) 里对应日期条目，往往记录了踩过的坑与用户反馈。
 

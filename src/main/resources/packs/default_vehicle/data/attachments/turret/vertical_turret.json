@@ -36,7 +36,7 @@
     "idle": "idle"
   },
   "recipe":[
-    "minecraft:iron_ingot 27",
+    "minecraft:iron_ingot 24",
     "minecraft:slime_ball 6",
     "minecraft:leather 1",
     "minecraft:redstone 32"

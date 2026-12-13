@@ -117,7 +117,7 @@ com.cmhh.haloomnimotive
   - 轮胎：`maximum lateral g`（抓地极限）、`overcoming heights`（爬坡）、`wheel radius`（滚动半径 → 参与齿比）
   - 引擎：`engine`（`idle rpm`/`redline`/`torque` 扭矩曲线）+ `fuel`/`max fuel consumption`；`acceleration phase` 为**无变速箱时的回退曲线**
   - 变速箱：`gearbox`（`gears`/`final drive`/`reverse ratio`/`shift time`）
-  - 强制进气：`turbo`（`boost`/`spin up ratio`/`full boost ratio`/`lag`；两个比例都相对红线，`lag` 0 = 无迟滞即机械增压）
+  - 强制进气：`turbo`（`boost`/`spin up ratio`/`full boost ratio`/`lag`/`dump lag`/`coast`/`shift drop`；两个比例都相对红线，`lag` 0 = 无迟滞即机械增压）
   - 悬挂：`turning radius multiplier`/`high-speed steering lock`
   - 电子设备：`electronic stability`；炮塔底座：模型 + `attachments` 子槽 + 可选 `yawspeed` 等；武器（子槽）：`weapon`/`view`/`muzzle`/`crosshair`/可选 `yawspeed` 等（三层逐字段以最深一层为准）
 

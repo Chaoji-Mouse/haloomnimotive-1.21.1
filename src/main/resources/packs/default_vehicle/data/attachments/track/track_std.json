@@ -19,6 +19,6 @@
   "recipe": [
     "minecraft:iron_block 4",
     "minecraft:iron_ingot 8",
-    "minecraft:leather 4"
+    "minecraft:leather 8"
   ]
 }

@@ -34,6 +34,11 @@ public record BaseVehicleData(
         // coast-down and braking forces. Deliberately separate from `engineEfficiency` above, which
         // only scales the DRIVE force - a chassis can be strong on the throttle yet slow to stop.
         double breakingEfficiency,
+        // Chassis `air resistance` (>= 0, default 1): MULTIPLIES the coast-down rate the vehicle loses speed
+        // at while it is AIRBORNE (see VehicleWheelEntity.runPhysicsAndMove). 1 = the same natural deceleration
+        // the tyres would have given on the ground, 2 = twice as fast, 0.5 = half. Long-standing field in the
+        // vehicle data that nothing read until 2026-11-26.
+        double airResistance,
         // Chassis "armor": the BARE HULL's protection PER FACE, in AV (1 AV = 50 mm, see ArmorSet).
         // Scales the damage of hits on the matching face of the hull OBB; equipped parts carry their own
         // `armor`. All-zero / absent = no protection, which is what a chassis that authors nothing gets.
@@ -60,6 +65,10 @@ public record BaseVehicleData(
         // every new chassis inherit m12's axle spacing for terrain tilt, wheel smoke and steering geometry.
         // `wheelbase` is front-to-rear axle distance (blocks); `track` is left-to-right; `wheelLocators`
         // are vehicle-local (x, y, z) points, ordered front-left, front-right, rear-left, rear-right.
+        //
+        // They come from `roll.locators` now (docs/m12datasample.md): the four points where the vehicle
+        // touches the ground are ALSO the base quad of the rollover box, so the two can never drift apart.
+        // The old top-level `wheel locators` key is no longer read.
         double wheelbase,
         double track,
         List<Vec3> wheelLocators,
@@ -92,10 +101,55 @@ public record BaseVehicleData(
         // OUT of it. True = invert the G-force visual roll (terrain roll is untouched; it still follows
         // the ground). The rider camera/seats and OBBs follow the same visualRoll, so the whole body
         // leans the opposite way.
-        boolean motorcycleCenterOfGravity) {
+        boolean motorcycleCenterOfGravity,
+        // `spring force rate`: DIVIDES the G-force body lean (2 = half the lean of 1). The G lean is a purely
+        // visual spring, so this is the "how stiff is the body held" knob: a bike with a stiff suspension barely
+        // leans, a soft one leans a lot. Clamped to >= 0.05 by the parser.
+        double springForceRate,
+        // `roll.angle per g`: degrees of BODY LEAN per g of acceleration, i.e. how much the hull rolls into
+        // a corner (lateral g) and squats/dives under throttle/brake (longitudinal g). This is a VISUAL
+        // parameter - it shapes `visualRoll`/`visualPitch`, which the camera, the seats and the OBBs follow,
+        // but it feeds no grip or grade force. The reference is REF_MASS (3000 kg); a heavier chassis leans
+        // proportionally less (`angle per g x REF_MASS / mass`, see VehicleWheelEntity.tiltDegPerG). Default
+        // 6.0 = the value every chassis had hardcoded before this field existed.
+        double rollAnglePerG,
+        // `roll.height`: how far the ROLLOVER BOX stands above its base quad (blocks). The quad is the
+        // four `wheelLocators`, so the box is "the contact patch raised by this much" and its eight
+        // corners are the tumble probes (see VehicleWheelEntity's rollover block). The width and length
+        // are read off the locators - there are no separate size numbers any more.
+        double rollHeight,
+        // `roll.mass center`: the centre of mass (`[x, y, z]` blocks, same frame as the locators). The
+        // world-vertical line through it is what picks the box's DETECTION FACE: whichever face it leaves
+        // through is the face lying on the ground. While that is the base quad the hull is upright; any
+        // other face means the hull is on its side/roof, i.e. rolled over.
+        Vec3 rollMassCenter,
+        // `roll.center`: the point the hull TURNS ABOUT when it tips over (`[x, y, z]` blocks, same frame
+        // as `mass center`). The drawing is moved by `center - R*center`, so this point stays put while
+        // everything else swings around it; the eight vertices are then dropped onto the terrain and the
+        // lowest one sets how far the hull is lifted. `[0, 1, 0]` = the box centre.
+        Vec3 rollCenter) {
 
     // The fallback scale, matching the m12-tuned VehicleWheelEntity.MODEL_SCALE (5 blocks / 68 units).
     public static final double DEFAULT_MODEL_SCALE = 5.0 / 68.0;
+
+    // The historical hardcoded body lean: 6 degrees per g at REF_MASS. A chassis that authors no `roll`
+    // block keeps exactly this, so old packs are unaffected.
+    public static final double DEFAULT_ROLL_ANGLE_PER_G = 6.0;
+    public static final double DEFAULT_SPRING_FORCE_RATE = 1.0;
+
+    // The rollover box a chassis gets when it writes no `roll` geometry: the m12's own hull - a 2-block
+    // tall prism on the default locator quad. Its balance angles follow from the quad and the centre of
+    // mass (atan(half quad extent / cg height)), which is why there is no "max angle" in the data.
+    public static final double DEFAULT_ROLL_HEIGHT = 2.0;
+    public static final Vec3 DEFAULT_ROLL_MASS_CENTER = new Vec3(0.0, 1.0, 0.0);
+    // `roll.center` - kept for data compatibility. The rollover rotates about the CONTACT EDGE (the hull
+    // is pinned to whatever corner it is standing on), so this point has no separate visible effect; see
+    // the note in VehicleWheelEntity's rollover block.
+    public static final Vec3 DEFAULT_ROLL_CENTER = new Vec3(0.0, 1.0, 0.0);
+
+    // Sanity bound for the authored box. A zero-height box has no faces at all, so it is clamped to
+    // something a hull can actually have.
+    public static final double MIN_ROLL_EXTENT = 0.25;
 
     // m12 defaults (18.32 model units half-track, -30.2/+32.8 axle pivots, 5/68 scale). Old packs that
     // author no geometry keep exactly the previous behaviour.

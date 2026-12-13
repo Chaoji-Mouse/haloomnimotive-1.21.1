@@ -43,6 +43,11 @@ public record PartAppearance(
         @Nullable ResourceLocation model,
         @Nullable ResourceLocation texture,
         @Nullable ResourceLocation animation,
+        // The part's optional `animation info` block: which clips stand for idle/fire/reload and which
+        // aim axes this model follows. Never null - a part that authors no block gets
+        // AnimationInfo.EMPTY (the historical hardcoded behaviour: clips "idle"/"fire"/"reload", both
+        // axes granted). See AnimationInfo and docs/attachmentsdatasample.md.
+        AnimationInfo animationInfo,
         // Optional design-desk icon: shown on this part's card and, when selected, in the desk's
         // top-right "selected modifications" strip. 118x66 transparent images work best for cards;
         // the strip scales whatever it gets to 18px high. Null = no icon.
@@ -97,6 +102,9 @@ public record PartAppearance(
         // in both POVs. Null = fall back to the mod's own generic dot (see HaloOmniMotiveClient), so a part
         // that does not care keeps the old look. Drawn verbatim at its own size.
         @Nullable ResourceLocation crosshairCenterDot,
+        // The reticle as a SPREADING ring around the screen centre (`crosshair` authored as an object). Null when
+        // the part uses the legacy single-texture form or has no reticle at all.
+        CrosshairDef crosshairDef,
         @Nullable TurretTraverse traverse,
         // MUTUAL pairing rule (see PartRequirement): `requirement` is the counterpart this part needs
         // in another slot, `condition` is what this part offers to such a requirement. A part with

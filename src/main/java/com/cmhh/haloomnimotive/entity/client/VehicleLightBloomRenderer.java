@@ -225,7 +225,12 @@ public final class VehicleLightBloomRenderer {
     // Whether the entry's condition currently holds. The states are OR-ed (the m12 headlight entry lists all
     // of them, which would be impossible as an AND); the caller handles a null condition as "always".
     private static boolean matches(VehicleWheelEntity vehicle, LightBloomDef.Condition condition) {
-        if (condition.driving() && vehicle.hasDriver() && vehicle.isEngineRunning()) {
+        // No key, no light: every lamp (head, tail, brake, reverse, indicator) is dead until the vehicle is
+        // ignited - that is the whole point of the ignition being a state rather than "someone is sitting in it".
+        if (!vehicle.isEngineRunning()) {
+            return false;
+        }
+        if (condition.driving()) {
             return true;
         }
         if (condition.braking() && vehicle.isBraking()) {

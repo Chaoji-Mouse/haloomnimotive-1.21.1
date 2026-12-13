@@ -54,6 +54,27 @@ public record EngineCurve(double idleRpm, double redline, List<TorqueNode> torqu
         return Math.min(bestRpm, this.redline);
     }
 
+    // Engine speed of PEAK TORQUE: the highest point of the curve itself, which is where a clutch-slip launch
+    // holds the crank (see Powertrain.launchRpm). Unlike powerPeakRpm this maximises the torque alone - during
+    // a launch the engine is not climbing the rev range, it is being held at one speed while the wheels catch
+    // up, so the rpm that produces the most force at the contact patch is the one that matters. Sampled on the
+    // same 25 rpm grid, and clamped to the rev range.
+    public double torquePeakRpm() {
+        if (this.torque.isEmpty()) {
+            return this.idleRpm;
+        }
+        double bestRpm = this.torque.get(0).rpm();
+        double bestTorque = Double.NEGATIVE_INFINITY;
+        for (double rpm = this.idleRpm; rpm <= this.redline; rpm += 25.0) {
+            double torque = this.torqueAt(rpm);
+            if (torque > bestTorque) {
+                bestTorque = torque;
+                bestRpm = rpm;
+            }
+        }
+        return Math.max(this.idleRpm, Math.min(bestRpm, this.redline));
+    }
+
     // Null when the curve is usable, otherwise why it is not. Bad data is rejected at parse time so a
     // typo falls back to the legacy acceleration-phase path instead of producing nonsense physics.
     @Nullable

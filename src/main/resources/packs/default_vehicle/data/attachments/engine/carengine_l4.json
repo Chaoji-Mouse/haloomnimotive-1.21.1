@@ -12,29 +12,29 @@
   },
   "acceleration phase": [
     {
-      "speed": 0,
+      "speed": 0.0,
       "acceleration": 3.6
     },
     {
-      "speed": 40,
+      "speed": 27.8,
       "acceleration": 3.6
     },
     {
-      "speed": 80,
+      "speed": 55.6,
       "acceleration": 1.8
     },
     {
-      "speed": 120,
+      "speed": 83.4,
       "acceleration": 1.1
     },
     {
-      "speed": 160,
+      "speed": 111.2,
       "acceleration": 0
     }
   ],
   "engine": {
     "idle rpm": 800,
-    "redline": 5800,
+    "redline": 4096,
     "torque": [
       {
         "rpm": 1000,
@@ -45,8 +45,8 @@
         "torque": 210
       },
       {
-        "rpm": 5800,
-        "torque": 165
+        "rpm": 4096,
+        "torque": 196.9
       }
     ]
   },
@@ -55,6 +55,7 @@
   "recipe": [
     "minecraft:iron_block 1",
     "minecraft:iron_ingot 4",
-    "minecraft:flint_and_steel 1"
+    "minecraft:flint_and_steel 1",
+    "minecraft:redstone 4"
   ]
 }

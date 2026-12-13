@@ -9,12 +9,13 @@
     "boost": 0.52,
     "spin up ratio": 0.28,
     "full boost ratio": 0.62,
-    "lag": 0.22
+    "lag": 0.22,
+    "dump lag": 0.07,
+    "coast": 1.2,
+    "shift drop": 0.5
   },
   "recipe": [
-    "minecraft:iron_ingot 6",
-    "minecraft:redstone 10",
-    "minecraft:hopper 2",
-    "minecraft:gold_ingot 2"
+    "minecraft:redstone 12",
+    "minecraft:iron_ingot 16"
   ]
 }

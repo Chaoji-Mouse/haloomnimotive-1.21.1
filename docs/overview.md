@@ -16,7 +16,7 @@
 | 模组名（显示名） | Halo OmniMotive |
 | Mod ID | `haloomnimotive` |
 | 作者 | CMHH |
-| 协议 | All Rights Reserved（保留所有权利） |
+| 协议 | MIT（本体代码）；默认载具包资源保留所有权利、禁止商用（`LICENSE-ASSETS`） |
 | Minecraft 版本 | 1.21.1 |
 | NeoForge 版本 | 21.1.248 |
 | Java 版本 | 21 |
@@ -36,10 +36,10 @@
 - **车灯屏幕辉光（light_bloom）已完成**：底盘 JSON 可声明若干灯组（骨骼、纹理、大小、颜色、朝向、角度/距离衰减、驾驶/刹车/倒车/转向条件），在每个灯骨位置以**屏幕空间 additive 贴图**绘制，像火箭/榴弹的 `flash_texture` 一样不经过世界光照与雾；大小随距离与灯朝向夹角从 0 到最大渐变，车头灯/尾灯只在对应一侧可见，墙壁会遮挡。见 [m12datasample.md](m12datasample.md) 的 `light_bloom` 段。
 - **动力总成已完成**：引擎**扭矩曲线**（转速 → N·m）× **变速箱齿比**（独立配件，自动换挡、换挡转速由引擎功率峰值推导）× **涡轮增压器**（独立配件，带迟滞/起压/掉压）三者自由组合；轮胎半径参与齿比（换轮胎会改变极速）；倒挡走真实齿比；**腾空时给油会空转**（转速脱离车轮由油门控制）。完整原理与公式见 **[powertrain.md](powertrain.md)**。
 - **炮塔/武器系统已完成**：数据驱动的炮塔回转（速度 + 角度限制）、炮手相机与投影准心、弹药消耗、弹匣/装填、单发与全自动、命中爆炸（可破坏地形）。见 [attachmentsdatasample.md](attachmentsdatasample.md) 的 `m41hmg` 段。
-- **引擎音效系统已完成**：引擎配件 JSON 的 `sound` 对象给出 `file`（包内 `assets/<ns>/sounds/<目录>/`）、`volume` 总增益，以及 `idle` + `1`…`N` + `redline` 的循环层（层位**以怠速为 0、红线为 1**，不写就自动等分，加/减一个编号文件即自动重铺）；另有可选的 `start.ogg`（上车点火）与 `shift.ogg`（换挡）。系统按转速把循环层交叉淡入淡出，并叠加载荷、怠速抖动与距离淡出；**引擎只在驾驶位有玩家时运转**（无人即停）。**纯数据驱动、零注册**（重写 `SoundInstance.resolve()` 绕过 `sounds.json`，音频不需要复制到模组命名空间），汽油/柴油 V8 与 V12 已接入。见 [engine-sound.md](engine-sound.md)。
+- **引擎音效系统已完成**：引擎配件 JSON 的 `sound` 对象给出 `file`（包内 `assets/<ns>/sounds/<目录>/`）、`volume` 总增益，以及 `idle` + `1`…`N` + `redline` 的循环层（层位**以怠速为 0、红线为 1**，不写就自动等分，加/减一个编号文件即自动重铺）；另有可选的 `start.ogg`（打火）与 `shift.ogg`（换挡）。系统按转速把循环层交叉淡入淡出，并叠加载荷、怠速抖动与距离淡出；**引擎只在打火状态（`isIgnitionOn()`）运转**——车默认熄火，坐上驾驶座按 `startup time` 自动打火，无人自动熄火，驾驶员换座不熄火（见 [powertrain.md](powertrain.md) §1.2）。**纯数据驱动、零注册**（重写 `SoundInstance.resolve()` 绕过 `sounds.json`，音频不需要复制到模组命名空间），汽油/柴油 V8 与 V12 已接入。见 [engine-sound.md](engine-sound.md)。
 - **两个方块 GUI 已完成**：设计台（选底盘/配件、生成页悬停显示重量/极速/0-100/可靠性/生命值/爬坡、生成蓝图；页签横向、卡片纵向平滑滚动）与车床（手持已写蓝图 + 背包/相邻存储材料，按配件页签显示材料，确认后直接产出车钥匙；页签与材料卡横向平滑滚动）。
 - **车钥匙与蓝图物品已完成**：蓝图记录配置；车床按材料（含 1 红石中继器 + 1 铁锭的钥匙配方）直接产出绑定数据的车钥匙，不再需要空白钥匙；右键放出/收回载具。
-- **驾驶 HUD**：速度表盘（有动力总成时复用同一套贴图作**转速表**，表针平滑扫过）、生命值、侧向 G、挡位（R/N 用贴图、前进挡用文字数字）、炮手准心与开火热度着色。
+- **驾驶 HUD**：**静态表盘 + 旋转指针 + 字体**——速度/转速表盘 `hud/speed_dial.png` + 指针 `hud/speed_pointer.png`，增压表盘 `hud/tb_dial.png` + 指针 `hud/tb_pointer.png`（仅强制进气）；中央车速 + `kmh`、字体挡位（R/N/D/数字），文字按转速变红并在换挡前红白闪烁；炮手准心与开火热度着色。血条与侧向 G 指示已移除（详见 [powertrain.md](powertrain.md) §6.1）。
 - **物品**：`carkey`、`blue_print`、`primer`（底火）、`large_caliber_bullet`、`ap_bullet_core`（穿甲弹芯）、`ap_bullet`（穿甲弹）、`fuse`（引信）、`rocket`（火箭弹）。
 - **待办**：正式模型 / 纹理替换（含 HUD 与物品占位图）、m12 的 `engine efficiency` 调值与极速平衡复核、`docs/new-physics.md` 之外的旧文档同步。
 
@@ -63,7 +63,9 @@ haloomnimotive-1.21.1/
 ├── gradle.properties                  # 模组元数据（modid / 名称 / 协议 / 组 ID / GeckoLib 版本）
 ├── build.gradle                       # 构建配置（ModDevGradle、GeckoLib 仓库与依赖、运行配置、模板展开）
 ├── settings.gradle
-├── LICENSE                            # ARR 协议
+├── LICENSE                            # MIT（本体代码 + 模组自有资源）
+├── LICENSE-ASSETS                     # 默认载具包资源：保留所有权利、禁止商用
+├── NOTICE                             # 第三方声明（MDK 模板 / 依赖 / Halo IP）
 ├── src/main/
 │   ├── java/com/cmhh/haloomnimotive/
 │   │   ├── HaloOmniMotive.java        # 主类（@Mod，物品 / 方块 / 方块实体 / 实体 / 菜单 / 创造标签 / 伤害类型注册）

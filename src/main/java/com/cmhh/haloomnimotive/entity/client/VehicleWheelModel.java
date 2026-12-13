@@ -54,11 +54,17 @@ public class VehicleWheelModel extends GeoModel<VehicleWheelEntity> {
     public void setCustomAnimations(VehicleWheelEntity animatable, long instanceId, AnimationState<VehicleWheelEntity> animationState) {
         super.setCustomAnimations(animatable, instanceId, animationState);
         applyDefaultAppearance(animatable);
+        float partialTick = animationState.getPartialTick();
+        // CHASSIS bones that aim with a weapon station (a slot's `animation info` said `roll yaw`). The
+        // m808's "extra seats" seat rack has no model of its own, yet the mini-turret ring it bolts onto
+        // (`turret2` / `turret2_base` in the BASE model) must turn with the light weapon's station.
+        // Resolved in PackManager (ResolvedVehicle.stationBones) so the renderer never guesses.
+        this.applyStationBones(animatable, partialTick);
         if (!animatable.hasPhysics()) {
             return;
         }
-        float spinRad = animatable.getWheelAngle(animationState.getPartialTick());                       // radians
-        float steerRad = (float) Math.toRadians(animatable.getSteerAngle(animationState.getPartialTick())); // degrees -> radians
+        float spinRad = animatable.getWheelAngle(partialTick);                       // radians
+        float steerRad = (float) Math.toRadians(animatable.getSteerAngle(partialTick)); // degrees -> radians
         // A tracked chassis has a differential: the two sides roll at different speeds, so each side's
         // "left wheel"/"right wheel" bone group gets its own angle. A wheeled chassis keeps one angle.
         boolean track = animatable.isTrackPhysics();
@@ -89,6 +95,46 @@ public class VehicleWheelModel extends GeoModel<VehicleWheelEntity> {
             this.setWheelRotation("wheelR1", -spinRad, steerRad, 0.0f);
             this.setWheelRotation("wheelL1", -spinRad, steerRad, 0.0f);
         }
+    }
+
+    // Turn every BASE-model bone a station claims with `roll yaw` (ResolvedVehicle.stationBones). These
+    // are chassis bones, not part bones: the m808's `turret2` ring carries its own cubes and its child
+    // `turret2_base` carries the mini-turret shell, so neither belongs to any attachment model - only the
+    // pack data can say they should aim.
+    //
+    // Baked models are GLOBAL (one per geo file, shared by every instance), so a bone this pass rotated
+    // must be reset on the frames where nothing claims it - otherwise a vehicle whose "extra seats" slot is
+    // empty inherits the angle left behind by one that has it filled. `EVER_AIMED` remembers every bone name
+    // this renderer has ever driven, and those get their baked rotation back when not claimed this frame.
+    private static final Set<String> EVER_AIMED = new HashSet<>();
+
+    private void applyStationBones(VehicleWheelEntity animatable, float partialTick) {
+        ResolvedVehicle v = animatable.getResolvedVehicle();
+        Map<String, Integer> stationBones = v == null ? Map.of() : v.stationBones();
+        for (String name : EVER_AIMED) {
+            if (stationBones.containsKey(name)) {
+                continue;
+            }
+            this.getBone(name).ifPresent(bone -> this.resetBoneRotation(bone));
+        }
+        for (Map.Entry<String, Integer> e : stationBones.entrySet()) {
+            this.getBone(e.getKey()).ifPresent(bone -> {
+                BoneSnapshot rest = bone.getInitialSnapshot();
+                float restYaw = rest != null ? rest.getRotY() : 0.0f;
+                float yaw = animatable.getTurretYaw(e.getValue(), partialTick);
+                // Same sign convention as TurretPartAnimation.applyAim (YAW_SIGN = -1): the model is drawn
+                // with a 180-degree yaw relative to the seat/aim frame.
+                bone.setRotY(restYaw - (float) Math.toRadians(yaw));
+                EVER_AIMED.add(e.getKey());
+            });
+        }
+    }
+
+    private void resetBoneRotation(GeoBone bone) {
+        BoneSnapshot rest = bone.getInitialSnapshot();
+        bone.setRotX(rest != null ? rest.getRotX() : 0.0f);
+        bone.setRotY(rest != null ? rest.getRotY() : 0.0f);
+        bone.setRotZ(rest != null ? rest.getRotZ() : 0.0f);
     }
 
     // Apply one spin/steer pair + terrain lift to every bone bound in a wheel slot. A tyre binds exactly

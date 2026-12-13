@@ -1,0 +1,65 @@
+Halo OmniMotive - Default Vehicle Content Pack License
+
+Copyright (c) 2026 CMHH. All rights reserved.
+
+This license covers ONLY the bundled default vehicle content pack - every file
+under:
+
+  src/main/resources/packs/default_vehicle/   (in the repository)
+  packs/default_vehicle/                      (inside the mod jar)
+  assets/default_vehicle/                     (inside the mod jar, generated from
+                                               the pack by processResources)
+  config/haloomnimotive/packs/default_vehicle/ (the runtime copy the mod syncs
+                                               to disk)
+
+It does NOT cover the rest of Halo OmniMotive, which is MIT licensed (see
+LICENSE). This license is NOT an open source license: commercial use is
+prohibited.
+
+1. GRANTED (non-commercial)
+   You may use and redistribute these files, unmodified, as part of
+   Halo OmniMotive itself or of a non-commercial fork of it, for any
+   non-commercial purpose: playing, recording, streaming, screenshots, and
+   including the mod in a modpack, PROVIDED THE MODPACK ITSELF IS FREE OF
+   CHARGE. A platform that shows ads or pays creators out of its own revenue
+   is fine as long as downloading the modpack costs nothing and the mod is not
+   the thing being sold.
+
+2. PROHIBITED WITHOUT PRIOR WRITTEN PERMISSION
+   a. Selling the files, or requiring payment / paid access / a paid tier /
+      donation-gated or membership-gated release to obtain them, or to obtain a
+      modpack or any other product that contains them. This holds even when the
+      mod is also available for free somewhere else: putting it behind a
+      paywall or inside a paid modpack is not allowed.
+   b. Distributing this pack on its own, or inside anything other than
+      Halo OmniMotive or a fork of it.
+   c. Distributing modified copies of these files (see 3 for private edits).
+   d. Removing or altering this notice, the pack's info/metadata, or the mod's
+      copyright notices.
+   e. Using these files to train, to build derivative asset libraries, or to
+      create a substitute content pack for another project.
+
+3. PRIVATE MODIFICATION
+   You may edit the files for your own single-player or local server use, and
+   keep those edits private. Edits may not be published or distributed except
+   under a separate written agreement with the copyright holder.
+
+4. "COMMERCIAL" means any use intended to generate revenue or other commercial
+   advantage, directly or indirectly. A modpack, server or download that needs
+   payment or a paid membership to be obtained counts as commercial, whatever
+   the platform does with its own revenue. If you are unsure whether your use
+   is commercial, ask first: cmhhnb@163.com.
+
+5. NO WARRANTY. THE FILES ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+   NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR
+   OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+   ARISING FROM, OUT OF OR IN CONNECTION WITH THE FILES OR THEIR USE.
+
+6. TERMINATION. Rights under this license terminate automatically if you
+   breach it; on termination you must stop using and delete the copies.
+
+Third-party rights are unaffected: the Halo franchise, vehicle names and
+vehicle designs referenced by this pack belong to their respective owners (see
+NOTICE). This license cannot grant rights the copyright holder does not hold.

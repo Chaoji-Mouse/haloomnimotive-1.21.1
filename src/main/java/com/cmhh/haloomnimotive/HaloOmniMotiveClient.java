@@ -29,6 +29,10 @@ import com.cmhh.haloomnimotive.entity.client.GunnerCrosshair;
 import com.cmhh.haloomnimotive.entity.client.LargeCaliberBulletRenderer;
 import com.cmhh.haloomnimotive.entity.client.SeatCameraAnchor;
 import com.cmhh.haloomnimotive.entity.client.VehicleLightBloomRenderer;
+import com.cmhh.haloomnimotive.entity.client.RiderAnimations;
+import com.cmhh.haloomnimotive.entity.client.SeatMarkers;
+import com.cmhh.haloomnimotive.entity.client.RiderTilt;
+import com.cmhh.haloomnimotive.entity.client.VehicleVision;
 import com.cmhh.haloomnimotive.entity.client.VehicleWheelRenderer;
 import com.cmhh.haloomnimotive.menu.client.DesignDeskScreen;
 import com.cmhh.haloomnimotive.menu.client.LatheScreen;
@@ -38,11 +42,13 @@ import com.cmhh.haloomnimotive.network.DismountVehiclePayload;
 import com.cmhh.haloomnimotive.network.GunnerAimPayload;
 import com.cmhh.haloomnimotive.network.SwitchSeatPayload;
 import com.cmhh.haloomnimotive.network.SwitchWeaponPayload;
+import com.cmhh.haloomnimotive.network.VehicleActionPayload;
 import com.cmhh.haloomnimotive.network.VehicleFirePayload;
 import com.cmhh.haloomnimotive.pack.PackManager;
 import com.cmhh.haloomnimotive.pack.model.ResolvedObb;
 import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
 import com.cmhh.haloomnimotive.pack.model.ScreenCover;
+import com.cmhh.haloomnimotive.pack.model.PlayerAnimationDef;
 import com.cmhh.haloomnimotive.pack.model.SeatDef;
 import com.cmhh.haloomnimotive.pack.model.TurretView;
 import com.cmhh.haloomnimotive.pack.model.WeaponDef;
@@ -57,9 +63,12 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.blaze3d.vertex.VertexFormat;
 
+import com.mojang.math.Axis;
+
 import net.minecraft.client.CameraType;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.renderer.RenderStateShard;
 import net.minecraft.client.renderer.RenderType;
@@ -228,6 +237,9 @@ public class HaloOmniMotiveClient {
         // Diesel and gasoline render like water (translucent), not as solid blocks. Their textures and tint
         // come from the client extensions below.
         event.enqueueWork(() -> {
+            // Rider player-animation layer (PlayerAnimator): one per player, filled in by RiderAnimations.
+            RiderAnimations.register();
+            RiderTilt.register();
             ItemBlockRenderTypes.setRenderLayer(HaloOmniMotive.DIESEL.get(), RenderType.translucent());
             ItemBlockRenderTypes.setRenderLayer(HaloOmniMotive.FLOWING_DIESEL.get(), RenderType.translucent());
             ItemBlockRenderTypes.setRenderLayer(HaloOmniMotive.GASOLINE.get(), RenderType.translucent());
@@ -278,24 +290,75 @@ public class HaloOmniMotiveClient {
         event.register(HaloOmniMotive.VEHICLE_MENU.get(), VehicleScreen::new);
     }
 
-    // Speed HUD while driving a vehicle_wheel: bottom-right gauge (32px frame per speed step, frame 0-56
-    // map to 0-max speed) with the numeric speed shown above it. See assets/haloomnimotive/textures/hud.
-    private static final int HUD_SCALE = 2; // 32px gauge frame -> HUD_SCALE*32 px on screen
+    // --- Driver instrument cluster ---------------------------------------------------------------
+    // A STATIC dial with a ROTATING needle, replacing the old pre-rendered frames (hud/0..56.png for the
+    // tacho/speedo, g-6..g6 for the lateral G bar, r/d/n for the gear plate, tb0..tb30 for the boost gauge).
+    // Both dials are authored in their own texture space and drawn 1:1, so every coordinate below is a
+    // pixel of that art AND a pixel on screen:
+    //   - speed dial   `speed_dial.png`    64x64, face centred on (32,32)
+    //   - speed needle `speed_pointer.png` 64x64, drawn from the centre DOWN (rotation centre = its centre)
+    //   - boost dial   `tb_dial.png`       128x64, a small gauge centred on (16,48)
+    //   - boost needle `tb_pointer.png`    31x31, the same shape at half length
+    // The two dials are centred on the SAME point (the speed dial's), so the little boost gauge lands 48 px
+    // left of / 16 px below it - which is exactly where the boost art draws it.
+    private static final int HUD_DIAL_SIZE = 64;         // the speed dial's on-screen size (1:1 with the art)
+    private static final int HUD_MARGIN = 12;
+    private static final ResourceLocation SPEED_DIAL = hudTexture("speed_dial");
+    private static final ResourceLocation SPEED_NEEDLE = hudTexture("speed_pointer");
+    private static final ResourceLocation BOOST_DIAL = hudTexture("tb_dial");
+    private static final ResourceLocation BOOST_NEEDLE = hudTexture("tb_pointer");
+    // Rollover screen effect: a full-screen dark border drawn STRETCHED over the world while the hull is over
+    // (2026-11-24). Same handling as the gunner's scope overlay (a stretched blit with the alpha carried by the
+    // shader colour), and it fades in/out with the camera blend so it arrives with the rest of the rollover
+    // treatment. The art is 256x144; it is stretched to the GUI size, so the aspect does not matter.
+    private static final ResourceLocation ROLLOVER_SCREEN = hudTexture("bolderdark_screen");
+    private static final int ROLLOVER_SCREEN_W = 256;
+    private static final int ROLLOVER_SCREEN_H = 144;
+    // Speed effect: a stretched vignette whose alpha IS the driver's speed FOV ratio (0 at rest .. 1 at top
+    // speed), so it fades in exactly with the FOV change (2026-11-24). Same 256x144 art size as the rollover
+    // screen; also stretched, so the aspect does not matter.
+    private static final ResourceLocation SPEED_SCREEN = hudTexture("speed_g_screen");
+    private static final int SPEED_SCREEN_W = 256;
+    private static final int SPEED_SCREEN_H = 144;
+    // Needle travel, CLOCKWISE from the needle's drawn orientation (pointing straight DOWN = 0 degrees): the
+    // needle sweeps 0..225 / 0..230 degrees, i.e. down -> left -> up -> upper right, which is the lit part of
+    // both dial faces (the dark sector on the lower right is the unused one - and the speed number panel).
+    private static final float SPEED_SWEEP = 225.0f;
+    private static final float BOOST_SWEEP = 230.0f;
+    // Needle PIVOTS, measured off the art - each dial's white HUB dot, i.e. the point the eye reads as the
+    // centre. That is NOT the texture centre: the speed dial's hub sits 1 px above its face's geometric
+    // centre, and the boost gauge's hub is at half-pixel offsets inside its own 128x64 texture.
+    //   speed hub dot spans x30..33 / y29..32   -> (32.0, 31.0) in the SPEED texture
+    //   boost hub dot spans x15..17 / y47..49   -> (16.5, 48.5) in the BOOST texture
+    private static final float SPEED_PIVOT_X = 32.0f;
+    private static final float SPEED_PIVOT_Y = 31.0f;
+    private static final float BOOST_PIVOT_X = 16.5f;
+    private static final float BOOST_PIVOT_Y = 48.5f;
+    // The boost art is 128 px wide but is centred on the 64 px dial face, so it starts at -32.
+    private static final float BOOST_DIAL_ORIGIN_X = -32.0f;
+    // Text boxes in the speed dial's texture space (the requested rectangles) and the font scales used in
+    // them. The dial is drawn 1:1, so these are screen pixels too.
+    private static final int SPEED_TEXT_X0 = 40;
+    private static final int SPEED_TEXT_Y0 = 32;
+    private static final int SPEED_TEXT_X1 = 60;
+    private static final int SPEED_TEXT_Y1 = 46;
+    private static final int GEAR_TEXT_X0 = 42;
+    private static final int GEAR_TEXT_Y0 = 24;
+    private static final int GEAR_TEXT_X1 = 62;
+    private static final int GEAR_TEXT_Y1 = 31;
+    private static final float SPEED_TEXT_SCALE = 1.0f;
+    private static final float GEAR_TEXT_SCALE = 0.75f;
+    private static final float UNIT_TEXT_SCALE = 0.5f;   // "kmh" at half the digits' size
+    // Text colour: white up to RPM_WHITE_UP_TO of the redline, then a straight lerp to pure red at 100%.
+    private static final float RPM_WHITE_UP_TO = 0.65f;
+    private static final int TEXT_WHITE = 0xFFFFFFFF;
+    // Red/white blink window: starts this fraction of the REDLINE below the gearbox's upshift rpm.
+    private static final float SHIFT_BLINK_WINDOW = 0.05f;
     private static boolean hudTexturesPreloaded;
 
-    // Tachometer needle position, in dial FRAMES (0..56). The rpm it reads is NOT smooth on its own, but the
-    // smoothing happens AT THE SOURCE: VehicleWheelEntity eases the displayed engine speed (rule in
-    // Powertrain.displayEase, tied to the gearbox's `shift time`), so this just places the needle on the
-    // frame for that value. Easing it again here would stack two exponentials and close a shift's rev drop in
-    // ~2.5 ticks instead of the shift's own window - which is exactly the mismatch this used to have.
-    // Visual only: nothing here touches the physics or the synced RPM.
-    private static float tachFrame;                      // tacho needle position (dial frames 0..56)
-    private static int tachFrameVehicleId = -1;          // which vehicle tachFrame belongs to
-    // Same treatment for the boost gauge (tb0..tb30): it reads the already-eased boost, so it also just lands
-    // on the frame for that value.
-    private static float boostFrame;                     // boost needle position (tb frames 0..30)
-    private static int boostFrameVehicleId = -1;         // which vehicle boostFrame belongs to
-    private static final int BOOST_FRAMES = 30;          // tb0..tb30
+    private static ResourceLocation hudTexture(String name) {
+        return ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/" + name + ".png");
+    }
 
     // Gunner's FIXED centre reticle: shown at screen centre in both POVs while the player mans a turret
     // (third-person vanilla draws no crosshair at all; the first-person vanilla one is cancelled by
@@ -330,30 +393,24 @@ public class HaloOmniMotiveClient {
                 "textures/hud/heat/crosshair_heat" + i + "_red.png");
     }
 
-    // Load every HUD frame into the TextureManager up-front so a frame referenced for the first
-    // time mid-render can never flash the purple missing-texture tile.
+    // Load every HUD texture into the TextureManager up-front so one referenced for the first time
+    // mid-render can never flash the purple missing-texture tile.
     private static void preloadHudTextures() {
         if (hudTexturesPreloaded) {
             return;
         }
         hudTexturesPreloaded = true;
         TextureManager tm = Minecraft.getInstance().getTextureManager();
-        for (int i = 0; i <= 56; i++) {
-            tm.getTexture(ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/" + i + ".png"));
-        }
-        for (int i = 0; i <= 28; i++) {
-            tm.getTexture(ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/hp" + i + ".png"));
-        }
-        for (int i = -6; i <= 6; i++) {
-            tm.getTexture(ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/g" + i + ".png"));
-        }
-        for (String s : new String[]{"r", "d", "n"}) {
-            tm.getTexture(ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/" + s + ".png"));
-        }
-        for (int i = 0; i <= BOOST_FRAMES; i++) { // forced-induction gauge (tb0..tb30)
-            tm.getTexture(ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/tb" + i + ".png"));
-        }
+        tm.getTexture(SPEED_DIAL);   // static cluster art (dial faces + the two needles)
+        tm.getTexture(SPEED_NEEDLE);
+        tm.getTexture(BOOST_DIAL);
+        tm.getTexture(BOOST_NEEDLE);
         tm.getTexture(GUNNER_CROSSHAIR); // gunner's fixed centre reticle (16x16)
+        tm.getTexture(ROLLOVER_SCREEN); // rollover screen effect (256x144, stretched)
+        tm.getTexture(SPEED_SCREEN);    // speed effect vignette (256x144, stretched)
+        for (ResourceLocation icon : FAULT_ICONS.values()) {
+            tm.getTexture(icon); // malfunction HUD icons (fire / fuel leak / electronics / drivetrain)
+        }
         for (int i = 0; i <= HEAT_FRAME_COUNT; i++) {
             tm.getTexture(heatFrameTexture(i)); // crosshair heat 0..24
             tm.getTexture(heatOverheatFrameTexture(i)); // overheat-red variant, same alpha mask
@@ -370,124 +427,303 @@ public class HaloOmniMotiveClient {
         if (!(mc.player.getVehicle() instanceof VehicleWheelEntity vehicle)) {
             return;
         }
+        // Rollover screen effect FIRST, so every HUD element (dial, reticles, seat markers) stays on top of it.
+        // Drawn for every RIDER, not just the driver: a rolled hull is a crew-wide state.
+        float hudPartialTick = event.getPartialTick().getGameTimeDeltaPartialTick(false);
+        drawRolloverScreen(mc, event.getGuiGraphics(), hudPartialTick);
+        // Speed effect, right after it (a speed-blur vignette that fades in with the SPEED FOV, see the ratio
+        // in onComputeFov). Driver only, exactly like that FOV.
+        drawSpeedScreen(mc, event.getGuiGraphics());
         if (vehicle.getControllingPassenger() != mc.player) {
             return; // only the driver sees the HUD
         }
 
-        double speedKmh = vehicle.getDisplaySpeed() * 3.6;
-        double rpm = vehicle.getDisplayRpm();
+        boolean drivetrain = vehicle.hasDrivetrain() && vehicle.getRedlineRpm() > 0.0;
+        // Every reading below is integrated once per TICK; the HUD is drawn every frame, so the needles read
+        // the partial-tick interpolation of the last two ticks or they step at 20 Hz.
+        float partialTick = event.getPartialTick().getGameTimeDeltaPartialTick(false);
+        double rpm = vehicle.displayRpmAt(partialTick);
         double redline = vehicle.getRedlineRpm();
-        boolean tacho = vehicle.hasDrivetrain() && redline > 0.0;
-        // The dial is the TACHOMETER on a geared vehicle - the 0..56 frame set is remapped to
-        // rpm/redline instead of speed/max speed - and stays a speedometer on legacy vehicles, so
-        // both kinds keep a meaningful full-scale sweep. On a geared vehicle the frame comes from the
-        // needle eased in onClientTick, so an abrupt rpm change sweeps through the frames instead of
-        // jumping straight to the target one; a legacy speedometer keeps its instant mapping.
-        int frame = tacho ? (int) Math.round(tachFrame) : dialFrame(vehicle);
-        ResourceLocation tex = ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/" + frame + ".png");
-        int gFrame = (int) Math.round(Mth.clamp(-vehicle.getDisplayLatG() / 2.0 * 6.0, -6, 6));
-        ResourceLocation gTex = ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/g" + gFrame + ".png");
+        double speedKmh = vehicle.displaySpeedKmhAt(partialTick);
+        // NEEDLE: engine speed on a geared vehicle - the old dial's tachometer, with the road speed as the
+        // number in the middle - and speed / top speed on a legacy vehicle, which has no rpm at all.
+        float needleFraction = drivetrain
+                ? (float) (rpm / Math.max(1.0, redline))
+                : (float) (speedKmh / Math.max(1.0, vehicle.getMaxSpeedKmh()));
+        int textColour = hudTextColour(vehicle, rpm, mc.level.getGameTime());
 
         GuiGraphics gui = event.getGuiGraphics();
-        int size = 32 * HUD_SCALE;
-        int margin = 12;
-        // Instrument cluster: speed dial + G indicator layered at the SAME position. Anchored where
-        // the G gauge used to sit - the old speed spot hugged the right edge too much.
-        int x = mc.getWindow().getGuiScaledWidth() - size - margin - size - 8;
-        int y = mc.getWindow().getGuiScaledHeight() - size - margin;
+        int[] centre = dialCentre(mc);
+        float originX = centre[0] - HUD_DIAL_SIZE / 2.0f;
+        float originY = centre[1] - HUD_DIAL_SIZE / 2.0f;
 
-        // Gauge backgrounds (scaled up from the 32px frames). The blit's position_tex shader does
-        // not manage blend state, and RenderGuiEvent.Post runs with blending off - so enable alpha
-        // blending explicitly or the gauge's transparent pixels render opaque.
+        // The blit's position_tex shader does not manage blend state, and RenderGuiEvent.Post runs with
+        // blending off - so enable alpha blending explicitly or the dial's transparent pixels render opaque.
         RenderSystem.enableBlend();
         RenderSystem.defaultBlendFunc();
-
-        // Speed dial (background).
         gui.pose().pushPose();
-        gui.pose().translate(x, y, 0);
-        gui.pose().scale(HUD_SCALE, HUD_SCALE, 1.0f);
-        gui.blit(tex, 0, 0, 0, 0.0f, 0.0f, 32, 32, 32, 32);
-        gui.pose().popPose();
+        gui.pose().translate(originX, originY, 0.0);
 
-        // Health gauge: hp0..hp28 map to 0..100 HP. The hp frames are 64x32 vs the 32x32 dial, so
-        // offset it left so its CENTER coincides with the dial's center (64/2 - 32/2 = 16 px of the
-        // 32px frame, at HUD_SCALE -> 32 screen px).
-        int hpFrame = (int) Math.round(Mth.clamp(vehicle.getHealth() / vehicle.getMaxHealth() * 28.0, 0, 28));
-        ResourceLocation hpTex = ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/hp" + hpFrame + ".png");
-        int hpOffsetX = (64 - 32) / 2 * HUD_SCALE;
-        gui.pose().pushPose();
-        gui.pose().translate(x - hpOffsetX, y, 0);
-        gui.pose().scale(HUD_SCALE, HUD_SCALE, 1.0f);
-        gui.blit(hpTex, 0, 0, 0, 0.0f, 0.0f, 64, 32, 64, 32);
-        gui.pose().popPose();
-
-        // Boost gauge (forced induction only): tb0..tb30 map to boost 0..1, the same 64x32 frame size and
-        // the same centre-on-the-dial offset as the health bar above. Its frame comes from the needle
-        // eased in updateTachNeedle, swept by the same rule as the tacho, so a shift or a lift - both of
-        // which drop boost in one tick - glides down the frames instead of snapping.
+        // Boost gauge and its needle (forced induction only). Its art is 128 px wide and centred on the dial
+        // face, so it is drawn from -32: everything inside the inner pose is the BOOST texture's own space,
+        // (0,0)..(127,63), with the needle's pivot where the art puts it - (16,48).
         if (vehicle.hasForcedInduction()) {
-            int tbFrame = (int) Math.round(Mth.clamp(boostFrame, 0.0f, (float) BOOST_FRAMES));
-            ResourceLocation tbTex = ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/tb" + tbFrame + ".png");
             gui.pose().pushPose();
-            gui.pose().translate(x - hpOffsetX, y, 0);
-            gui.pose().scale(HUD_SCALE, HUD_SCALE, 1.0f);
-            gui.blit(tbTex, 0, 0, 0, 0.0f, 0.0f, 64, 32, 64, 32);
+            gui.pose().translate(BOOST_DIAL_ORIGIN_X, 0.0, 0.0);
+            gui.blit(BOOST_DIAL, 0, 0, 0, 0.0f, 0.0f, 128, 64, 128, 64);
+            drawNeedle(gui, BOOST_NEEDLE, 31, BOOST_PIVOT_X, BOOST_PIVOT_Y, BOOST_SWEEP,
+                    (float) Mth.clamp(vehicle.displayBoostAt(partialTick), 0.0, 1.0));
             gui.pose().popPose();
         }
 
-        // Lateral-G indicator layered on the dial face (same position): frames g-6..g6 map to
-        // -2..+2 G (left max grip G x2 .. right max lateral G x2).
-        gui.pose().pushPose();
-        gui.pose().translate(x, y, 0);
-        gui.pose().scale(HUD_SCALE, HUD_SCALE, 1.0f);
-        gui.blit(gTex, 0, 0, 0, 0.0f, 0.0f, 32, 32, 32, 32);
+        // Speed dial face, then its needle on top of it (pivot = the dial's white hub dot).
+        gui.blit(SPEED_DIAL, 0, 0, 0, 0.0f, 0.0f, 64, 64, 64, 64);
+        drawNeedle(gui, SPEED_NEEDLE, 64, SPEED_PIVOT_X, SPEED_PIVOT_Y, SPEED_SWEEP, needleFraction);
+
+        // Gear: FONT only now (the old r/d/n plates are gone) - R while reversing, N when stopped, D for a
+        // vehicle without a drivetrain, and the forward GEAR NUMBER on a geared one in motion.
+        drawCentredText(gui, mc.font, gearLabel(vehicle, rpm),
+                (GEAR_TEXT_X0 + GEAR_TEXT_X1) / 2.0f, (GEAR_TEXT_Y0 + GEAR_TEXT_Y1) / 2.0f,
+                GEAR_TEXT_SCALE, textColour);
+        // Road speed inside the dial's panel, with its unit right below it at half the digits' size.
+        //
+        // While the stabiliser KEY is held (sneak / Shift - pedals or not) the readout is marked with a dash
+        // on each side: `-45-`. It reports the KEY, not the assist: the assist only takes the pedal over when
+        // neither pedal is pressed, but the marker shows for the whole hold (docs/new-physics.md §12.4).
+        String speedText = speedText(vehicle, speedKmh);
+        drawCentredText(gui, mc.font, speedText,
+                (SPEED_TEXT_X0 + SPEED_TEXT_X1) / 2.0f, (SPEED_TEXT_Y0 + SPEED_TEXT_Y1) / 2.0f,
+                speedTextScale(mc, speedText), textColour);
+        drawCentredText(gui, mc.font, "kmh",
+                (SPEED_TEXT_X0 + SPEED_TEXT_X1) / 2.0f,
+                (SPEED_TEXT_Y0 + SPEED_TEXT_Y1) / 2.0f
+                        + mc.font.lineHeight * (SPEED_TEXT_SCALE + UNIT_TEXT_SCALE) * 0.5f + 1.0f,
+                UNIT_TEXT_SCALE, textColour);
+
         gui.pose().popPose();
+        RenderSystem.disableBlend();
+    }
 
-        // Dial-face plate: R = reverse, N = neutral (stopped), D = drive. A geared vehicle in a FORWARD
-        // gear draws no plate at all - its gear NUMBER is drawn as text in the same spot (below) - while
-        // a vehicle with no drivetrain keeps the plain "d" it always had (docs/powertrain.md §7.1).
-        int gearCode = vehicle.getDisplayGear();
-        String plate = vehicle.isReversing() ? "r"
-                : vehicle.getDisplaySpeed() < 0.5 ? "n"
-                : (!tacho || gearCode < 1) ? "d" : null;
-        if (plate != null) {
-            ResourceLocation gearTex = ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "textures/hud/" + plate + ".png");
-            gui.pose().pushPose();
-            gui.pose().translate(x, y, 0);
-            gui.pose().scale(HUD_SCALE, HUD_SCALE, 1.0f);
-            gui.blit(gearTex, 0, 0, 0, 0.0f, 0.0f, 32, 32, 32, 32);
-            gui.pose().popPose();
-        } else {
-            // Gear number drawn as TEXT where the plate would sit: the plate glyphs live on texture rows
-            // 6..10, so HUD_SCALE * 6 lands the text on the same line.
-            String gearText = String.valueOf(gearCode);
-            gui.drawString(mc.font, gearText, x + (size - mc.font.width(gearText)) / 2,
-                    y + 6 * HUD_SCALE, 0xFFFFFFFF);
+    // The rollover screen effect: `bolderdark_screen.png` stretched over the whole GUI, alpha driven by the
+    // vehicle's camera blend (0 = upright and on the ground, 1 = rolled over / airborne), so it FADES IN with
+    // the tilt cancellation and back out on recovery. Same technique as the gunner's scope overlay: a
+    // stretched `blit` with the alpha carried by the shader colour rather than by the texture.
+    private static void drawRolloverScreen(Minecraft mc, GuiGraphics gui, float partialTick) {
+        if (!(mc.player.getVehicle() instanceof VehicleWheelEntity vehicle)) {
+            return;
         }
+        float alpha = vehicle.cameraRolledBlend(partialTick);
+        if (alpha <= 0.002f) {
+            return;
+        }
+        int width = mc.getWindow().getGuiScaledWidth();
+        int height = mc.getWindow().getGuiScaledHeight();
+        RenderSystem.enableBlend();
+        RenderSystem.defaultBlendFunc();
+        RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, Mth.clamp(alpha, 0.0f, 1.0f));
+        gui.blit(ROLLOVER_SCREEN, 0, 0, width, height, 0.0f, 0.0f,
+                ROLLOVER_SCREEN_W, ROLLOVER_SCREEN_H, ROLLOVER_SCREEN_W, ROLLOVER_SCREEN_H);
+        RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+        RenderSystem.disableBlend();
+    }
 
-        // Road speed centered on the dial. The dial SWEEP is engine speed on a geared vehicle (it is a
-        // tacho) while the number stays the speed, so the two readings complement each other. The flash
-        // follows the sweep: the redline on a geared vehicle, 80% of top speed on a legacy one.
-        boolean atRedline = tacho && rpm >= redline * 0.92;
-        int color = 0xFFFFFFFF;
-        if ((tacho ? atRedline : speedKmh >= vehicle.getMaxSpeedKmh() * 0.8)
-                && (mc.level.getGameTime() / 2 & 1) == 0) {
-            color = 0xFFFF3030;
+    // The speed effect: `speed_g_screen.png` stretched over the whole GUI, its alpha being the SAME ratio the
+    // speed FOV uses (+0 at rest .. +30 deg at max speed, see onComputeFov), so the two fade in together - the
+    // view widens and the vignette comes up with it, and both go away again as the vehicle slows.
+    private static void drawSpeedScreen(Minecraft mc, GuiGraphics gui) {
+        if (!(mc.player.getVehicle() instanceof VehicleWheelEntity vehicle)) {
+            return;
         }
-        String text = String.valueOf((int) Math.round(speedKmh));
-        int tx = x + (size - mc.font.width(text)) / 2;
-        int ty = y + (size - mc.font.lineHeight) / 2;
-        gui.drawString(mc.font, text, tx, ty, color);
+        // Same audience as the speed FOV: the DRIVER, and not through a stabilised turret sight.
+        if (vehicle.getControllingPassenger() != mc.player
+                || SeatCameraAnchor.isStabilized(vehicle, mc.player)) {
+            return;
+        }
+        double top = vehicle.getMaxSpeedKmh() / 3.6; // m/s
+        if (top <= 1.0e-3) {
+            return;
+        }
+        float alpha = (float) Mth.clamp(vehicle.getDisplaySpeed() / top, 0.0, 1.0);
+        if (alpha <= 0.002f) {
+            return;
+        }
+        int width = mc.getWindow().getGuiScaledWidth();
+        int height = mc.getWindow().getGuiScaledHeight();
+        RenderSystem.enableBlend();
+        RenderSystem.defaultBlendFunc();
+        RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, Mth.clamp(alpha, 0.0f, 1.0f));
+        gui.blit(SPEED_SCREEN, 0, 0, width, height, 0.0f, 0.0f,
+                SPEED_SCREEN_W, SPEED_SCREEN_H, SPEED_SCREEN_W, SPEED_SCREEN_H);
+        RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+        RenderSystem.disableBlend();
+    }
+
+    // Top-left of the speed dial's 64 px texture on screen, i.e. the dial's CENTRE minus half its drawn
+    // size. The whole cluster is positioned from this one point.
+    private static int[] dialCentre(Minecraft mc) {
+        int right = dialRightEdge(mc);
+        int bottom = mc.getWindow().getGuiScaledHeight() - HUD_MARGIN;
+        return new int[]{right - HUD_DIAL_SIZE / 2, bottom - HUD_DIAL_SIZE / 2};
+    }
+
+    // The cluster is RIGHT-EDGE ALIGNED: the dial face ends HUD_MARGIN from the window's right edge. The
+    // weapon HUD above right-aligns to this same line.
+    private static int dialRightEdge(Minecraft mc) {
+        return mc.getWindow().getGuiScaledWidth() - HUD_MARGIN;
+    }
+
+    // One needle, rotated about ITS OWN TEXTURE CENTRE. The needle is drawn pointing straight DOWN, and that
+    // orientation is 0 degrees: the angle grows CLOCKWISE from there (8.1 -> +Z rotation is clockwise on
+    // screen because GUI y points down), reaching `sweep` at full scale.
+    private static void drawNeedle(GuiGraphics gui, ResourceLocation texture, int size,
+                                   float pivotX, float pivotY, float sweep, float fraction) {
+        float half = size / 2.0f;
+        float angle = sweep * Mth.clamp(fraction, 0.0f, 1.0f);
+        gui.pose().pushPose();
+        gui.pose().translate(pivotX, pivotY, 0.0);
+        gui.pose().mulPose(Axis.ZP.rotationDegrees(angle));
+        gui.pose().translate(-half, -half, 0.0);
+        gui.blit(texture, 0, 0, 0, 0.0f, 0.0f, size, size, size, size);
+        gui.pose().popPose();
+    }
+
+    private static void drawCentredText(GuiGraphics gui, Font font, String text,
+                                        float centreX, float centreY, float scale, int colour) {
+        gui.pose().pushPose();
+        gui.pose().translate(centreX, centreY, 0.0);
+        gui.pose().scale(scale, scale, 1.0f);
+        gui.drawString(font, text, -font.width(text) / 2, -font.lineHeight / 2, colour);
+        gui.pose().popPose();
+    }
+
+    // D / N / R, or the forward gear number - the old r/d/n plates are gone, this is all font now.
+    //
+    // The character is PREFIXED with a shift mark when the engine is close to a gearchange (see shiftMark):
+    // `+3` = in the last 5% before the upshift, `-4` = just above the downshift. R and N never carry one.
+    private static String gearLabel(VehicleWheelEntity vehicle, double rpm) {
+        return shiftMark(vehicle, rpm) + gearBody(vehicle);
+    }
+
+    private static String gearBody(VehicleWheelEntity vehicle) {
+        if (vehicle.isReversing()) {
+            return "R";
+        }
+        if (vehicle.getDisplaySpeed() < 0.5) {
+            return "N";
+        }
+        int gear = vehicle.getDisplayGear();
+        if (!vehicle.hasDrivetrain() || gear < 1) {
+            return "D";
+        }
+        return String.valueOf(gear);
+    }
+
+    // Within this fraction of the shifting engine speed the gear character gets a mark: 5% BEFORE OR AFTER
+    // the gearbox's shift rpm (measured on the shift rpm itself, not on the redline). `↑` = the upshift
+    // point, `↓` = the downshift point. Straddling both sides is deliberate: the on-throttle downshift has a
+    // 1 s hold, so the rpm can sit just UNDER the downshift point for a while and still be in the gear - the
+    // driver should see the mark for that whole time.
+    //
+    // TOP AND BOTTOM GEAR GET NO MARK (2026-11-24): in the highest gear there is nothing above to shift to,
+    // so `↑` is suppressed - the red/white blink stays, because getShiftUpRpm() is untouched; in first there
+    // is nothing below, which the entity already reports as a zero downshift rpm.
+    //
+    // The marks are the ARROWS `↑` / `↓` (2026-11-24, asked for by the author) rather than a `+` / `-`:
+    // they say which way the box is about to change instead of reading as arithmetic. They are not in the
+    // ASCII sheet, so Minecraft renders them from the unicode page that ships with the default font - a little
+    // wider than a digit, which the gear text's centred draw handles.
+    private static final double SHIFT_MARK_BAND = 0.05;
+
+    private static String shiftMark(VehicleWheelEntity vehicle, double rpm) {
+        if (!vehicle.hasDrivetrain() || rpm <= 0.0 || vehicle.isReversing()
+                || vehicle.getDisplaySpeed() < 0.5) {
+            return "";
+        }
+        int gear = vehicle.getDisplayGear();
+        double up = vehicle.getShiftUpRpm();
+        if (up > 0.0 && gear < vehicle.getGearCount()
+                && Math.abs(rpm - up) <= up * SHIFT_MARK_BAND) {
+            return "↑"; // at the upshift point (5% either side), never in top gear
+        }
+        double down = vehicle.getShiftDownRpm();
+        if (down > 0.0 && gear > 1 && Math.abs(rpm - down) <= down * SHIFT_MARK_BAND) {
+            return "↓"; // at the downshift point (5% either side), never in first
+        }
+        return "";
+    }
+
+    // The speed readout: the plain number, or `-45-` while the stabiliser key is held (docs/new-physics.md
+    // §12.4). The marker is driven by the KEY, so pressing Shift with a pedal down shows it too.
+    private static String speedText(VehicleWheelEntity vehicle, double speedKmh) {
+        String digits = String.valueOf((int) Math.round(speedKmh));
+        return vehicle.isCruiseKeyHeld() ? "-" + digits + "-" : digits;
+    }
+
+    // The speed text may not spill off the dial's right-hand edge (the readout sits right-of-centre on the
+    // face: centre x = 50 of the 64 px texture, so 26 px is all the room there is). The dashed form is
+    // 26 px at three digits, i.e. exactly the limit - which is why the digits keep their normal size and
+    // only absurd values shrink.
+    private static final int SPEED_TEXT_MAX_W = 26;
+
+    // The speed text is centred, so the dashed form simply grows symmetrically. Never grows past normal.
+    private static float speedTextScale(Minecraft mc, String text) {
+        int width = mc.font.width(text);
+        if (width <= SPEED_TEXT_MAX_W) {
+            return SPEED_TEXT_SCALE;
+        }
+        return SPEED_TEXT_SCALE * SPEED_TEXT_MAX_W / width;
+    }
+
+    // Cluster text colour: white up to 65% of the REDLINE, then a straight lerp to pure red at 100%, and a
+    // red/white blink inside the last 5% of the redline below the gearbox's upshift rpm. `rpm` is the
+    // partial-tick interpolated reading, so the colour ramp follows the needle rather than stepping at 20 Hz.
+    private static int hudTextColour(VehicleWheelEntity vehicle, double rpm, long gameTime) {
+        if (!vehicle.hasDrivetrain()) {
+            return TEXT_WHITE; // no tacho on a legacy vehicle: nothing can be near a redline
+        }
+        double redline = vehicle.getRedlineRpm();
+        if (redline <= 0.0) {
+            return TEXT_WHITE;
+        }
+        int ramp = rpmColour((float) (rpm / redline));
+        double shiftUp = vehicle.getShiftUpRpm();
+        if (shiftUp > 0.0 && rpm >= shiftUp - SHIFT_BLINK_WINDOW * redline) {
+            // ~0.15 s per phase: fast enough to read as a warning, slow enough not to shimmer.
+            return ((gameTime / 3) & 1L) == 0L ? TEXT_WHITE : ramp;
+        }
+        return ramp;
+    }
+
+    private static int rpmColour(float fraction) {
+        if (fraction <= RPM_WHITE_UP_TO) {
+            return TEXT_WHITE;
+        }
+        float t = Mth.clamp((fraction - RPM_WHITE_UP_TO) / (1.0f - RPM_WHITE_UP_TO), 0.0f, 1.0f);
+        int low = (int) (255.0f * (1.0f - t)); // white (255,255,255) -> pure red (255,0,0)
+        return 0xFF000000 | (255 << 16) | (low << 8) | low;
     }
 
     // --- Malfunction HUD -----------------------------------------------------------------------------
-    // The active random malfunctions, as a vertical column of TEXT at the LEFT edge, centred vertically -
+    // The active random malfunctions, as a vertical column of ICONS at the LEFT edge, centred vertically -
     // seen by EVERY rider, not just the driver (the dial above is the driver's; a broken transmission is the
-    // whole crew's problem). The order is the repair order: fire, fuel leak, electronics, drivetrain.
-    // Text only, by request: no icons.
-    private static final int FAULT_TEXT_LEFT = 12;
-    private static final float FAULT_TEXT_SCALE = 1.5f;
-    private static final int FAULT_TEXT_GAP = 4; // gap between two lines, in screen px
+    // whole crew's problem). The order is the repair order: fire, fuel leak, electronics, drivetrain - which
+    // is exactly Malfunction's declaration order, so walking the enum needs no sort.
+    //
+    // ICONS, not text (2026-11-23): one 16x16 HUD texture per fault, so the state is readable at a glance and
+    // in any language. The name keys (`haloomnimotive.fault.*`) are still what the vehicle GUI's repair page
+    // shows; the HUD itself no longer prints a word.
+    private static final int FAULT_ICON_LEFT = 8;
+    // The textures are 16x16 pixel art, drawn 1:1 so no pixel is resampled (the GUI sampler is nearest):
+    // a scaled blit would make some source pixels 1 px and their neighbours 2 px.
+    private static final int FAULT_ICON_SIZE = 16;
+    private static final int FAULT_ICON_GAP = 3; // between two icons, in screen px
+    // Opacity of the 1 px silhouette drawn behind each icon (see the draw loop).
+    private static final float FAULT_ICON_SHADOW_ALPHA = 0.45f;
+    private static final Map<VehicleWheelEntity.Malfunction, ResourceLocation> FAULT_ICONS = Map.of(
+            VehicleWheelEntity.Malfunction.FIRE, hudTexture("temp_high"),
+            VehicleWheelEntity.Malfunction.FUEL_LEAK, hudTexture("fuel_lost"),
+            VehicleWheelEntity.Malfunction.ELECTRONICS, hudTexture("ele_down"),
+            VehicleWheelEntity.Malfunction.DRIVETRAIN, hudTexture("engine_down"));
 
     @SubscribeEvent
     static void onRenderFaultHud(RenderGuiEvent.Post event) {
@@ -502,28 +738,38 @@ public class HaloOmniMotiveClient {
         if (mask == 0) {
             return;
         }
+        preloadHudTextures(); // idempotent; the icons must never flash the missing-texture tile
         int count = 0;
         for (VehicleWheelEntity.Malfunction fault : VehicleWheelEntity.Malfunction.values()) {
             if ((mask & fault.bit()) != 0) {
                 count++;
             }
         }
-        int lineHeight = Math.round(mc.font.lineHeight * FAULT_TEXT_SCALE) + FAULT_TEXT_GAP;
-        int y = (mc.getWindow().getGuiScaledHeight() - count * lineHeight + FAULT_TEXT_GAP) / 2;
         GuiGraphics gui = event.getGuiGraphics();
+        int y = (mc.getWindow().getGuiScaledHeight()
+                - count * FAULT_ICON_SIZE - (count - 1) * FAULT_ICON_GAP) / 2;
+        RenderSystem.enableBlend();
+        RenderSystem.defaultBlendFunc();
         for (VehicleWheelEntity.Malfunction fault : VehicleWheelEntity.Malfunction.values()) {
             if ((mask & fault.bit()) == 0) {
                 continue;
             }
-            Component line = Component.translatable("haloomnimotive.fault." + fault.id());
-            gui.pose().pushPose();
-            gui.pose().translate(FAULT_TEXT_LEFT, y, 0.0f);
-            gui.pose().scale(FAULT_TEXT_SCALE, FAULT_TEXT_SCALE, 1.0f);
-            // Always with the drop shadow: this sits on top of the world, not on a plate.
-            gui.drawString(mc.font, line, 0, 0, 0xFFFFFFFF, true);
-            gui.pose().popPose();
-            y += lineHeight;
+            ResourceLocation icon = FAULT_ICONS.get(fault);
+            if (icon == null) {
+                continue; // a fault with no art: draw nothing rather than a missing-texture tile
+            }
+            // A 1 px dark silhouette underneath, then the art: the text this replaced had a drop shadow, and
+            // this column sits on top of the world (snow, lava, the sky), where red-on-bright can vanish.
+            RenderSystem.setShaderColor(0.0f, 0.0f, 0.0f, FAULT_ICON_SHADOW_ALPHA);
+            gui.blit(icon, FAULT_ICON_LEFT + 1, y + 1, FAULT_ICON_SIZE, FAULT_ICON_SIZE,
+                    0.0f, 0.0f, 16, 16, 16, 16);
+            RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+            gui.blit(icon, FAULT_ICON_LEFT, y, FAULT_ICON_SIZE, FAULT_ICON_SIZE,
+                    0.0f, 0.0f, 16, 16, 16, 16);
+            y += FAULT_ICON_SIZE + FAULT_ICON_GAP;
         }
+        RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+        RenderSystem.disableBlend();
     }
 
     // Gunner reticles HUD, on top of the frame. Independent of onRenderGui (that one returns early for
@@ -556,16 +802,11 @@ public class HaloOmniMotiveClient {
             int height = mc.getWindow().getGuiScaledHeight();
             int cx = width / 2;
             int cy = height / 2;
+            // The centre reticle NEVER moves: it stays on the exact screen centre in both POVs. Scoping used to
+            // re-seat it on the projected aim marker, and because that projection rounds a half pixel the dot
+            // shifted one pixel to the left while zoomed. The scoped camera keeps the aim ray on the centre ray
+            // anyway, so the centre IS the aim point.
             boolean draw = true;
-            if (gunnerZoomWasActive) {
-                int[] marker = GunnerCrosshair.scopeMarkerScreen(mc);
-                if (marker == null) {
-                    draw = false; // raw request is behind the scoped camera
-                } else {
-                    cx = Mth.clamp(marker[0], GUNNER_CROSSHAIR_HALF, width - GUNNER_CROSSHAIR_HALF);
-                    cy = Mth.clamp(marker[1], GUNNER_CROSSHAIR_HALF, height - GUNNER_CROSSHAIR_HALF);
-                }
-            }
             if (draw) {
                 RenderSystem.enableBlend();
                 RenderSystem.defaultBlendFunc();
@@ -600,6 +841,9 @@ public class HaloOmniMotiveClient {
         // Chassis light blooms (headlights / brake / reverse lights) from the `light_bloom` data. Same
         // screen-space treatment and same frame FOV as the shell glow above.
         VehicleLightBloomRenderer.render(event.getGuiGraphics(), pt);
+        // Seat-picker markers: every seat within reach, with the one nearest the crosshair marked "up" (red when
+        // it is already taken, because that click is a forced swap). See SeatMarkers.
+        SeatMarkers.render(event.getGuiGraphics(), pt);
         // Weapon-switch HUD: top-right, vertically mirrored against the speedometer's bottom-right slot.
         drawWeaponHud(mc, event.getGuiGraphics());
     }
@@ -642,7 +886,7 @@ public class HaloOmniMotiveClient {
         int currentW = currentSize[0];
         int currentH = currentSize[1];
         int margin = 12;
-        int right = mc.getWindow().getGuiScaledWidth() - 32 * HUD_SCALE - margin - 8; // speedometer right edge
+        int right = dialRightEdge(mc); // right-aligned with the speedometer dial
         // A single-weapon station still shows its plate; only multi-weapon stations get the smaller
         // "next weapon" preview above it.
         ResourceLocation nextPlate = weapons.size() > 1
@@ -869,9 +1113,16 @@ public class HaloOmniMotiveClient {
             return GUNNER_CROSSHAIR;
         }
         WeaponMount mount = SeatCameraAnchor.weaponMountFor(vehicle, seat.turretIndex());
-        ResourceLocation dot = mount == null ? null
-                : mount.entry(vehicle.selectedWeaponIndex(mount.slotIndex(), mount.weapons().size()))
-                        .crosshairCenterDot();
+        if (mount == null) {
+            return GUNNER_CROSSHAIR;
+        }
+        WeaponEntry entry = mount.entry(vehicle.selectedWeaponIndex(mount.slotIndex(), mount.weapons().size()));
+        // The `crosshair` OBJECT carries its own `center dot` (that is where the reticle data lives now); the
+        // separate `crosshair center dot` field stays supported for parts that only declare that one.
+        if (entry.crosshairDef() != null && entry.crosshairDef().hasCenterDot()) {
+            return entry.crosshairDef().centerDot();
+        }
+        ResourceLocation dot = entry.crosshairCenterDot();
         return dot != null ? dot : GUNNER_CROSSHAIR;
     }
 
@@ -1286,49 +1537,39 @@ public class HaloOmniMotiveClient {
         event.register(switchWeaponKey);
     }
 
-    // Track the tachometer needle. The engine speed it reads is already EASED at the source (see
-    // Powertrain.displayEase, applied in VehicleWheelEntity.updateEngineSpeed), so the needle snaps to the
-    // dial frame that value maps to rather than being smoothed a second time here. Easing twice stacked two
-    // exponentials and closed a shift's rev drop in ~2.5 ticks instead of the gearbox's own `shift time`,
-    // which is what made the sweep and the shift disagree. The frame conversion already quantises to the
-    // dial's own resolution (57 frames), which is where the needle's smoothness comes from.
-    private static void updateTachNeedle(VehicleWheelEntity vehicle) {
-        if (!vehicle.hasDrivetrain() || vehicle.getRedlineRpm() <= 0.0) {
-            tachFrameVehicleId = -1;
-        } else {
-            float target = dialFrame(vehicle);
-            if (vehicle.getId() != tachFrameVehicleId) {
-                // Mounting, or switching vehicles: start AT the reading. Sweeping up from the last
-                // vehicle's needle would be nonsense.
-                tachFrameVehicleId = vehicle.getId();
-            }
-            tachFrame = target;
-        }
-        // Boost gauge, same treatment. It simply has no needle at all on a vehicle without forced
-        // induction (the gauge is not drawn then either).
-        if (!vehicle.hasForcedInduction()) {
-            boostFrameVehicleId = -1;
+    // --- Speed stabiliser key (docs/new-physics.md §12) ------------------------------------------------
+    // The RAW sneak key, sent to the server. Vanilla CONSUMES the sneak flag while riding
+    // (LocalPlayer.rideTick clears input.shiftKeyDown, and the server's Player.rideTick clears the shared
+    // flag), so neither isShiftKeyDown() nor ServerboundPlayerInputPacket can carry a HELD sneak - the
+    // assist read "not held" a tick into every press and never engaged. `Options.keyShift.isDown()` is the
+    // physical key and is untouched by that, so the client owns the state and mirrors it to the server.
+    //
+    // Runs BEFORE the level tick (Pre), so the driver's own prediction uses the key on the same tick the
+    // server will; the packet is only sent when the bit actually changes (or when the ride changes, which
+    // is what re-syncs it after mounting).
+    private static boolean cruiseKeySent;        // last bit sent
+    private static int cruiseKeySentVehicle = -1; // last vehicle id sent for
+
+    @SubscribeEvent
+    static void onClientTickEarly(ClientTickEvent.Pre event) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.level == null) {
+            cruiseKeySentVehicle = -1;
             return;
         }
-        if (vehicle.getId() != boostFrameVehicleId) {
-            boostFrameVehicleId = vehicle.getId();
+        if (!(mc.player.getVehicle() instanceof VehicleWheelEntity vehicle)
+                || vehicle.getControllingPassenger() != mc.player) {
+            cruiseKeySentVehicle = -1; // not driving: the next mount resends
+            return;
         }
-        boostFrame = boostDialFrame(vehicle);
-    }
-
-    // The boost-gauge frame a reading maps to (0..30 = tb0..tb30), from the 0..1 boost level. Shared by
-    // the eased needle and the instant path, like dialFrame.
-    private static int boostDialFrame(VehicleWheelEntity vehicle) {
-        return (int) Math.round(Mth.clamp(vehicle.getDisplayBoost(), 0.0, 1.0) * BOOST_FRAMES);
-    }
-
-    // The dial frame a reading maps to (0..56), shared by the eased needle and the instant path.
-    private static int dialFrame(VehicleWheelEntity vehicle) {
-        double rpm = vehicle.getDisplayRpm();
-        double redline = vehicle.getRedlineRpm();
-        boolean tacho = vehicle.hasDrivetrain() && redline > 0.0;
-        double frac = tacho ? rpm / redline : vehicle.getDisplaySpeed() * 3.6 / vehicle.getMaxSpeedKmh();
-        return (int) Math.round(Mth.clamp(frac * 56.0, 0.0, 56.0));
+        boolean held = mc.options.keyShift.isDown();
+        vehicle.setCruiseKey(held); // local prediction
+        if (held != cruiseKeySent || vehicle.getId() != cruiseKeySentVehicle) {
+            cruiseKeySent = held;
+            cruiseKeySentVehicle = vehicle.getId();
+            PacketDistributor.sendToServer(new VehicleActionPayload(vehicle.getId(),
+                    VehicleActionPayload.CRUISE, held ? "1" : "0"));
+        }
     }
 
     // The driver's camera follows the vehicle's velocity direction above 15 km/h. The mouse input
@@ -1345,6 +1586,12 @@ public class HaloOmniMotiveClient {
         updateGunnerZoom(mc);
         updateWeaponSwitch(mc);
         updateGunnerAim(mc);
+        // A seat's `vision` (default view + smooth time): switches the camera on mount / dismount / seat
+        // change and runs the pose blend. Before the riding early-out below, so a dismount still restores.
+        VehicleVision.tick(mc);
+        // Rider player animations (get in / get out / idle / steering). Runs for EVERY player in view, so it
+        // must not sit after the "are we riding?" early-out below.
+        RiderAnimations.tick(mc);
         // Engine audio runs for EVERY vehicle in view, not just the one being ridden, so it sits before
         // the "are we riding?" early-out below. Same for the chassis one-shots (impacts, landings, tire
         // squeal), which must be heard from the ground as well as from the driver's seat.
@@ -1353,10 +1600,8 @@ public class HaloOmniMotiveClient {
         if (!(mc.player.getVehicle() instanceof VehicleWheelEntity vehicle)) {
             cameraWasFollowing = false; // dismounted: reset so the next mount re-baselines
             dismountHoldTicks = 0;
-            tachFrameVehicleId = -1;    // and drop the tacho needle so the next mount re-baselines
             return;
         }
-        updateTachNeedle(vehicle);
         // X: move to the next free seat (driver and passengers alike - e.g. a passenger takes over the
         // driver seat after the driver left). The server re-binds and syncs the new seating.
         if (switchSeatKey != null && switchSeatKey.consumeClick()) {
@@ -1437,11 +1682,23 @@ public class HaloOmniMotiveClient {
     private static final int DISMOUNT_HOLD_TICKS = 20; // 1 s at 20 tps
 
     private static void updateDismountHold(Minecraft mc) {
+        // The get-out clip IS the dismount: while it runs, the request is already in flight (RiderAnimations
+        // sends the packet on the clip's last frame). A held J must not start a SECOND countdown - it used to
+        // re-arm `beginGetOut` every second, which restarted the clip from its first frame and pushed the actual
+        // dismount back for as long as the key was held.
+        if (mc.player != null && RiderAnimations.isGettingOut(mc.player)) {
+            dismountHoldTicks = 0;
+            return;
+        }
         if (dismountKey != null && dismountKey.isDown()) {
             dismountHoldTicks++;
             if (dismountHoldTicks >= DISMOUNT_HOLD_TICKS) {
                 dismountHoldTicks = 0;
-                PacketDistributor.sendToServer(new DismountVehiclePayload());
+                // A seat's `animation.get out` plays FIRST, and the dismount packet is sent by RiderAnimations
+                // when that clip ends (so the rider visibly climbs out instead of popping onto the ground).
+                if (!RiderAnimations.beginGetOut(mc.player)) {
+                    PacketDistributor.sendToServer(new DismountVehiclePayload());
+                }
             } else {
                 // Item-bar hint: 长按 {bound key} 离开 {remaining seconds}
                 double remaining = 1.0 - dismountHoldTicks / 20.0;
@@ -1474,8 +1731,10 @@ public class HaloOmniMotiveClient {
         if (mc.options.getCameraType().isFirstPerson()) {
             // A stabilised sight stays level in world space: never inherit the chassis pitch/roll.
             boolean stabilized = SeatCameraAnchor.isStabilized(vehicle, mc.player);
-            float pitch = vehicle.getPitch((float) event.getPartialTick());
-            float roll = vehicle.getRoll((float) event.getPartialTick());
+            // CAMERA tilt, not the raw visual one: a tip-over spins the hull a full 360 degrees, and the
+            // view must not go with it (the camera levels out and eases back afterwards).
+            float pitch = vehicle.getCameraPitch((float) event.getPartialTick());
+            float roll = vehicle.getCameraRoll((float) event.getPartialTick());
             if (!stabilized && (pitch != 0.0f || roll != 0.0f)) {
                 event.setPitch(event.getPitch() + FP_TILT_PITCH * pitch);
                 event.setRoll(event.getRoll() + FP_TILT_ROLL * roll);

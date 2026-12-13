@@ -12,12 +12,19 @@
   "tank size": 500,
   "engine efficiency":0.7,
   "breaking efficiency":0.3,
+  "air resistance":0.1,
   "wheelbase": 2.55,
   "track": 1.87,
-  "wheel locators": [[-0.935, 0, 1.279], [0.935, 0, 1.279], [-0.935, 0, -1.272], [0.935, 0, -1.272]],
   "turning wheel locators": [[-0.935, 0, 1.279], [0.935, 0, 1.279]],
   "visual wheel radius": 0.6,
   "motorcycle center of gravity":true,
+  "spring force rate":3,
+  "roll":{
+    "locators": [[-0.935, 0, 1.279], [0.935, 0, 1.279], [-0.935, 0, -1.272], [0.935, 0, -1.272]],
+    "height": 1.25,
+    "mass center":[0,0.1,0],
+    "center":[0,0.5,0]
+  },
   "storage":"mini",
     "armor":{
     "front": 1,
@@ -88,7 +95,10 @@
   "recipe":[
     "minecraft:iron_block 1",
     "minecraft:leather 1",
-    "minecraft:redstone 18"
+    "minecraft:redstone 18",
+    "minecraft:glass 1",
+    "minecraft:copper_ingot 4",
+    "minecraft:slime_ball 1"
   ],
   "passenger":[
     {
@@ -100,14 +110,36 @@
       },
       "turret index":0,
       "advanced third-person":true,
+      "vision":{
+        "default":"TP",
+        "smooth time":0.5
+      },
       "advanced third-person offset":{
         "anchor":[0, 3, 0],
         "distance":3
+      },
+      "animation":{
+        "file":"default_vehicle:animations/player.animation.json",
+        "get in face":"right",
+        "get out face":"left",
+        "get in":"get_in",
+        "get out":"get_out",
+        "idle":"drive_ride_idle",
+        "left":"drive_ride_right",
+        "right":"drive_ride_left",
+        "lock body":true
       }
     },
     {
       "position":[0, 1.2, -1],
-      "is driver":false
+      "is driver":false,
+      "animation":{
+        "file":"default_vehicle:animations/player.animation.json",
+        "get in face":"front",
+        "get out face":"back",
+        "get in":"get_in",
+        "get out":"get_out"
+      }
     }
   ],
   "light_bloom":[

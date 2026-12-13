@@ -3,8 +3,14 @@
   "tag": "medium weapon",
   "model": "default_vehicle:geo/appearance/turret_roc.json",
   "texture": "default_vehicle:textures/appearance/turret_roc.png",
-  "crosshair": "default_vehicle:textures/hud/crosshair_roc.png",
-  "crosshair center dot": "default_vehicle:textures/hud/center_dot1.png",
+  "crosshair":{
+    "center dot":"default_vehicle:textures/hud/center_dot1.png",
+    "outer":{
+      "way":"horziontal",
+      "left":"default_vehicle:textures/hud/crosshair_roc1.png",
+      "right":"default_vehicle:textures/hud/crosshair_roc2.png"
+    }
+  },
   "animation": "default_vehicle:animations/turret_roc.animation.json",
   "icon":"default_vehicle:textures/hud/roc.png",
   "mass": 100,
@@ -123,9 +129,8 @@
     "axial pitch":[0,1.25,1]
   },
   "recipe":[
-    "minecraft:iron_ingot 27",
-    "minecraft:slime_ball 6",
-    "minecraft:leather 1",
-    "minecraft:redstone 32"
+    "minecraft:iron_ingot 24",
+    "minecraft:leather 2",
+    "minecraft:redstone 8"
   ]
 }

@@ -42,12 +42,39 @@ public record SeatDef(
         int turretIndex,
         boolean axialRotation,
         @Nullable Vec3 axialYaw,
-        @Nullable Vec3 axialPitch) {
+        @Nullable Vec3 axialPitch,
+        // `vision`: the view this seat puts its rider into when they sit down - the "default" view
+        // (`"TP"` = third person back, `"FP"` = first person) and `smooth time`, the seconds the camera
+        // takes to travel from the view the rider was already in to that one. Null `visionDefault` = the
+        // seat does not touch the rider's view (old packs, and every seat but the one that asks for it).
+        @Nullable String visionDefault,
+        double visionSmoothTime,
+        // `animation`: the PLAYER animations this seat plays (PlayerAnimator): get in / get out / idle and the
+        // two steering clips, plus the way the rider's body faces during the get-in / get-out clip. NONE = the
+        // seat plays nothing and the rider keeps the vanilla pose.
+        PlayerAnimationDef animation) {
 
     // Legacy single-driver fallback for a chassis with no `passenger` data: the pre-seats hardcoded
     // driver seat at the m12 cabin (left side, near center; see VehicleWheelEntity).
     public static final SeatDef DRIVER_DEFAULT = new SeatDef(0.5, 0.9, 0.0, true, List.of(), List.of(),
-            null, null, false, null, false, null, 4.0, -1, false, null, null);
+            null, null, false, null, false, null, 4.0, -1, false, null, null, null, 0.0,
+            PlayerAnimationDef.NONE);
+
+    // Whether this seat plays any player animation at all.
+    public boolean hasPlayerAnimation() {
+        return this.animation.hasAny();
+    }
+
+    // Whether this seat imposes a default view on its rider at all.
+    public boolean hasVision() {
+        return this.visionDefault != null;
+    }
+
+    // The view this seat asks for: true = third person (back), false = first person. Only meaningful when
+    // `hasVision()`; anything else than "TP" is parsed as first person.
+    public boolean visionThirdPerson() {
+        return "TP".equals(this.visionDefault);
+    }
 
     // Whether this seat binds the first-person camera to its own vehicle-local point.
     public boolean hasAdvancedFirstPerson() {

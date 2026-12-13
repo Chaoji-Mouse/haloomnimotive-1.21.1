@@ -53,6 +53,7 @@ public final class Powertrain {
 
     // --- Derived once at construction ---
     private final double shiftUpRpm;
+    private final double launchRpm;         // crank speed held during a clutch-slip launch
     private final double[] shiftSpeedMps;   // indexed by 1-based gear; [0] unused
     private final double[] reverseShiftSpeedMps; // indexed by 1-based reverse gear; [0] unused
     private final double topSpeedMs;
@@ -66,6 +67,9 @@ public final class Powertrain {
         this.turbo = turbo;
         this.efficiency = efficiency;
         this.shiftUpRpm = engine.powerPeakRpm();
+        // Clutch-slip launch speed: the rpm that makes the most crank torque (see rpmUnderLoad).
+        this.launchRpm = Math.max(engine.idleRpm(),
+                Math.min(engine.torquePeakRpm(), engine.redline()));
         int n = gearbox.gearCount();
         this.shiftSpeedMps = new double[n + 1];
         for (int g = 1; g <= n; g++) {
@@ -136,15 +140,20 @@ public final class Powertrain {
     }
 
     // Engine speed while airborne: the wheels are unloaded, so the crank is no longer tied to road speed
-    // and follows the throttle instead (docs §1.4). This is the ONLY free-rev in the model: a gear change
-    // does NOT free-rev (it is a torque interruption, see SHIFT_TORQUE_SCALE), so the engine speed stays a
-    // pure read of road speed on the ground - through a shift included.
+    // and follows the ACCELERATOR PEDAL instead (docs §1.4). This is the ONLY free-rev in the model: a gear
+    // change does NOT free-rev (it is a torque interruption, see SHIFT_TORQUE_SCALE), so the engine speed
+    // stays a pure read of road speed on the ground - through a shift included.
+    //
+    // `pedal` is a normalised 0..1 ACCELERATOR demand, not the raw input axis: the brake pedal (S while
+    // driving forward, W while reversing) is a negative axis value and must land on 0 here. Taking the
+    // absolute value of the raw axis used to make stepping on the brake in mid-air rev the engine to the
+    // redline - the vehicle "free-revved" exactly when the driver asked to slow down.
     //
     // Feeds nothing but the tachometer and the turbo's boost - it must never reach driveAccel*, because the
     // gear/thrust model stays a pure function of road speed.
-    public double airborneRpm(double throttle, double rpm, double dt) {
+    public double airborneRpm(double pedal, double rpm, double dt) {
         double target = this.engine.idleRpm()
-                + Math.min(1.0, Math.abs(throttle)) * (this.engine.redline() - this.engine.idleRpm());
+                + Math.min(1.0, Math.max(0.0, pedal)) * (this.engine.redline() - this.engine.idleRpm());
         double k = 1.0 - Math.exp(-dt / AIRBORNE_SPINUP_SECONDS);
         return rpm + (target - rpm) * k;
     }
@@ -193,13 +202,72 @@ public final class Powertrain {
 
     // Forward acceleration (m/s^2) at a road speed in a given gear, with a boost level in [0,1].
     // a = torque(rpm) x boost multiplier x total ratio x efficiency / (wheel radius x mass)
+    //
+    // This is the LOCKED-CLUTCH figure: the crank is wherever the gearing puts it. Used for everything that
+    // reasons about a MOVING vehicle (gear scheduling, climb limits, the steady state of the estimate). A
+    // standing START goes through driveAccelLaunching instead - see rpmUnderLoad.
     public double driveAccel(double speedMs, int gear, double mass, double boost) {
+        return driveAccelAtRpm(rpmAt(speedMs, gear), gear, mass, boost);
+    }
+
+    // The same chain at an explicit crank speed. `rpm` is what the clutch decides: geared (rpmAt) once the
+    // clutch is locked, the launch floor while it is still slipping (rpmUnderLoad).
+    private double driveAccelAtRpm(double rpm, int gear, double mass, double boost) {
         if (mass <= 0.0) {
             return 0.0;
         }
-        double torque = effectiveTorque(rpmAt(speedMs, gear), boost);
+        double torque = effectiveTorque(rpm, boost);
         double ratio = this.gearbox.totalRatio(gear);
         return torque * ratio * this.efficiency / (this.wheelRadius * mass);
+    }
+
+    // --- Clutch-slip launch (docs/grade.md §6.2) ---
+    //
+    // There is deliberately no clutch in this model, but a STANDING vehicle still launches through one, and
+    // leaving that out had a visible consequence: `rpmAt(0, gear)` is floored at IDLE, so the thrust at a
+    // standstill was the torque of the curve's first node - about two thirds of peak on the shipped engines -
+    // and a powerful vehicle never asked the tires for more than they could pass. That is not a launch. With
+    // the clutch still slipping the crank can sit at the speed that makes the most torque while the wheels
+    // catch up, which is exactly what lets a big engine break the tires loose from a standstill.
+    //
+    // So the LOWEST forward gear (and the lowest reverse gear) gets an rpm FLOOR of the torque peak. Two
+    // properties fall out of that on their own:
+    //
+    //   - the slip ENDS by itself: the floor is a `max`, so once the wheels have dragged the crank past the
+    //     launch speed (that happens at speedAtRpm(1, launchRpm)) the geared value wins and the curve takes
+    //     over again;
+    //   - only 1st (and R1) is affected, because a clutch only ever slips from a standstill. Applying the
+    //     floor in every gear would hand a vehicle cruising in 4th the peak torque it cannot make at that
+    //     crank speed, which would be a far bigger change than this feature.
+    //
+    // `pedalDown` is the driver's foot. With the throttle released the clutch is at rest, so a standing
+    // vehicle reads its idle speed and the floor is not applied.
+    public double launchRpm() {
+        return this.launchRpm;
+    }
+
+    // Crank speed to present for a road speed in a gear, WITH the launch floor where it belongs.
+    public double rpmUnderLoad(double speedMs, int gear, boolean pedalDown) {
+        double geared = rpmAt(speedMs, gear);
+        if (!pedalDown || gear != 1) {
+            return geared;
+        }
+        return Math.max(geared, this.launchRpm);
+    }
+
+    // The same for reverse, where only the lowest reverse gear (the creeper) can be launched from rest.
+    public double rpmUnderLoadReverse(double speedMs, int reverseGear, boolean pedalDown) {
+        double geared = rpmReverse(speedMs, reverseGear);
+        if (!pedalDown || reverseGear != 1) {
+            return geared;
+        }
+        return Math.max(geared, this.launchRpm);
+    }
+
+    // Thrust for a launch: the drivetrain may hold the crank at its launch speed while the clutch slips.
+    // Identical to driveAccel() above that speed and outside 1st gear.
+    public double driveAccelLaunching(double speedMs, int gear, double mass, double boost) {
+        return driveAccelAtRpm(rpmUnderLoad(speedMs, gear, true), gear, mass, boost);
     }
 
     // Reverse acceleration (m/s^2, magnitude): the same chain through the reverse ratio.
@@ -209,10 +277,19 @@ public final class Powertrain {
 
     // Reverse acceleration in a specific reverse gear (1 = lowest/creeper, last = fastest).
     public double driveAccelReverse(double speedMs, double mass, double boost, int reverseGear) {
+        return driveAccelReverseAtRpm(rpmReverse(speedMs, reverseGear), mass, boost, reverseGear);
+    }
+
+    // Reverse with the clutch-slip launch floor (R1 only) - the mirror of driveAccelLaunching.
+    public double driveAccelReverseLaunching(double speedMs, double mass, double boost, int reverseGear) {
+        return driveAccelReverseAtRpm(rpmUnderLoadReverse(speedMs, reverseGear, true), mass, boost, reverseGear);
+    }
+
+    private double driveAccelReverseAtRpm(double rpm, double mass, double boost, int reverseGear) {
         if (mass <= 0.0) {
             return 0.0;
         }
-        double torque = effectiveTorque(rpmReverse(speedMs, reverseGear), boost);
+        double torque = effectiveTorque(rpm, boost);
         return torque * this.gearbox.reverseTotalRatio(reverseGear) * this.efficiency
                 / (this.wheelRadius * mass);
     }
@@ -253,9 +330,16 @@ public final class Powertrain {
         return this.turbo == null ? 0.0 : this.turbo.target(rpm, this.engine.redline());
     }
 
-    // One tick of the boost lag towards `boostTarget`; stays 0 without a turbo.
-    public double stepBoost(double boost, double rpm, double dt) {
-        return this.turbo == null ? 0.0 : this.turbo.step(boost, rpm, this.engine.redline(), dt);
+    // The TURBO has two states (see TurboSpec): the compressor shaft (slow, driven by exhaust energy) and the
+    // manifold pressure (fast, gated by the throttle). One tick of each; both stay 0 without a turbo.
+    // `loaded` = the driver's foot is on the pedal, `cutting` = the gearbox is in a torque cut right now.
+    public double stepTurboShaft(double shaft, double rpm, boolean loaded, boolean cutting, double dt) {
+        return this.turbo == null ? 0.0 : this.turbo.stepShaft(shaft, rpm, this.engine.redline(),
+                loaded && !cutting, dt);
+    }
+
+    public double stepManifold(double boost, double shaft, boolean loaded, boolean cutting, double dt) {
+        return this.turbo == null ? 0.0 : this.turbo.stepManifold(boost, shaft, loaded, cutting, dt);
     }
 
     // --- Gearing ---
@@ -342,6 +426,7 @@ public final class Powertrain {
         double dt = 1.0 / 20.0;
         double maxSeconds = 120.0;
         double v = 0.0;
+        double shaft = 0.0;
         double boost = 0.0;
         int gear = 1;
         int shiftTimer = 0;
@@ -351,12 +436,20 @@ public final class Powertrain {
                 gear = next;
                 shiftTimer = this.gearbox.shiftTimeTicks();
             }
-            double cut = shiftTimer > 0 ? SHIFT_TORQUE_SCALE : 1.0;
-            if (shiftTimer > 0) {
+            boolean cutting = shiftTimer > 0;
+            double cut = cutting ? SHIFT_TORQUE_SCALE : 1.0;
+            if (cutting) {
                 shiftTimer--;
             }
-            v = Math.min(top, v + driveAccel(v, gear, mass, boost) * cut * dt);
-            boost = stepBoost(boost, rpmAt(v, gear), dt);
+            // Full throttle throughout, so the clutch may slip in 1st exactly as it does at runtime (the
+            // launch floor), and the crank speed the turbo sees is that same slipped speed.
+            double crank = rpmUnderLoad(v, gear, true);
+            v = Math.min(top, v + driveAccelAtRpm(crank, gear, mass, boost) * cut * dt);
+            // A shift is a torque cut: the gate dips for the window, so the manifold loses part of its
+            // pressure and snaps back when the cut ends - the same two states the runtime steps, so the
+            // modelled 0-100 carries the same boost loss the driver feels.
+            shaft = stepTurboShaft(shaft, crank, true, cutting, dt);
+            boost = stepManifold(boost, shaft, true, cutting, dt);
             if (v >= targetMs) {
                 return t + dt;
             }
@@ -395,9 +488,10 @@ public final class Powertrain {
 
     // A one-line summary for the startup log.
     public String describe() {
-        return String.format("idle=%.0f redline=%.0f shiftUp=%.0f gears=%d final=%.2f rev=%.2f R=%.2f%s"
+        return String.format("idle=%.0f redline=%.0f shiftUp=%.0f launch=%.0f gears=%d final=%.2f rev=%.2f R=%.2f%s"
                         + " -> top=%.1fkm/h reverse=%.1fkm/h",
-                this.engine.idleRpm(), this.engine.redline(), this.shiftUpRpm, this.gearbox.gearCount(),
+                this.engine.idleRpm(), this.engine.redline(), this.shiftUpRpm, this.launchRpm,
+                this.gearbox.gearCount(),
                 this.gearbox.finalDrive(), this.gearbox.reverseRatio(), this.wheelRadius,
                 this.turbo == null ? "" : String.format(" boost=%.2f", this.turbo.boostGain()),
                 this.topSpeedKmh(), this.reverseTopSpeedMs * 3.6);

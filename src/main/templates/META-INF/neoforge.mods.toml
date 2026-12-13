@@ -11,7 +11,9 @@ modLoader="javafml" #mandatory
 loaderVersion="${loader_version_range}" #mandatory
 
 # The license for you mod. This is mandatory metadata and allows for easier comprehension of your redistributive properties.
-# Review your options at https://choosealicense.com/. All rights reserved is the default copyright stance, and is thus the default here.
+# Split license: MIT for the mod itself, All Rights Reserved (non-commercial) for the bundled
+# default_vehicle content pack under packs/default_vehicle/ + assets/default_vehicle/.
+# Full texts: LICENSE and LICENSE-ASSETS in the jar root.
 license="${mod_license}"
 
 # A URL to refer people to when problems occur with this mod
@@ -94,6 +96,16 @@ config="${mod_id}.mixins.json"
     type="required"
     versionRange="[4.8,)"
     ordering="NONE"
+    side="BOTH"
+
+# PlayerAnimator (player animation library) prerequisite: rider get-in / get-out / idle / steering animations.
+# Only the CLIENT needs it (it animates the player model), but the mod itself loads on both sides, so the
+# dependency is declared for BOTH to keep a dedicated server from starting without it.
+[[dependencies.${mod_id}]]
+    modId="playeranimator"
+    type="required"
+    versionRange="[2.0.4,)"
+    ordering="AFTER"
     side="BOTH"
 
 # Features are specific properties of the game environment, that you may want to declare you require. This example declares

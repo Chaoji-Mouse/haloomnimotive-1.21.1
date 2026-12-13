@@ -59,6 +59,11 @@ public record AttachmentDef(
         int index,
         List<ObbDef> obbs,
         @Nullable TurretTraverse traverse,
+        // The SLOT's optional `animation info` block (see AnimationInfo): the outermost layer of the
+        // chassis slot -> mount -> weapon clip/axis merge. It is also the block that lets a slot bind its
+        // CHASSIS bones to the station's yaw (the m808's `turret2` / `turret2_base` mini-turret ring),
+        // which is the only way a part-less chassis geometry can aim with the gun mounted on it.
+        @Nullable AnimationInfo animationInfo,
         // Wheel slots only: how far (blocks) each wheel bone may move up/down to follow the terrain
         // independently of the body. 0 = rigid wheels.
         double terrainAdaptation,

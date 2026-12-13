@@ -21,8 +21,8 @@
     "shift time": 10
   },
   "recipe": [
-    "minecraft:iron_block 3",
+    "minecraft:iron_block 1",
     "minecraft:redstone 8",
-    "minecraft:iron_ingot 6"
+    "minecraft:iron_ingot 8"
   ]
 }

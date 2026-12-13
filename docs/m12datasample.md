@@ -59,24 +59,50 @@
   "armor":{ "front":16, "rear":10, "left":10, "right":10, "top":10, "bottom":10 },
   # 车轮几何（可选，但强烈建议新底盘填写）：用于地形俯仰/侧倾、轮胎烟尘位置、转向几何与轮子转速动画。
   #   "wheelbase" / "track"：前后轴距 / 左右轮距（格）。
-  #   "wheel locators"：4 个车体局部坐标 [x,y,z]，顺序为前左、前右、后左、后右；不写则由 wheelbase/track 生成矩形。
+  #   4 个"定位点"已经搬进 "roll.locators"（见下），顶层的 "wheel locators" **不再读取**。
   #   "turning wheel locators"：会转向的轮子的车体局部坐标（2 个前轮 / 四轮转向时 4 个都写），数量 >=1。
   #       这些点的**平均 x/z** 就是车体转向的 yaw 轴：车身绕它旋转，而不是绕实体原点。不写/写空则
-  #       回退到全部 "wheel locators"（对称布局的中心 = 原点，旧包行为不变）。
+  #       回退到全部 "roll.locators"（对称布局的中心 = 原点，旧包行为不变）。
   #   "visual wheel radius"：轮子旋转动画用的视觉半径（格），与轮胎配件的 "wheel radius"（齿比用）分开。
   # 不写这些字段时使用 m12 的旧常量，因此旧包行为不变。
   "wheelbase": 4.63,
   "track": 2.69,
-  "wheel locators": [[-1.345, 0, 2.315], [1.345, 0, 2.315], [-1.345, 0, -2.315], [1.345, 0, -2.315]],
   "turning wheel locators": [[-1.345, 0, 2.315], [1.345, 0, 2.315], [-1.345, 0, -2.315], [1.345, 0, -2.315]],
   "visual wheel radius": 0.7,
+  # "roll"（可选）：G 力倾斜比例 + **翻滚盒子**。
+  #   ① "angle per g"：每 1 g 加速度（横向 = 过弯侧倾，纵向 = 加速抬头 / 刹车点头）车身倾斜多少度，缺省 6。
+  #      参考质量是 REF_MASS = 3000 kg：实际倾角 = `angle per g × 3000 / 车重`，所以重车自然更"稳"
+  #      （m808 这种 65 t 几乎不倾），轻车更活泼。m12（≈2865 kg）实际约 6.3°/g。
+  #      这是**纯视觉**量：只喂 visualRoll / visualPitch（相机、座位、OBB 判定箱跟着倾斜），不参与受力。
+  #      写 0 = 车身完全水平（只跟地形，不吃 G 力）。
+  #   ② "locators"：**4 个定位点**（车体局部 [x,y,z]，顺序前左、前右、后左、后右，必须正好 4 个）。
+  #      它们既是车轮的接地点（地形倾斜 / 烟尘 / 转向支点回退都用它），也是翻滚盒子的**底面四角**。
+  #   ③ "height"：盒子从这 4 个点向上多高（格）。4 个点 + height = 一个长方体，它的 **8 个顶点**就是
+  #      翻滚的检测点。
+  #   ④ "mass center"：重心（同一局部坐标）。从重心往下画垂线，垂线从长方体的哪个面穿出去，那个面就是
+  #      **检测面**，它的 4 个顶点是**激活监测点**（参与倾斜计算）。检测面 = 底面 → 车是正的；
+  #      = 其他任何面 → 重心已经出了底面，车**翻了**（详见 docs/m12-animation.md §4.2）。
+  #   ⑤ "center"：旋转中心（保留字段）。翻滚时车壳被**钉在它踩着的那个角上**滚过去（这才会"滚"出位移），
+  #      所以实际转轴是接触棱；这个点不再单独影响可见效果。
+  #   另外：**地形只往上抬，不主动向下贴合** —— 激活点地面比车高就抬起那端；只低一点点（≤0.45 格）按
+  #   车底基准算（车不会往浅坑里"折"下去）；地面低超过 0.45 格（踩空/深坑）或**下方完全没有方块**时
+  #   那个角才向下掉，而且**不限角度**。
+  "roll":{
+    "locators": [[-1.345, 0, 2.315], [1.345, 0, 2.315], [-1.345, 0, -2.315], [1.345, 0, -2.315]],
+    "height": 2,
+    "mass center":[0, 1, 0],
+    "center":[0, 1, 0]
+  },
   # "motorcycle center of gravity"（可选，缺省 false）：true = 高重心两轮车，G 力侧倾反向（压弯），
   #   地形侧倾保持不变。m274 使用 true。
+  # "spring force rate"（可选，数值，缺省 1，解析时下限 0.05）：**G 力倾斜的除倍率** —— 2 = G 力倾斜减半，
+  #    0.5 = 加倍。只作用在 G 力那条视觉弹簧上（过弯侧倾 / 加速抬头 / 刹车点头），地形倾斜与翻车判定不受影响。
+  #    例：m274 写 2，所以它的 G 力倾斜是 `angle per g × REF_MASS/车重 ÷ 2`。
   # "motorcycle center of gravity": true,
   # 履带底盘（"physics": "vehicle_track"）额外字段；轮式底盘不需要写：
   #   "track locators"：履带接地点 [x,y,z]，数量 >=1（左右各一点或四角都可以）。左右两侧平均 x 之差 =
   #       履带中心距（差速转向用），所有点平均 x/z = 车身 yaw 轴；地形俯仰/侧倾与履带烟尘也用它。
-  #       不写/写空则回退 "wheel locators"。
+  #       不写/写空则回退 "roll.locators"。
   #   "dual-flow transmission"：true = 双流转向（能原地中心转向），false/不写 = 离合-制动转向（需要车速）。
   #   履带车同样用 "visual wheel radius" 控制负重轮动画转速。详见 docs/new-physics.md §11。
   # "physics": "vehicle_track",
@@ -219,6 +245,11 @@
    #   各装一把 xm250，一个在座位架的 turret2_weapon 上、一个在底盘 turret2 上。
    #   反过来，配件文件里也可以写 "use tag"（表示"本配件算作这个标签"），两个方向等价。
       "index":0
+    # "animation info"（可选，槽位级）：见 [animation-info.md](animation-info.md)。这里只强调两个与人相关的点：
+    #   · 槽位写 "roll yaw": true 且该槽位的配件**没有可见模型**（visibility=false 或没有 model）时，
+    #     该槽位绑定的**底盘骨**会跟着这条武器站的炮塔 yaw 转 —— 这是"座圈/炮塔壳画在底盘模型里、
+    #     炮画在配件模型里"时唯一能让两者一起转的办法（m808 的 extra seats 就这么写）。
+    #   · 槽位的 "idle"/"fire"/"reload" 只是给所装配件提供**缺省 clip 名**，配件自己的 animation info 会覆盖它。
     },
    # 炮塔是**三层**的：底盘槽位（这里）-> 炮塔底座配件（如 vertical_turret，有模型）-> 武器配件
    # （如 m41hmg，tag 为 "medium weapon"）。武器不是底盘的槽位，而是底座配件自己的 "attachments"
@@ -312,6 +343,27 @@
   #    该槽位装的是 xm250grn，它的 "view" 只写 canzoom/zoom distance（没有 position）→ 眼睛仍用该座位
   #    自己的视角，但右键能开镜；没有 view 的零件则完全用座位视角。炮塔 view 的完整规则见
   #    [turret-view.md](turret-view.md)。
+  #  "vision"（可选，对象）：上车后自动切换到哪种视角。
+  #    "default"： "TP" = 第三人称背面 / "FP" = 第一人称。写别的值会报 issue 并被忽略。
+  #    "smooth time"：切换时相机从**当前视角**平滑移动到目标视角花多少秒（0 = 瞬间切；<=0.5 常用）。
+  #    只作用于**声明了这一座的座位**：其他座位不写就完全不动玩家的视角（老包行为不变）。
+  #    下车（含翻车被弹出）时自动切回**上车前**的视角；骑乘中按 F5 手动切视角仍允许（手动切会取消
+  #    正在进行的平滑）。换座位（X）时按新座位的 "vision" 重新套用。
+  #    实现：相机 TYPE 立即切换（否则模型显隐不对），"smooth time" 由 **Camera Mixin** 每帧把相机位置
+  #    从旧视角的机位插值到新视角的机位（两个视角朝向相同，所以只是推拉）。
+  #  "animation"（可选，对象）：这一座的**玩家动画**（PlayerAnimator 前置；详见 player-animation.md）。
+  #    "file"：动画 JSON 的资源位置（我们自己的包资产，如 "default_vehicle:animations/player.animation.json"）。
+  #            同一个文件里可以有多个动画，下面各键填的是**动画名**（不是文件名）。
+  #    "get in" / "get out"：上车后播放 / 下车前播放。**"get out" 播完才真正下车**（长按 J 完成时先播，
+  #            播完/超时 10 s 才发送下车），期间玩家仍在座位上。
+  #    "get in face" / "get out face"：播这个动画时玩家**身体朝向**，以车头为前方，只能写
+  #            "front" / "back" / "left" / "right"（= 相对车体 yaw 的 0 / 180 / -90 / +90）。
+  #    "idle"：坐着时的循环动画（没有其它动画时）。
+  #    "left" / "right"：转向动画——司机按 A/D 时正放到最后一帧停住，松开后倒放回正（只有本人看得到）。
+  #    "lock body"（bool，可选，缺省 false）：为真时骑手的**身体**只能相对车头左右各转 30°
+  #            （`PlayerAnimationDef.BODY_LOCK_DEG`），头/视线仍然自由——坐着开车回头看时躯干不会整圈转过去。
+  #            只锁躯干（`yBodyRot`），对**所有客户端**都生效（每个客户端自己算 body yaw）。
+  #    缺哪个键就跳过哪个行为；没有 "file" 或没有 "animation" 对象则该座完全不播动画（老包行为不变）。
   #  "advanced first-person"（bool，可选）+ "advanced first-person offset":{position:[x,y,z], bone:"<骨名>"}：
   #    开启后该座骑手第一人称**不再从自己眼睛看**，而是把镜头绑到车体上——position 为相对指定骨（本例 "base"
   #    根骨，pivot 在载具原点）的偏移（格），随载具转向且随车体俯仰/滚转倾斜。
@@ -328,7 +380,8 @@
      "advanced first-person":true,
      "advanced first-person offset":{"position":[0.3, 2.0, 0.3], "bone":"base"},
      "advanced third-person":true,
-     "advanced third-person offset":{"anchor":[0, 2, 0], "distance":4, "bone":"base"}},
+     "advanced third-person offset":{"anchor":[0, 2, 0], "distance":4, "bone":"base"},
+     "vision":{"default":"TP", "smooth time":0.5}},
     {"position":[-0.7, 1.6, -0.5], "is driver":false},
     {"position":[0, 1.5, -2], "is driver":false, "incompatible":["vertical turret", "extra seats"]},
     {"position":[0, 1, -3], "is driver":false, "prerequisites":["rear bumper"],

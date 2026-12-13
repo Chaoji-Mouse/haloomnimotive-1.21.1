@@ -1,0 +1,45 @@
+Halo OmniMotive - third-party notices
+=====================================
+
+This file lists components and rights that are NOT covered by the MIT license
+in LICENSE.
+
+1. NeoForged MDK template files
+   Files taken from github.com/NeoForged/MDK (build script skeleton, gradle
+   wrapper, template neoforge.mods.toml, README skeleton) are MIT licensed,
+   Copyright (c) 2023 NeoForged project. The notice is kept verbatim in
+   TEMPLATE_LICENSE.txt; it must not be removed.
+
+2. Runtime dependencies (not bundled in the mod jar)
+   - NeoForge (LGPL-2.1) and Minecraft (Mojang EULA) - required to run the mod,
+     not redistributed here.
+   - GeckoLib 4.8.1 (MIT) - animation library.
+   - PlayerAnimator 2.0.4 (see its own license) - a build-time jar is checked
+     into libs/ for local development; it is a separate mod at runtime and is
+     not packaged into haloomnimotive-*.jar.
+   No third-party code is compiled into or shipped inside the mod jar.
+
+3. Halo franchise and vehicle marks
+   "Halo", "Warthog" / "M12", "Mongoose" / "M274", "Scorpion" / "M808",
+   "M41", "M68", "M79" and the vehicle designs they name are the property of
+   Microsoft Corporation / Xbox Game Studios / Halo Studios (343 Industries).
+   Halo OmniMotive is an unofficial fan project: it is not affiliated with,
+   endorsed by, or sponsored by any of them, and the MIT license in LICENSE
+   grants no rights to that intellectual property. If a rights holder objects
+   to the default vehicle content pack, the pack's files will be removed or
+   renamed on request.
+
+4. Map names
+   The official Mojang mappings used by this project are not redistributed;
+   see https://github.com/NeoForged/NeoForm/blob/main/Mojang.md
+
+5. Provenance of the bundled content
+   Every asset in the default vehicle content pack - geometry (geo), animations,
+   textures, sounds and data - was created by CMHH (the copyright holder), including
+   the material ported from their earlier project halovehicle. No third-party models,
+   textures, sounds or data are included. Declared by the copyright holder on
+   2026-11-26. They depict vehicles from the Halo franchise as unofficial fan content;
+   see section 3 - being self-made does not transfer any rights held by the Halo
+   rights holders, and does not make the pack usable commercially.
+   If any file ever stops meeting this statement (a new contributor, a purchased or
+   borrowed asset), it must be listed here with its own license before release.

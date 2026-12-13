@@ -64,7 +64,12 @@ public record ResolvedVehicle(
         // with no gun simply has an empty list. Every weapon-facing runtime consumer (firing, traverse,
         // gunner camera, projected crosshair, heat HUD) reads this instead of re-deriving the hierarchy
         // from equippedParts/tags itself.
-        List<WeaponMount> weaponMounts) {
+        List<WeaponMount> weaponMounts,
+        // CHASSIS bones that follow a weapon station's yaw, as (bone name -> station's slot `index`).
+        // Authored by a slot's `animation info` with `roll yaw` (the m808's "extra seats" turns its
+        // `turret2` ring with the mini turret even though the seat rack itself has no model). Never null;
+        // empty = no base model bone aims. The analogous map for PART MODELS is the binding's animationInfo.
+        Map<String, Integer> stationBones) {
 
     @Nullable
     public WeaponMount weaponMountForSlot(int slotIndex) {

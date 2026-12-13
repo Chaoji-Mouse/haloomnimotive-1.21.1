@@ -1,8 +1,10 @@
 package com.cmhh.haloomnimotive.entity.client;
 
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
+import com.cmhh.haloomnimotive.pack.model.AnimationInfo;
 import com.cmhh.haloomnimotive.pack.model.AttachmentBinding;
 import com.cmhh.haloomnimotive.pack.model.PartAppearance;
+import com.cmhh.haloomnimotive.pack.model.ResolvedVehicle;
 import com.cmhh.haloomnimotive.pack.model.WeaponMount;
 
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -13,6 +15,8 @@ import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.phys.Vec3;
+
+import javax.annotation.Nullable;
 import software.bernie.geckolib.cache.GeckoLibCache;
 import software.bernie.geckolib.cache.object.BakedGeoModel;
 import software.bernie.geckolib.cache.object.GeoBone;
@@ -43,7 +47,13 @@ public class VehiclePartLayer extends GeoRenderLayer<VehicleWheelEntity> {
     private Map<String, List<PartBinding>> boneParts = Map.of();
     private Map<String, List<PartBinding>> childParts = Map.of();
 
-    private record PartBinding(String key, PartAppearance part, boolean mirror) {
+    // A part queued for drawing on a bone. `animation` is the resolved `animation info` of that binding
+    // (slot -> mount -> weapon -> cover merge), carried here so the per-bone render path does not have to
+    // re-resolve it every frame. `visible` is the slot's `visibility` flag: an INVISIBLE part is still
+    // registered, because its child weapons must keep rendering (the m808's seat rack and the m274's mini
+    // turret have no visible model of their own, yet the gun bolted to them does).
+    private record PartBinding(String key, PartAppearance part, boolean mirror, AnimationInfo animation,
+                               boolean visible) {
     }
 
     public VehiclePartLayer(GeoRenderer<VehicleWheelEntity> renderer) {
@@ -58,19 +68,24 @@ public class VehiclePartLayer extends GeoRenderLayer<VehicleWheelEntity> {
         Map<String, List<PartBinding>> children = new HashMap<>();
         for (Map.Entry<String, PartAppearance> e : animatable.getEquippedParts().entrySet()) {
             AttachmentBinding binding = animatable.getBindings().get(e.getKey());
-            if (binding == null || !binding.visibility()) {
-                continue; // hidden part (appearance cover / no visible model)
-            }
-            if (binding.parentKey() != null) {
-                List<PartBinding> list = children.computeIfAbsent(binding.parentKey(), k -> new ArrayList<>());
-                list.add(new PartBinding(e.getKey(), e.getValue(), false));
+            if (binding == null) {
                 continue;
             }
+            AnimationInfo animation = binding.animationInfo() == null
+                    ? AnimationInfo.EMPTY : binding.animationInfo();
+            if (binding.parentKey() != null) {
+                List<PartBinding> list = children.computeIfAbsent(binding.parentKey(), k -> new ArrayList<>());
+                list.add(new PartBinding(e.getKey(), e.getValue(), false, animation, binding.visibility()));
+                continue;
+            }
+            // An INVISIBLE part still registers on its bone: its own model is skipped in renderPart, but
+            // its child weapons must keep drawing (the m808 seat rack / m274 mini turret have no visible
+            // model, and the gun bolted to them would otherwise never be rendered at all).
             for (String bone : binding.bones()) {
-                addBonePart(baseMap, e.getKey(), bone, e.getValue(), false);
+                addBonePart(baseMap, e.getKey(), bone, e.getValue(), false, animation, binding.visibility());
             }
             for (String bone : binding.mirrorBones()) {
-                addBonePart(baseMap, e.getKey(), bone, e.getValue(), true);
+                addBonePart(baseMap, e.getKey(), bone, e.getValue(), true, animation, binding.visibility());
             }
         }
         this.boneParts = baseMap;
@@ -78,17 +93,18 @@ public class VehiclePartLayer extends GeoRenderLayer<VehicleWheelEntity> {
     }
 
     private static void addBonePart(Map<String, List<PartBinding>> map, String key, String bone,
-                                    PartAppearance part, boolean mirror) {
+                                    PartAppearance part, boolean mirror, AnimationInfo animation, boolean visible) {
         List<PartBinding> parts = map.computeIfAbsent(bone, k -> new ArrayList<>());
         for (int i = 0; i < parts.size(); i++) {
             if (parts.get(i).part().equals(part)) {
                 if (mirror) {
-                    parts.set(i, new PartBinding(key, part, true)); // a mirrored binding wins over the plain one
+                    // a mirrored binding wins over the plain one
+                    parts.set(i, new PartBinding(key, part, true, animation, visible));
                 }
                 return;
             }
         }
-        parts.add(new PartBinding(key, part, mirror));
+        parts.add(new PartBinding(key, part, mirror, animation, visible));
     }
 
     @Override
@@ -106,13 +122,36 @@ public class VehiclePartLayer extends GeoRenderLayer<VehicleWheelEntity> {
     private void renderPart(PoseStack poseStack, VehicleWheelEntity animatable, GeoBone bone, PartBinding binding,
                             MultiBufferSource bufferSource, float partialTick, int packedLight, int packedOverlay) {
         PartAppearance part = binding.part();
-        // Skip parts with no model (appearance-cover-only parts) or whose model isn't baked.
-        if (part.model() == null || !GeckoLibCache.getBakedModels().containsKey(part.model())) {
-            return;
+        // A mount (a part with a resolved weapon station) owns the aim animation: yaw on its top-level
+        // bone, pitch on its "barrel" child. A child weapon is rendered below with the same transform
+        // and must NOT aim again. Turrets are never mirrored (mirror only applies to wheels/parts).
+        WeaponMount mount = animatable.getWeaponMountForKey(binding.key());
+        boolean isMount = mount != null;
+        int station = isMount ? mount.slotIndex() : -1;
+        // Children of this part, if any. They are drawn even when THIS part's model is absent or hidden:
+        // the m808's seat rack / m274's mini turret are appearance-cover-only mounts whose gun still has
+        // to render, and it is bolted to a bone in the CHASSIS model, which is the pose we start from.
+        List<PartBinding> children = this.childParts.getOrDefault(binding.key(), List.of());
+        // Is the bone this part hangs on itself driven by the station yaw (VehicleWheelModel's
+        // applyStationBones)? If so the pose stack we are handed ALREADY carries that yaw, and a mount /
+        // child must not apply it a second time.
+        ResolvedVehicle resolved = animatable.getResolvedVehicle();
+        boolean mountYawed = resolved != null && resolved.stationBones().containsKey(bone.getName());
+
+        boolean drawModel = binding.visible() && part.model() != null
+                && GeckoLibCache.getBakedModels().containsKey(part.model());
+        BakedGeoModel baked = null;
+        GeoBone partRoot = null;
+        if (drawModel) {
+            GeoModel<VehicleWheelEntity> partModel = this.modelCache.computeIfAbsent(part, PartGeoModel::new);
+            baked = partModel.getBakedModel(part.model());
+            if (!baked.topLevelBones().isEmpty()) {
+                partRoot = baked.topLevelBones().get(0);
+            } else {
+                drawModel = false;
+            }
         }
-        GeoModel<VehicleWheelEntity> partModel = this.modelCache.computeIfAbsent(part, PartGeoModel::new);
-        BakedGeoModel baked = partModel.getBakedModel(part.model());
-        if (baked.topLevelBones().isEmpty()) {
+        if (!drawModel && children.isEmpty()) {
             return;
         }
 
@@ -121,54 +160,74 @@ public class VehiclePartLayer extends GeoRenderLayer<VehicleWheelEntity> {
         // point q lands at model point P + R(q-P) (P = base bone's baked pivot, R = spin/steer), so
         // to land the part pivot on P its pose-local position (T + partPivot) must equal P, giving
         // T = P - partPivot. (Derivation carried over from the original M12WheelLayer.)
-        GeoBone partRoot = baked.topLevelBones().get(0);
-        // A mount (a part with a resolved weapon station) owns the aim animation: yaw on its top-level
-        // bone, pitch on its "barrel" child. A child weapon is rendered below with the same transform
-        // and must NOT aim again. Turrets are never mirrored (mirror only applies to wheels/parts).
-        WeaponMount mount = animatable.getWeaponMountForKey(binding.key());
-        boolean isMount = mount != null;
-        int station = isMount ? mount.slotIndex() : -1;
-        if (isMount) {
+        //
+        // WHICH aim axes a mount gets is its `animation info` block (its `roll yaw` / `roll pitch` keys;
+        // see AnimationInfo). A part that authors no block keeps both, the old behaviour. A part that
+        // only grants yaw (a fixed-elevation mount) no longer gets a barrel pitch.
+        AnimationInfo info = binding.animation() == null ? AnimationInfo.EMPTY : binding.animation();
+        if (drawModel && isMount) {
             // Per-STATION aim: a vehicle has one synced aim (the driven station). A mount that is not
             // being driven keeps its own angle (VehicleWheelEntity.getTurretYaw(int, ...)), so the
             // m808's mini-turret light weapon does not swing with the main gun.
             float yaw = animatable.getTurretYaw(station, partialTick);
             float pitch = animatable.getBarrelPitch(station, partialTick);
+            // Reload / shot clocks: these clock the `reload` clip and make a one-shot `fire` clip restart
+            // per shot instead of looping under the trigger. Both come from the existing synced ammo tag.
+            boolean reloading = animatable.isReloading(station);
+            double reloadProgress = animatable.reloadProgress(station);
+            double shotClock = animatable.shotClock(station);
             TurretPartAnimation anim = part.animation() == null ? null : TurretPartAnimation.of(part.animation());
+            // The base bone may already carry the yaw (a slot-declared chassis ring like the m808's
+            // `turret2`). Applying it here too would swing the mount twice as far.
+            float localYaw = mountYawed ? 0.0f : yaw;
             if (anim != null) {
-                anim.apply(animatable, partRoot, partialTick, animatable.isTurretFiring(station), yaw, pitch);
+                anim.apply(animatable, partRoot, partialTick, info, animatable.isTurretFiring(station), reloading,
+                        shotClock, reloadProgress, localYaw, pitch);
             } else {
-                TurretPartAnimation.applyAim(partRoot, yaw, pitch);
+                // No animation file: still honour the axis grants, so `roll pitch: false` locks a model
+                // that has no clip just like one that does.
+                TurretPartAnimation.applyAim(partRoot, info.followYaw() ? localYaw : 0.0f,
+                        info.followPitch() ? pitch : 0.0f);
             }
-        } else {
+        } else if (drawModel) {
+            // A non-mount part can still ship an idle clip (a fan, a radar dish): play it. `animation info`
+            // decides the clip name; the aim axes are irrelevant here (nothing drives them).
+            if (part.animation() != null) {
+                TurretPartAnimation anim = TurretPartAnimation.of(part.animation());
+                if (anim != null) {
+                    anim.apply(animatable, partRoot, partialTick, info, false, false, 0.0, 0.0, 0.0f, 0.0f);
+                }
+            }
             // Mirror: rotate the PART model's own root bone 180° about its pivot (left wheels: hub faces
             // inboard, tread outboard). The baked model is shared/global, so the rotation is reset on
-            // every matching render.
+            // every matching render. Applied AFTER the clip, because the clip may have written rotY too.
             partRoot.setRotY(binding.mirror() ? (float) Math.PI : 0.0f);
         }
 
         poseStack.pushPose();
-        poseStack.translate((bone.getPivotX() - partRoot.getPivotX()) / 16f,
-                (bone.getPivotY() - partRoot.getPivotY()) / 16f,
-                (bone.getPivotZ() - partRoot.getPivotZ()) / 16f);
+        if (drawModel) {
+            poseStack.translate((bone.getPivotX() - partRoot.getPivotX()) / 16f,
+                    (bone.getPivotY() - partRoot.getPivotY()) / 16f,
+                    (bone.getPivotZ() - partRoot.getPivotZ()) / 16f);
 
-        // Black-out state for this draw: the whole part once every one of its units is gone (see
-        // VehicleWheelEntity.isPartDamaged), OR just this bone's own unit when only that tire/tread segment
-        // was shot out. The bone's pivot is converted to vehicle-local blocks the same way the resolver
-        // converts model pivots (x/16, y/16, -z/16 - see PackManager.modelUnitsToLocal), because that is the
-        // frame the armour boxes live in.
-        Vec3 boneLocal = new Vec3(bone.getPivotX() / 16.0, bone.getPivotY() / 16.0, -bone.getPivotZ() / 16.0);
-        boolean damaged = animatable.isWrecked() || animatable.isPartDamaged(binding.key())
-                || animatable.isUnitAtDown(binding.key(), boneLocal);
-        this.renderBaked(poseStack, animatable, part, baked, partRoot, bufferSource, partialTick, packedLight, packedOverlay,
-                damaged);
+            // Black-out state for this draw: the whole part once every one of its units is gone (see
+            // VehicleWheelEntity.isPartDamaged), OR just this bone's own unit when only that tire/tread
+            // segment was shot out. The bone's pivot is converted to vehicle-local blocks the same way the
+            // resolver converts model pivots (x/16, y/16, -z/16 - see PackManager.modelUnitsToLocal),
+            // because that is the frame the armour boxes live in.
+            Vec3 boneLocal = new Vec3(bone.getPivotX() / 16.0, bone.getPivotY() / 16.0, -bone.getPivotZ() / 16.0);
+            boolean damaged = animatable.isWrecked() || animatable.isPartDamaged(binding.key())
+                    || animatable.isUnitAtDown(binding.key(), boneLocal);
+            this.renderBaked(poseStack, animatable, part, baked, partRoot, bufferSource, partialTick, packedLight,
+                    packedOverlay, damaged);
+        }
 
         // Nested attachments (a turret's weapon on its barrel bone) are drawn in the mount's pose,
         // after the mount itself, so they inherit its yaw/pitch exactly as the model hierarchy does.
-        if (isMount) {
-            for (PartBinding child : this.childParts.getOrDefault(binding.key(), List.of())) {
-                this.renderChild(poseStack, animatable, partRoot, child, station, bufferSource, partialTick,
-                        packedLight, packedOverlay);
+        if (isMount && !children.isEmpty()) {
+            for (PartBinding child : children) {
+                this.renderChild(poseStack, animatable, partRoot, child, station, mountYawed, bufferSource,
+                        partialTick, packedLight, packedOverlay);
             }
         }
 
@@ -180,16 +239,18 @@ public class VehiclePartLayer extends GeoRenderLayer<VehicleWheelEntity> {
     // pitch about it, then place the child model's own root pivot there. This mirrors exactly what
     // TurretPartAnimation.applyAim did to the parent's GeoBones (same signs), so the gun sits on the
     // turret and follows the same aim the rounds use.
-    private void renderChild(PoseStack poseStack, VehicleWheelEntity animatable, GeoBone parentRoot,
-                             PartBinding child, int station, MultiBufferSource bufferSource, float partialTick,
-                             int packedLight, int packedOverlay) {
+    private void renderChild(PoseStack poseStack, VehicleWheelEntity animatable, @Nullable GeoBone parentRoot,
+                             PartBinding child, int station, boolean mountYawed, MultiBufferSource bufferSource,
+                             float partialTick, int packedLight, int packedOverlay) {
         PartAppearance part = child.part();
         if (part.model() == null || !GeckoLibCache.getBakedModels().containsKey(part.model())) {
             return;
         }
         AttachmentBinding binding = animatable.getBindings().get(child.key());
         String boneName = binding == null || binding.bones().isEmpty() ? null : binding.bones().get(0);
-        GeoBone parentBone = boneName == null ? null : findBone(parentRoot, boneName);
+        // `parentRoot` is null for a mount with no visible model: the pose stack is already at the
+        // mount's binding bone (a chassis bone), so only the child's `chassisBoneOffset` can place it.
+        GeoBone parentBone = parentRoot == null || boneName == null ? null : findBone(parentRoot, boneName);
         // The slot may bind a CHASSIS bone instead of one in the parent part's model (a
         // `cover.attachments` slot such as the m808's `turret2_weapon`). Then the bone's pivot is known
         // only as a vehicle-local offset from the parent's mount point, which the resolve pass attached
@@ -201,18 +262,29 @@ public class VehiclePartLayer extends GeoRenderLayer<VehicleWheelEntity> {
             return;
         }
         GeoBone childRoot = baked.topLevelBones().get(0);
-        // A weapon model carries the gun's idle/fire clip (recoil, muzzle flash). Drive it here; the
-        // aim itself is already on the pose stack, so pass 0/0 so the clip's final aim pass cannot
-        // add a second rotation.
+        // A weapon model carries the gun's idle/fire/reload clip (recoil, muzzle flash). Drive it here; the
+        // aim itself is already on the pose stack, so pass 0/0 so the clip's final aim pass cannot add a
+        // second rotation. WHICH clips those are is this child's own `animation info` (a coaxial gun can
+        // name a different fire clip than its host turret).
+        AnimationInfo info = binding == null || binding.animationInfo() == null
+                ? AnimationInfo.EMPTY : binding.animationInfo();
         if (part.animation() != null) {
             TurretPartAnimation anim = TurretPartAnimation.of(part.animation());
             if (anim != null) {
-                anim.apply(animatable, childRoot, partialTick, animatable.isTurretFiring(station), 0.0f, 0.0f);
+                anim.apply(animatable, childRoot, partialTick, info, animatable.isTurretFiring(station),
+                        animatable.isReloading(station), animatable.shotClock(station),
+                        animatable.reloadProgress(station), 0.0f, 0.0f);
             }
         }
 
-        float yawRad = (float) Math.toRadians(-animatable.getTurretYaw(station, partialTick));
-        float pitchRad = (float) Math.toRadians(-animatable.getBarrelPitch(station, partialTick));
+        // The aim inherited from the station. `roll yaw` / `roll pitch` on THIS child can lock an axis
+        // (a strap-on launcher that only traverses with the turret but never elevates); absent = inherited,
+        // which is what every weapon did before the field existed. `mountYawed` means the pose stack is
+        // already inside the yawed chassis bone, so the yaw must not be applied twice.
+        float yawRad = info.followYaw() && !mountYawed
+                ? (float) Math.toRadians(-animatable.getTurretYaw(station, partialTick)) : 0.0f;
+        float pitchRad = info.followPitch()
+                ? (float) Math.toRadians(-animatable.getBarrelPitch(station, partialTick)) : 0.0f;
         poseStack.pushPose();
         poseStack.mulPose(Axis.YP.rotation(yawRad));
         if (parentBone != null) {

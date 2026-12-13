@@ -5,6 +5,7 @@ import com.cmhh.haloomnimotive.item.CarKeyItem;
 import com.cmhh.haloomnimotive.menu.VehicleMenu;
 import com.cmhh.haloomnimotive.mixin.LivingEntityJumpingAccessor;
 import com.cmhh.haloomnimotive.network.VehicleBrakeStatePayload;
+import com.cmhh.haloomnimotive.network.VehicleHullStatePayload;
 import com.cmhh.haloomnimotive.network.VehicleImpactEventPayload;
 import com.cmhh.haloomnimotive.network.VehicleInfoPayload;
 import com.cmhh.haloomnimotive.network.VehicleMotionStatePayload;
@@ -80,7 +81,6 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
-import net.minecraft.world.phys.shapes.VoxelShape;
 
 import net.neoforged.fml.util.ObfuscationReflectionHelper;
 import net.neoforged.neoforge.common.NeoForge;
@@ -149,7 +149,6 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private static final double STEER_COUNTER_RAMP_RATE = 3.0; // rad/s^2, ramp when counter-steering (wheel not back to center yet; same as base for now, tunable separately)
     private static final double GRAVITY = 9.81;            // m/s^2
     private static final double SLIP_DECAY_RATE = 0.8;     // 1/s, accumulated steering load bleeds off when the wheel is released (slow: rapid taps keep it climbing)
-    private static final double CLIMB_STEP = 0.125;        // blocks: airborne step-up search increment (see airborneClimbLift)
     private static final double SLIP_CAP = 4.0;            // G, clamp on the accumulated steering load
     private static final double DRIFT_MIN_TIME = 0.4;      // s, a fresh drift cannot exit until the slide has had time to develop
     private static final double DRIFT_SLIDE_FULL_G_DEG = 50.0; // slide angle that counts as 1.0 slide-G
@@ -201,9 +200,21 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private static final double DEFAULT_VISUAL_WHEEL_RADIUS = 0.7;    // blocks, effective rolling radius for the spin
     private static final float STEER_SMOOTH_RATE = 8.0f;              // 1/s, front-wheel visual steer follow rate
     private static final double TILT_RATE = 4.0;                      // 1/s, visual pitch/roll smoothing
-    private static final double MAX_TILT = 45.0;                      // degrees, clamp for visual pitch/roll
-    private static final double TILT_DEG_PER_G = 6.0;                 // degrees of body lean per g of acceleration at REF_MASS (user-specified 6°/g; scaled by mass via tiltDegPerG)
+    // Degrees of body lean per g is DATA (`roll.angle per g`): it is the parameter an author actually tunes
+    // per vehicle, so it lives in BaseVehicleData.rollAnglePerG (default 6.0) and is scaled by
+    // REF_MASS/mass in tiltDegPerG(). It is a VISUAL quantity - see docs/new-physics.md §7.
     private static final double TILT_RAY_RANGE = 8.0;                 // blocks, downward raycast range below the locator
+
+    // --- Hull tilt ---
+    // The hull attitude (visualPitch / visualRoll) is the rollover solver's state: see the ROLL_* block
+    // further down, which fits the hull prism's detection face to the ground and tips it over when a
+    // probe hangs. `TILT_SUPPORT_DROP` is how far below a probe the ground may be and still count as
+    // HOLDING it up (blocks). Deeper than this - and any missed ray - is "nothing under that corner", so
+    // that corner of the hull drops toward it. Measuring support by "the ray hit something" was wrong: a
+    // 1-block hole in a floor still has floor at its bottom, so the ray hit and the corner was held up.
+    private static final double TILT_SUPPORT_DROP = 0.45;
+    // Whether the LAST `groundHeightAt` raycast found a block (wheel terrain adaptation reads it).
+    private boolean lastGroundRayHit;
 
     // --- Vehicle collision box (blocks) ---
     // The vanilla axis-aligned box the game actually collides the vehicle with: walls stop it, kerbs step it
@@ -279,6 +290,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // only scales the DRIVE force (inside Powertrain / the legacy curve's speed nodes in PackManager):
     // a chassis can be strong on the throttle yet slow to stop, or the other way round.
     private double breakingEfficiency = 1.0;
+    // Chassis `air resistance` (default 1): MULTIPLIES the coast-down rate used while AIRBORNE. 1 = the same
+    // rate the tyres would have given on the ground, 2 = twice as fast, 0.5 = half (see runPhysicsAndMove).
+    private double airResistance = 1.0;
     // Wheel geometry: data-driven per chassis (see BaseVehicleData), with the old m12 constants as
     // defaults so existing packs keep their previous behaviour.
     private double wheelbase = DEFAULT_WHEELBASE;
@@ -297,6 +311,11 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private boolean trackPhysics;
     private boolean dualFlowTransmission;
     private boolean motorcycleCenterOfGravity;
+    private double springForceRate = 1.0; // `spring force rate`: divides the G-force body lean
+    // `roll.angle per g` from the chassis file (degrees of body lean per g at REF_MASS). Resolved per
+    // vehicle; the default keeps the historical 6 deg/g for packs that author no `roll` block.
+    private double rollAnglePerG = BaseVehicleData.DEFAULT_ROLL_ANGLE_PER_G;
+
     private double trackGauge = TRACK_DEFAULT_GAUGE;
     // HP loaded from entity NBT or a car key, applied on the first resolve after maxHealth is known.
     private float savedHealth = Float.NaN;
@@ -360,7 +379,23 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private int startupTicksLeft;
     // The resolved `startup time`, cached for the HUD/sound side and to re-arm the crank on a mount.
     private int startupTicksTotal;
-    // Whether a driver was aboard last tick, so the crank starts on the RISING edge (see updateEngineStart).
+    // Consecutive ticks the vehicle has reported NO crew. The key is only turned off after
+    // KEY_OFF_EMPTY_TICKS of them, so a one-tick gap (a passenger-list hiccup, a rollover rewriting the seat
+    // state) cannot cost the driver a full re-crank - which is 2 s of dead throttle on an engine with
+    // `startup time: 40`. See updateEngineStart.
+    private static final int KEY_OFF_EMPTY_TICKS = 10;
+    private int crewEmptyTicks;
+    // The IGNITION: the vehicle's master state, OFF by default and latched per vehicle. A player sitting down in
+    // the DRIVER seat turns the key and the engine cranks for `startup time`, then runs. It stays on while
+    // anyone is aboard - switching seats does NOT shut the engine down - and it goes off the moment the vehicle
+    // is empty (the next driver cranks it again).
+    //
+    // Derived on BOTH sides from the synced passenger list, with no extra synced field: both sides see the crew
+    // arrive/leave on the same tick and derive the identical state. That matters because the engine's torque is
+    // part of the physics the driver's client predicts - an ignition that disagreed between the two would be a
+    // speed divergence. While it is OFF the vehicle also holds the handbrake (see handbrakeApplied).
+    private boolean ignitionOn;
+    // Whether a driver was aboard last tick (kept for the crank edge / diagnostics).
     private boolean hadDriverLastTick;
     // Turbo boost level in [0,1] - a first-order lag towards the rpm-dependent target, carried here
     // because it is stateful (docs §3.3). 0 whenever there is no turbo.
@@ -370,6 +405,16 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // is also why it is a field rather than a pure function. Either way it NEVER feeds the thrust model
     // - driveAccel() derives its own rpm from road speed, so the gear/thrust path stays pure.
     private double displayRpm;
+    // Compressor SHAFT speed of the turbo (0..1). Slow state: spools on the turbo's `lag` and coasts down on
+    // its `coast` when there is no exhaust energy. The manifold pressure (`boost`, the value the gauge and the
+    // torque read) is derived from it every tick - see TurboSpec for why the two are separate.
+    private double turboShaft;
+    // Last tick's HUD readings, snapshotted at the top of tick() so the gauge needles can be interpolated
+    // with the frame's partial tick (see displayRpmAt / displayBoostAt / displaySpeedKmhAt). Without them the
+    // needles only move on the 20 Hz tick and visibly step at higher frame rates.
+    private double prevDisplayRpm;
+    private double prevBoost;
+    private double prevHudSpeed;
 
     // Throttle pedal magnitude 0..1 for THIS tick (0 = released), mirrored to remote clients through THROTTLE.
     // Drives the engine sound's on-throttle / coasting blend, so it is deliberately a plain 0..1 LEVEL rather
@@ -394,6 +439,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private static final double LIMITER_HZ = 4.0;         // cut-and-recover cycles per second
     private static final double LIMITER_DUTY = 0.4;       // fraction of each cycle spent with fuel cut
     private static final double LIMITER_DROP_RATIO = 0.05; // trough depth, as a fraction of the redline
+    // Below this accelerator demand the engine is "off the throttle" for the TURBO: the blow-off valve dumps
+    // the intake and the boost collapses (see updateEngineSpeed). A keyboard pedal is 0 or 1, so this only
+    // matters for a controller stick, where it keeps the very bottom of the travel from making boost.
+    private static final float BOOST_LOAD_PEDAL_MIN = 0.05f;
     // Kept OFF the mechanical pitch jitter's 6.3 Hz (EngineSoundManager.JITTER_HZ) so the two cannot beat.
     private double limiterPhase;
 
@@ -465,6 +514,30 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // --- Health (S1-2: collision damage only; no attack damage, no knockback, no damage resistance) ---
     public static final float MAX_HEALTH = 100.0f;               // vehicle HP (HUD uses hud/hp0-28)
     private static final double COLLISION_DAMAGE_THRESHOLD = 4.0; // m/s impact below which a hit does no damage
+    // A hit only counts when a real share of the tick's movement was stopped. A hull riding up a slope has a
+    // few percent of its movement shaved by the step-up, and `blocked / DT` turns that shave into a big
+    // "impact" at speed (0.2 blocks in one tick = 4 m/s), which used to pop sparks and drain health for
+    // climbing a hill.
+    private static final double COLLISION_HARD_BLOCK = 0.5;
+    private static final double MOVE_SUBSTEP = 0.5; // blocks per collision solve (see the substepped move)
+    // --- Diagonal step assist (2026-11-24) -------------------------------------------------------------
+    //
+    // Vanilla's step-up DOES run when both horizontal axes are blocked (Entity.collide: `xBlocked ||
+    // zBlocked`), but the way it searches - raise the whole AABB by up to maxUpStep and retry the combined
+    // `dx, lift, dz` move - fails on a BLOCK CORNER: driving diagonally across the grid, the raised box is
+    // still caught by the neighbouring column. The hull is then stopped short for that piece, which (a)
+    // eats speed and (b) makes the collision test below read a big "blocked" share and pop sparks/damage
+    // for a slope the tyres can climb. The fix is to retry the piece with a small upward offset OURSELVES,
+    // and to keep that ONLY if it really buys the horizontal movement back: a wall or a tree gains nothing
+    // from being raised, so the position is restored and the plain move is redone (see moveWithStepAssist).
+    // Ascending, so the hull ends up as close to the surface as possible; a bigger lift is only tried when
+    // the previous one was not enough.
+    private static final double[] STEP_ASSIST_LIFTS = {0.08, 0.2, 0.45, 0.9, 1.6, 2.0}; // blocks
+    private static final double STEP_ASSIST_TRIGGER = 0.90; // retry a piece that achieved less than this
+    private static final double STEP_ASSIST_DONE = 0.97;    // a retry that achieves this much is kept
+    // How far below the hull datum a probe's ground may be and still count as "riding a surface" for the
+    // takeoff kick (see allProbesSupported). Deeper than this is an edge, not a launch ramp.
+    private static final double ROLL_LAUNCH_DROP = 2.0;
     private static final double COLLISION_DAMAGE_COEFF = 2.0;     // HP lost per m/s above the threshold
     // Crush damage to the LIVING ENTITIES the hull runs over (docs: obb layer). No damage below
     // CRUSH_SPEED_MIN_KMH, then a straight line: 1 HP at 50 km/h rising by CRUSH_DAMAGE_PER_KMH to 20 HP
@@ -536,6 +609,11 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         float spinRpm;       // current spin-up rate (fixed at weapon.rpm when the pack has no spin-up)
         boolean spinMaxed;   // latched once spinRpm reaches rpm; stays until the firing session ends
         boolean firingThisTick; // set each tick: true while this gun is actively firing (no spin-down)
+        // Tick the last round left on, or a very old value (-1 sentinel = "never fired"). Drives the
+        // ONE-SHOT fire clip on the client: the clip restarts per shot instead of looping under the
+        // trigger (see TurretPartAnimation). Synced as an elapsed SECONDS value, not as a tick stamp, so
+        // the two sides' tick origins never have to agree.
+        int lastShotTick = -1;
 
         TurretState(WeaponDef weapon) {
             this.weapon = weapon;
@@ -568,6 +646,17 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             return this.weapon.heat() > 0
                     ? Mth.clamp((float) this.heat / (float) this.weapon.heat(), 0.0f, 1.0f)
                     : 0.0f;
+        }
+
+        // Progress through the CURRENT loading cycle, 0..1 (1 = the rack is settled, nothing loading).
+        // It is what clocks a `reload` clip on the client: a pack cannot know how long a clip should take
+        // in ticks, but the rack already does. Belt-fed guns carry no cycle and report 1 (settled).
+        float reloadProgress() {
+            int total = this.weapon.reloadTimeTicks();
+            if (!this.weapon.magazineFed() || total <= 0 || this.magazine >= this.weapon.magazineSize()) {
+                return 1.0f; // no cycle on this gun, or the rack is full: nothing to animate
+            }
+            return Mth.clamp(1.0f - (float) this.reloadTicks / (float) total, 0.0f, 1.0f);
         }
     }
 
@@ -743,6 +832,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private float visualRoll;        // degrees, client-side total tilt (terrain + G-force), lean
     private float prevVisualPitch;   // degrees, for partial-tick interpolation
     private float prevVisualRoll;    // degrees, for partial-tick interpolation
+
+
     // Per-render-frame smoothing of the wheel terrain-adaptation lift (model units), keyed by the wheel
     // binding slot name. 0.25 = ~4 frames to catch up; prevents a tyre teleporting when it steps onto a
     // block. The first frame snaps (previous == null) so a loaded vehicle does not start sunk.
@@ -922,6 +1013,16 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // Broken parts of the random malfunction system: they are a condition of the hull, so they survive a
         // reload exactly like knocked-out parts do.
         this.faultMask = tag.getInt("faults") & this.allFaultBits();
+        // A hull saved on its side/roof stays on its side/roof: the MODE and the attitude are restored, so a
+        // reload cannot hand out a free righting (and the eject countdown keeps its progress).
+        if (tag.contains("roll mode")) {
+            this.rollMode = tag.getInt("roll mode");
+            this.visualPitch = tag.getFloat("roll pitch");
+            this.visualRoll = tag.getFloat("roll roll");
+            this.prevVisualPitch = this.visualPitch;
+            this.prevVisualRoll = this.visualRoll;
+            }
+
     }
 
     @Override
@@ -973,6 +1074,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         if (this.faultMask != 0) {
             tag.putInt("faults", this.faultMask);
         }
+        // Rollover condition of the hull (see readAdditionalSaveData): a vehicle saved on its side stays
+        // on its side, with the same attitude and the same eject countdown.
+        if (this.rollMode != ROLL_NORMAL) {
+            tag.putInt("roll mode", this.rollMode);
+            tag.putFloat("roll pitch", this.visualPitch);
+            tag.putFloat("roll roll", this.visualRoll);
+            }
+
     }
 
     // --- Vehicle resolution (synced id + parts -> content-pack registry -> appearance + physics) ---
@@ -1056,6 +1165,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.maxFuelConsumption = v.maxFuelConsumption();
         this.maxSpeed = Math.max(1.0, v.maxSpeed());
         this.breakingEfficiency = Math.max(0.0, v.base().breakingEfficiency());
+        this.airResistance = Math.max(0.0, v.base().airResistance());
         this.wheelbase = Math.max(0.1, v.base().wheelbase());
         this.track = Math.max(0.1, v.base().track());
         this.wheelLocators = v.base().wheelLocators();
@@ -1069,6 +1179,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.trackPhysics = "vehicle_track".equals(v.base().physics());
         this.dualFlowTransmission = v.base().dualFlowTransmission();
         this.motorcycleCenterOfGravity = v.base().motorcycleCenterOfGravity();
+        this.springForceRate = Math.max(0.05, v.base().springForceRate());
+        // `roll.angle per g`: the chassis's body-lean sensitivity (already defaulted to 6.0 by the parser).
+        this.rollAnglePerG = Math.max(0.0, v.base().rollAnglePerG());
+        // The rollover box: the locator quad (above) raised by `roll.height`, with the mass centre that
+        // picks the detection face. See the ROLL_* block further down.
+        this.rollHeight = Math.max(BaseVehicleData.MIN_ROLL_EXTENT, v.base().rollHeight());
+        this.rollMassCenter = v.base().rollMassCenter();
+
         if (this.trackPhysics) {
             if (!v.base().trackLocators().isEmpty()) {
                 this.wheelLocators = v.base().trackLocators();
@@ -1109,6 +1227,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.reverseShiftCooldown = 0;
             this.shiftTimer = 0;
             this.boost = 0.0;
+            this.turboShaft = 0.0;
             this.displayRpm = 0.0;
         }
 
@@ -1214,27 +1333,24 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     //
     // Longitudinal traction available, as a multiple of the tire's `maximum lateral g`.
     //
-    // NOT a fudge factor: a tire's LONGITUDINAL friction limit really is higher than its LATERAL one, by
-    // roughly 10-30% in practice, because a rolling contact patch develops its grip along the direction of
-    // travel. `maximum lateral g` is by name the lateral figure, so this converts it into the traction
-    // capacity the drive wheels actually have.
+    // 1.0: the authored figure IS the ceiling. It used to be 1.15, on the argument that a tire's
+    // longitudinal friction really is 10-30% above its lateral one, and that value was picked so that
+    // every shipped engine still GRIPPED on level ground - i.e. it existed to stop launches from spinning,
+    // not because the contact patch demanded it. Both halves of that are gone now:
     //
-    // The value is also what keeps the shipped data driving the way it always has, and that is not a
-    // coincidence - it is the same physical fact. With the m12's `engine efficiency` of 1 the engines ask
-    // for this much in 1st gear, against the offroad tire's 0.800 g lateral figure:
+    //   - the demand at a launch is no longer the idle-torque figure, because the clutch may slip and hold
+    //     the crank at its torque peak (Powertrain.rpmUnderLoad), so a powerful vehicle asks for far more
+    //     than before and SHOULD break loose - that is the point of the feature (docs/grade.md §6.2);
+    //   - with the demand honest, a bonus multiplier on the ceiling only hid the real rule: tires pass
+    //     `mu * g * cos(theta)` and nothing more. Keeping the bonus would mean a vehicle whose launch
+    //     thrust exceeds its tire's own figure still reporting "gripping".
     //
-    //     V8         0.873 g   -> gripped from 1.11x upward
-    //     V12 / D-V12 0.908 g  -> gripped from 1.135x upward
+    // The same number is used for the launch and the climb, which is what lets one section of the docs
+    // (docs/grade.md §6) cover both: the demand has two sources (thrust, gravity) and the ceiling has one.
     //
-    // 1.15 is the smallest round value that leaves ALL the shipped engines gripping on level ground, so
-    // flooring it from a standstill still moves the vehicle. Lower it and the V12s spin on the flat; the
-    // limit then only bites once a slope has lowered the ceiling below what the drivetrain is asking for.
-    //
-    // Consequence worth stating plainly: the shipped vehicles are grip-limited at the very top of their
-    // launch (0.87-0.91 g of thrust against 0.92 g of longitudinal grip). That is a property of the
-    // existing tuning - a chassis with `engine efficiency` of 0.85-0.90, as docs/powertrain.md has long
-    // suggested, would have margin here - and not of this feature.
-    private static final double LONGITUDINAL_GRIP_SCALE = 1.15;
+    // Tracks keep their own, higher figure below: a steel track's contact is not a pneumatic tire's, and the
+    // m808's 200:1 crawl gearing would otherwise spend its life spinning.
+    private static final double LONGITUDINAL_GRIP_SCALE = 1.0;
 
     // Grip while the tires are already spinning, as a fraction of the longitudinal ceiling. A sliding tire
     // grips LESS than a rolling one - that is the whole difference between static and kinetic friction, and
@@ -1291,6 +1407,157 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return driver != null && ((LivingEntityJumpingAccessor) driver).hmIsJumping();
     }
 
+    // The handbrake as the PHYSICS sees it: the driver's key, OR forced on while the ignition is OFF. A vehicle
+    // with nobody in it has no key, so it must not roll away - the master state parks it exactly like a held
+    // handbrake (docs/new-physics.md §9 is the manual one; this is the same lever, applied by the ignition).
+    // Cranking does NOT count as off: the key is already turned, and the engine catches right after.
+    private boolean handbrakeApplied(@Nullable Player driver) {
+        return !this.ignitionOn || this.isHandbrakeHeld(driver);
+    }
+
+    // The ACCELERATOR pedal as a normalised 0..1 demand, from the raw forward/back axis. This is the ONE
+    // place the input axis becomes a pedal, so the engine speed, the tachometer, the engine audio's
+    // loaded/coasting layers and the traction limit all agree about what the driver is asking for:
+    //
+    //   - not reversing: W (`zza > 0`) drives; S is the BRAKE and reads 0.
+    //   - reversing:     S (`zza < 0`) drives (that is the accelerator in reverse); W is the brake, reads 0.
+    //   - handbrake held, or nobody driving: 0 (the clutch is out / there is no foot).
+    //
+    // Reading `|zza|` instead - which both the reversing branch and the whole airborne branch used to do -
+    // makes the BRAKE pedal look like full throttle. In mid-air that meant "step on the brake" revved the
+    // engine to the redline instead of letting it fall to idle.
+    private static float acceleratorPedal(@Nullable Player driver, boolean reversing, boolean handbrake) {
+        if (driver == null || handbrake) {
+            return 0.0f;
+        }
+        float pedal = reversing ? Math.max(0.0f, -driver.zza) : Math.max(0.0f, driver.zza);
+        return Math.min(1.0f, pedal);
+    }
+
+    // --- Throttle hold: the Shift "press this pedal and keep it there" ---------------------------------
+    //
+    // Holding the sneak key (Shift) with NEITHER pedal pressed hands the accelerator over: the assist works
+    // out the pedal that carries the vehicle at the speed it has RIGHT NOW, snaps the foot to that position
+    // and then leaves it alone.
+    //
+    // "LEAVES IT ALONE" IS THE WHOLE POINT (2026-11-24). It is a THROTTLE hold, not a speed hold: a hill
+    // costs speed, a descent gains it, a drift scrubs it - and the pedal does not move to take any of that
+    // back. The driver asked for "keep this much throttle", which is what a foot does; correcting the speed
+    // would be cruise control, which this is deliberately not (docs/new-physics.md §12).
+    //
+    //   pedal* = (drag + grade) / (thrust + drag)      // solved ONCE, at the moment of engage, then frozen
+    //
+    // `drag` is the same NATURAL_DECEL the coast branch applies, and it appears on BOTH sides because the
+    // drive branch scales it by (1 - pedal) (see updateLongitudinal): a lifted pedal still winds the
+    // drivetrain down, so holding a speed takes a small positive pedal rather than a knife edge at 0.
+    //
+    // Both sides run this from the same synced inputs (the driver's key + W/S axis + the vehicle's own
+    // speed and grade), so the driver's prediction and the server agree on the pedal.
+    private boolean cruiseActive;      // the assist is holding the pedal this tick
+    private double cruisePedal;        // 0..1, the pedal it is holding - captured once, then frozen
+    // The stabiliser KEY (sneak / Shift), as held by the driver.
+    //
+    // WHY THIS IS NOT `driver.isShiftKeyDown()`. Vanilla consumes the sneak flag while a player is riding:
+    // `LocalPlayer.rideTick` clears `input.shiftKeyDown` whenever the player wants out (inside a vehicle
+    // that is ALWAYS, since `Player.wantsToStopRiding()` is just `isShiftKeyDown()`), and the server's
+    // `Player.rideTick` calls `setShiftKeyDown(false)` for the same reason. `LocalPlayer.isShiftKeyDown()`
+    // returns exactly that cleared field, and the input packet carries the same cleared value - so both
+    // sides read "not sneaking" a few ticks into every hold and the assist never ran at all.
+    //
+    // The client therefore sends the RAW key (`Options.keyShift.isDown()`, which the clearing does not
+    // touch) whenever it changes, through VehicleActionPayload.CRUISE, and this field is what the physics
+    // reads on both sides.
+    private boolean cruiseKey;
+
+    // The driver's stabiliser key, held (client: the raw key; server: the last CRUISE action received).
+    // The HUD marks the speed readout with a dash on each side while this is true - on EVERY tick the key
+    // is down, pedals or not, because it reports the key and not the assist.
+    public boolean isCruiseKeyHeld() {
+        return this.cruiseKey;
+    }
+
+    // Sets the held state; returns true when it actually changed (the client uses that to decide to send).
+    public boolean setCruiseKey(boolean held) {
+        boolean changed = this.cruiseKey != held;
+        this.cruiseKey = held;
+        return changed;
+    }
+
+    // The pedal THIS TICK, for the physics. The public getter exists for the HUD and the sound mixer and
+    // reads the synced copy on a remote/authoritative instance; the physics must use what was computed
+    // here, or the server would drive every tick with a previous tick's value.
+    private double pedal() {
+        return Mth.clamp(this.throttleLevel, 0.0, 1.0);
+    }
+
+    // Folds the driver's input into `cruiseActive` / `cruisePedal` for this tick.
+    // Called BEFORE the pedal and the drive branches are chosen, from updatePhysics.
+    private void updateCruiseAssist(@Nullable Player driver, boolean w, boolean s, boolean handbrake) {
+        // Nobody driving: forget the key, so a stale "held" cannot greet the next driver.
+        if (driver == null) {
+            this.cruiseKey = false;
+        }
+        // The assist needs a driver, the key, a running engine... and NO pedal under the driver's foot.
+        // Working a pedal always wins: the assist never fights the driver's foot.
+        boolean held = driver != null && this.cruiseKey && this.isEngineRunning();
+        if (!held || handbrake || w || s) {
+            this.cruiseActive = false;
+            this.cruisePedal = 0.0;
+            return;
+        }
+        if (!this.cruiseActive) {
+            // Engage: capture the pedal that carries the CURRENT speed, and SNAP the foot there. The snap
+            // matters now that nothing corrects afterwards: easing from a lifted pedal spends a fraction of
+            // a second under-thrust, and the speed lost in it is never taken back (measured: 45 -> 43.9 km/h
+            // on the flat with a 0.25 s ease).
+            this.cruiseActive = true;
+            this.cruisePedal = this.holdPedal();
+        }
+        // ...and that is the whole tick: the pedal is captured once, then frozen. That is what makes a hill
+        // cost speed and a descent gain it, instead of being corrected back.
+    }
+
+    // The pedal that carries the vehicle at exactly its CURRENT speed: the thrust has to pay for the
+    // drivetrain drag (the (1 - pedal) term in updateLongitudinal) and the slope, and nothing else.
+    // Solved once, when the hold engages; from then on it is frozen - that is what makes a hill cost speed
+    // instead of being corrected.
+    private double holdPedal() {
+        double thrust = this.fullPedalThrust();
+        double drag = this.brakingEfficiencyScaled(massScaled(NATURAL_DECEL));
+        if (thrust <= 0.0) {
+            return 0.0;
+        }
+        return Mth.clamp((drag + this.gradeResistance()) / (thrust + drag), 0.0, 1.0);
+    }
+
+    // The thrust ONE UNIT OF PEDAL is worth, WITHOUT the shift torque cut. The hold solves its pedal
+    // against this because a driver keeps their foot where it is through a shift - the cut then removes the
+    // thrust for those ticks exactly as it does for a keyboard pedal.
+    private double fullPedalThrust() {
+        if (!this.isEngineRunning() || this.drivetrainFrozen()) {
+            return 0.0;
+        }
+        if (this.powertrain == null) {
+            return massScaled(this.getAcceleration(this.speed))
+                    * this.trackDriveEfficiency() * this.driveThrustFactor();
+        }
+        return (this.reversing
+                ? this.powertrain.driveAccelReverseLaunching(this.speed, this.mass, this.boost, this.reverseGear)
+                : this.powertrain.driveAccelLaunching(this.speed, this.gear, this.mass, this.boost))
+                * this.trackDriveEfficiency() * this.driveThrustFactor();
+    }
+
+    // The assist is holding the pedal (the HUD does NOT use this - it marks the speed while the KEY is
+    // held, pedals or not; see isCruiseKeyHeld).
+    public boolean isCruiseActive() {
+        return this.cruiseActive;
+    }
+
+    // The pedal the assist is holding, 0..1 (0 when inactive).
+    public double getCruisePedal() {
+        return this.cruiseActive ? this.cruisePedal : 0.0;
+    }
+
     // The most tractive acceleration the tires can pass, m/s^2, on the slope the wheels are standing on.
     //
     // Newton along the normal: N = m*g*cos(theta), so the friction ceiling is mu*m*g*cos(theta) and the
@@ -1336,9 +1603,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // the same tick from the same inputs - `terrainPitch`, `mass` and `maxLateralG` are derived identically
     // on the client and the server, so it cannot make the driver's prediction diverge.
     private double applyTractionLimit(double driveAccel, double gradeAccel) {
-        if (driveAccel <= 0.0) {
+        double pedal = this.pedal();
+        if (driveAccel <= 0.0 || pedal <= 0.0) {
             this.wheelSpin = false;
-            return driveAccel;
+            return driveAccel * pedal;
         }
         double limit = this.tractionLimitAccel();
         if (limit <= 0.0) {
@@ -1353,15 +1621,18 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // pedal out judged a gentle part-throttle climb against the full-throttle demand and spun the wheels
         // on any slope at all. The grade is NOT scaled - the slope has to be held whatever the pedal does,
         // which is why easing off does not lose grip.
-        double demanded = driveAccel * Mth.clamp(this.getThrottleLevel(), 0.0, 1.0)
-                + Math.max(0.0, gradeAccel);
+        //
+        // The DELIVERED force is scaled too, not just the demand: the pedal is a real 0..1 axis now that the
+        // Shift stabiliser drives it, so half a pedal has to be half the thrust. With a keyboard pedal (only
+        // ever 0 or 1) this is the same number it always was.
+        double demanded = driveAccel * pedal + Math.max(0.0, gradeAccel);
         if (demanded <= limit) {
             this.wheelSpin = false;
-            return driveAccel;
+            return driveAccel * pedal;
         }
         this.wheelSpin = true;
         // A sliding tire grips less than a rolling one. Never hand back more than was asked for.
-        return Math.min(driveAccel, limit * SLIP_GRIP_FRACTION);
+        return Math.min(driveAccel * pedal, limit * SLIP_GRIP_FRACTION);
     }
 
     // Reverse gear's top speed: the drivetrain's reverse ratio at redline when one is fitted, otherwise
@@ -1419,7 +1690,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
         int direction = Integer.signum(next - this.gear);
         boolean downshift = direction < 0;
-        boolean pedalDown = this.getThrottleLevel() > 0.0;
+        boolean pedalDown = this.pedal() > 0.0;
         // LOAD-AWARE SCHEDULING (the climb fix). The speed-only table upshifts at the engine's power peak,
         // which on a slope can be a gear that cannot hold the grade - the vehicle then bogs and stops -
         // and the on-throttle hold below delays the recovery by another second. Use the actual grade as
@@ -1467,6 +1738,28 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.gearCooldownTicks = GEAR_SHIFT_COOLDOWN_TICKS;
     }
 
+    // The gearbox is FROZEN while the hull is over (updateGear only runs inside the grounded physics), so
+    // after a rollover it is still in whatever gear the vehicle was in at the speed it went over at.
+    // Recovering at a walking pace therefore left it in, say, 6th: the thrust at that gearing is ~0, and the
+    // box needs a DOWNSHIFT, which the on-throttle hold then delays by a full second
+    // (GEAR_DOWNSHIFT_HOLD_TICKS = 21) and the cooldown by another 0.55 s - during which the tacho sits at
+    // idle because `rpmUnderLoad(0, 6)` is clamped to it. That is the "no power for a moment after it comes
+    // right, until the revs bottom out": the drive was never cut, the box was simply in the wrong gear and
+    // waiting. Selecting the gear for the CURRENT speed and clearing the hold / cooldown / shift cut makes
+    // the drive available on the recovery tick.
+    private void resyncDrivetrain() {
+        if (this.powertrain == null) {
+            return;
+        }
+        this.gear = Mth.clamp(this.powertrain.gearFor(this.speed), 1, this.powertrain.gearCount());
+        this.reverseGear = this.powertrain.reverseGearFor(this.speed);
+        this.shiftTimer = 0;
+        this.gearDownHoldTicks = 0;
+        this.gearCooldownTicks = 0;
+        this.gearCooldownDir = 0;
+        this.reverseShiftCooldown = 0;
+    }
+
     // Forward thrust (m/s^2) for this tick. With a drivetrain: geared torque through the current gear,
     // scaled by the shift cut, and NOT mass-scaled - the torque is authored in real N*m so the model is
     // the honest F/m (docs §6.2). Without one: the legacy curve at reference mass, exactly as before.
@@ -1481,46 +1774,80 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             return massScaled(this.getAcceleration(this.speed)) * this.trackDriveEfficiency() * this.driveThrustFactor();
         }
         double cut = this.shiftTimer > 0 ? Powertrain.SHIFT_TORQUE_SCALE : 1.0;
-        return this.powertrain.driveAccel(this.speed, this.gear, this.mass, this.boost)
+        // driveAccelLaunching, not driveAccel: in 1st the clutch may still be slipping and holding the crank
+        // at its torque peak, which is what lets a powerful vehicle break the tires loose from a standstill
+        // (docs/grade.md §6.2). Above the slip speed the two are identical.
+        return this.powertrain.driveAccelLaunching(this.speed, this.gear, this.mass, this.boost)
                 * cut * this.trackDriveEfficiency() * this.driveThrustFactor();
     }
 
-    // Advance the engine's crank, and start it when a driver arrives. Run once per tick, on BOTH sides.
+    // Advance the IGNITION and the crank. Run once per tick, on BOTH sides.
     //
-    // The crank starts on the RISING edge of "a driver is aboard" and then runs to completion; leaving and
-    // re-entering mid-crank keeps the remaining time (the engine is already turning over), but stepping into
-    // a vehicle whose engine is OFF starts a fresh crank.
+    //   - Nobody aboard                      -> key OFF: the crank loses whatever it had, the engine stops, the
+    //                                           handbrake comes on (handbrakeApplied) and the next driver cranks
+    //                                           from the start.
+    //   - A player in the DRIVER seat, key off -> turn the key: arm the crank for `startup time`. A seat CHANGE
+    //                                           never lands here, because the key is already on while the crew
+    //                                           is aboard - that is what keeps the engine running through an
+    //                                           X-switch to a passenger seat and back.
+    //   - Key on                              -> count the crank down.
     private void updateEngineStart() {
         boolean hasDriver = this.hasDriver();
-        if (!hasDriver) {
-            // Nobody aboard: the engine is off, so the next mount cranks from the start. (This also stops a
-            // half-cranked engine from finishing itself while the vehicle sits empty.)
-            this.startupTicksLeft = 0;
+        if (!this.hasCrew()) {
+            // KEY OFF, but only once the vehicle has really been empty for a moment. A ONE-TICK gap in the
+            // crew list (a passenger sync hiccup - and a rollover is exactly when the seat/rider state is
+            // being rewritten) used to turn the key off, and the next tick turned it back on WITH A FULL
+            // RE-CRANK: the V8's `startup time: 40` then cost 2 s of dead throttle with the tacho pinned at
+            // 0 - which is what "翻倒正回来之后动力被切断、转速归零、过一会儿才恢复" was. Nothing that brief
+            // should stop an engine; a driver who really got out is still caught 0.5 s later.
+            if (++this.crewEmptyTicks >= KEY_OFF_EMPTY_TICKS) {
+                this.ignitionOn = false;
+                this.startupTicksLeft = 0;
+            }
         } else {
+            this.crewEmptyTicks = 0;
             // Count the crank DOWN FIRST, then arm a fresh one. Arming before counting spent a tick on the
             // mount tick itself, so a `startup time` of N held the engine back for only N-1 ticks.
             if (this.startupTicksLeft > 0) {
                 this.startupTicksLeft--;
             }
-            if (this.startupTicksLeft <= 0 && !this.hadDriverLastTick) {
+            if (!this.ignitionOn && hasDriver) {
+                this.ignitionOn = true;
                 this.startupTicksLeft = this.startupTicksTotal;
             }
         }
         this.hadDriverLastTick = hasDriver;
     }
 
-    // Whether the engine is RUNNING: a driver is aboard, the crank has finished and there is fuel in the tank.
-    // Everything the engine produces is gated on this - torque, rpm, boost, and the loop audio (the `start`
-    // one-shot is not, since it IS the cranking sound). A vehicle with no `startup time` is running the moment a
-    // driver sits down.
-    public boolean isEngineRunning() {
-        // A knocked-out engine (see the armour model) produces nothing: the crank cannot complete.
-        return this.hasDriver() && this.startupTicksLeft <= 0 && !this.isEngineDamaged() && this.hasFuel();
+    // Whether any PLAYER is aboard (driver or passenger). The ignition latches on this, not on the driver seat,
+    // so a seat change cannot stop the engine - see updateEngineStart.
+    private boolean hasCrew() {
+        for (Entity passenger : this.getPassengers()) {
+            if (passenger instanceof Player) {
+                return true;
+            }
+        }
+        return false;
     }
 
-    // Whether the engine is cranking right now (driver aboard, startup time still counting).
+    // Whether the key is turned: cranking OR running. This is the master state the lights and the engine audio
+    // follow, and it stays on while anyone is aboard.
+    public boolean isIgnitionOn() {
+        return this.ignitionOn;
+    }
+
+    // Whether the engine is RUNNING: the key is on, the crank has finished and there is fuel in the tank.
+    // Everything the engine produces is gated on this - torque, rpm, boost, the light blooms and the loop audio
+    // (the ignition one-shot is not, since it IS the cranking sound). A vehicle with no `startup time` is running
+    // the moment a driver sits down.
+    public boolean isEngineRunning() {
+        // A knocked-out engine (see the armour model) produces nothing: the crank cannot complete.
+        return this.ignitionOn && this.startupTicksLeft <= 0 && !this.isEngineDamaged() && this.hasFuel();
+    }
+
+    // Whether the engine is cranking right now (key on, startup time still counting).
     public boolean isEngineCranking() {
-        return this.hasDriver() && this.startupTicksLeft > 0;
+        return this.ignitionOn && this.startupTicksLeft > 0;
     }
 
     // --- Fuel system ---------------------------------------------------------------------------------
@@ -1640,7 +1967,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             return massScaled(REVERSE_ACCEL);
         }
         double cut = this.shiftTimer > 0 ? Powertrain.SHIFT_TORQUE_SCALE : 1.0;
-        return this.powertrain.driveAccelReverse(this.speed, this.mass, this.boost, this.reverseGear)
+        // Reverse launches through the clutch exactly like 1st does (see forwardDriveAccel).
+        return this.powertrain.driveAccelReverseLaunching(this.speed, this.mass, this.boost, this.reverseGear)
                 * cut * this.trackDriveEfficiency() * this.driveThrustFactor();
     }
 
@@ -1655,8 +1983,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     //              immediately and only the easing below smooths the step. There is deliberately no
     //              "blip" between gears.
     //   airborne - the wheels are unloaded, so the crank is no longer tied to road speed and free-revs
-    //              towards the throttle (docs §1.4).
-    private void updateEngineSpeed(boolean grounded, double throttle, boolean handbrake) {
+    //              towards the accelerator (docs §1.4).
+    //
+    // `pedal` is a normalised 0..1 ACCELERATOR demand - NOT the raw `zza` input axis. Both callers pass the
+    // already-normalised pedal (VehicleWheelEntity.throttleLevel / the airborne branch): while driving
+    // forward S is the brake and must read 0, and while reversing W is the brake. Passing the raw axis here
+    // (and taking its absolute value downstream) made the engine rev when the driver stepped on the BRAKE
+    // in mid-air - i.e. exactly when they asked to slow down.
+    private void updateEngineSpeed(boolean grounded, double pedal, boolean handbrake) {
         if (this.powertrain == null) {
             return;
         }
@@ -1667,6 +2001,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         if (!this.isEngineRunning()) {
             this.displayRpm = 0.0;
             this.boost = 0.0;
+            this.turboShaft = 0.0;
             return;
         }
         double target;
@@ -1675,15 +2010,20 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         } else if (grounded) {
             target = this.wheelSpin
                     // Tires slipping: the crank is no longer tied to road speed either, so it free-revs
-                    // towards the throttle exactly as it does in the air. Without this the vehicle
+                    // towards the accelerator exactly as it does in the air. Without this the vehicle
                     // standing still on a slope pinned the tacho at idle (rpmAt(0, gear) == idle) while
                     // the driver held full throttle - the "the engine is not even turning" report.
-                    ? this.powertrain.airborneRpm(throttle, this.displayRpm, DT)
+                    ? this.powertrain.airborneRpm(pedal, this.displayRpm, DT)
+                    // rpmUnderLoad, not rpmAt/rpmReverse: on a launch the clutch is still slipping, so the
+                    // needle (and the engine mix, which reads this) flares to the launch speed the thrust
+                    // model is using at that same moment. With the throttle released it is the plain geared
+                    // value, so a parked car still idles.
                     : this.isReversing()
-                            ? this.powertrain.rpmReverse(this.speed, this.reverseGear)
-                            : this.powertrain.rpmAt(this.speed, this.gear);
+                            ? this.powertrain.rpmUnderLoadReverse(this.speed, this.reverseGear,
+                                    pedal > 0.0)
+                            : this.powertrain.rpmUnderLoad(this.speed, this.gear, pedal > 0.0);
         } else {
-            target = this.powertrain.airborneRpm(throttle, this.displayRpm, DT);
+            target = this.powertrain.airborneRpm(pedal, this.displayRpm, DT);
         }
         // Ease towards the target HERE, at the single place both consumers read, rather than in the HUD and
         // the sound mixer separately. Two reasons:
@@ -1701,7 +2041,18 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.displayRpm = target;
         }
         this.displayRpm = this.revLimiter(this.displayRpm);
-        this.boost = this.powertrain.stepBoost(this.boost, this.displayRpm, DT);
+        // The TURBO has two states (see TurboSpec):
+        //   turboShaft - the compressor shaft. Spools on `lag`, and coasts down on `coast` while there is no
+        //                exhaust energy (a lift, or the torque cut of a shift) - it does NOT stop with the
+        //                throttle, which is why the boost comes straight back afterwards;
+        //   boost      - the manifold pressure the gauge and driveAccel() use. It follows shaft x gate FAST:
+        //                filling is tens of milliseconds, and shut throttle empties it through the blow-off.
+        // `pedalDown` is the driver's foot (0..1 demand); `cutting` is the gearbox's torque cut. A keyboard
+        // pedal gives 0 or 1, so the gate reads as an on/off BOV for them and as a smooth one on a stick.
+        boolean pedalDown = pedal > BOOST_LOAD_PEDAL_MIN && !handbrake;
+        boolean cutting = this.shiftTimer > 0;
+        this.turboShaft = this.powertrain.stepTurboShaft(this.turboShaft, this.displayRpm, pedalDown, cutting, DT);
+        this.boost = this.powertrain.stepManifold(this.boost, this.turboShaft, pedalDown, cutting, DT);
     }
 
     // The fuel-cut flicker, applied to the engine speed the tacho and the audio read (see LIMITER_*).
@@ -1728,11 +2079,13 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return redline * (1.0 - LIMITER_DROP_RATIO * (1.0 - this.limiterPhase / LIMITER_DUTY));
     }
 
-    // Body lean per G, weight-scaled: the reference TILT_DEG_PER_G is tuned for REF_MASS; heavier
-    // vehicles lean less per G (more planted), lighter ones lean more. The m12 (2865 kg) stays close
-    // to the tuned 6 deg/g (~6.3) - see docs/new-physics.md §7.
+    // Body lean per G, weight-scaled: the chassis's `roll.angle per g` is tuned for REF_MASS; heavier
+    // vehicles lean less per G (more planted), lighter ones lean more. A chassis that authors no `roll`
+    // block resolves to 6 deg/g, so the m12 (2865 kg) stays close to the historical ~6.3 -
+    // see docs/new-physics.md §7 and docs/m12datasample.md.
     private double tiltDegPerG() {
-        return TILT_DEG_PER_G * (REF_MASS / this.mass);
+        // `spring force rate` divides the lean: 2 = half the G-force tilt, 0.5 = twice as much.
+        return this.rollAnglePerG * (REF_MASS / this.mass) / this.springForceRate;
     }
 
     // Electronic stability curve: drift slide angle (deg, |velocityYaw - yaw|) -> with-turn steering
@@ -1900,7 +2253,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     public Map<String, Float> getWheelTerrainLift() {
         ResolvedVehicle v = this.resolveVehicle();
         double adaptation = this.getWheelTerrainAdaptation();
-        if (v == null || adaptation <= 0.0 || this.isTrackPhysics() || this.wheelLocators.size() < 4) {
+        if (v == null || adaptation <= 0.0 || this.isTrackPhysics() || this.wheelLocators.size() < 4
+                || this.isRolledOver()) {
+            // A hull on its side/roof has no road wheels to adapt: the per-corner lift would be nonsense.
             return Map.of();
         }
         double yawRad = Math.toRadians(this.getYRot());
@@ -1986,6 +2341,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // seats whose `incompatible` attachment tags are not among the equipped parts; a chassis with no
     // `passenger` data keeps the legacy single driver seat.
     private boolean forceDismount; // allow a passenger off even while sneaking (vehicle destroyed)
+    // Server-only, single-mount guard: the available-seat index a forced swap is inserting into. While it is
+    // >= 0 `canAddPassenger` lets the newcomer in even though every seat is taken (the outgoing rider is still
+    // attached for the length of the animations). Reset immediately after the mount attempt.
+    private int swapSeatPending = -1;
 
     // The seats currently available to riders: the chassis `passenger` list filtered by the equipped
     // attachments - a seat is removed when an `incompatible` tag is equipped, and only exists while all
@@ -2013,49 +2372,116 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
 
     // --- Seat binding (SEATS: available-seat index -> passenger UUID). Mutations are server-only;
     // the map auto-syncs through the entity data watcher and is read on both sides. A binding whose
-    // UUID no longer matches a current passenger counts as free (self-heals stale entries). ---
+    // UUID no longer matches a current passenger counts as free (self-heals stale entries).
+    //
+    // Since the forced-seat-swap (2026-11-22) a value may hold MORE THAN ONE uuid, separated by ';':
+    //
+    //     "<owner>[;<transient>...]"
+    //
+    // The FIRST uuid OWNS the seat: they are its rider, they drive/aim it, and the red seat marker keys on the
+    // seat simply having a value. The trailing uuids are TRANSIENT riders - someone being pulled out of that
+    // seat by a swap. They are still bound to the seat (so seatIndexOf / getPassengerAttachmentPoint resolve
+    // them to the same spot and they keep riding along with a moving vehicle) but they no longer control it,
+    // and their own client drops the binding as soon as their get-out clip ends. ---
 
     private CompoundTag seatsMap() {
         return this.entityData.get(SEATS);
     }
 
-    // The passenger seated at the given available-seat index (null = free / stale binding).
+    // The raw UUID list stored on a seat ("owner;transient..."), empty when the seat is free.
+    private List<String> seatUuids(int seatIdx) {
+        String raw = this.seatsMap().getString(Integer.toString(seatIdx));
+        if (raw.isEmpty()) {
+            return List.of();
+        }
+        return List.of(raw.split(";"));
+    }
+
+    // The passenger seated at the given available-seat index (null = free / stale binding). Only the OWNER
+    // counts: a transient (being pulled out) rider no longer occupies the seat for occupancy/control purposes.
     private Entity passengerAt(int seatIdx) {
         String uuid = this.seatsMap().getString(Integer.toString(seatIdx));
         if (uuid.isEmpty()) {
             return null;
         }
+        int end = uuid.indexOf(';');
+        String owner = end < 0 ? uuid : uuid.substring(0, end);
         for (Entity p : this.getPassengers()) {
-            if (uuid.equals(p.getUUID().toString())) {
+            if (owner.equals(p.getUUID().toString())) {
                 return p;
             }
         }
         return null;
     }
 
-    // The available-seat index a passenger is bound to (-1 if not bound yet).
-    private int seatIndexOf(Entity passenger) {
+    // The passenger bound to a seat in ANY position (owner or transient), or null.
+    private Entity passengerBoundTo(int seatIdx) {
+        for (String uuid : this.seatUuids(seatIdx)) {
+            for (Entity p : this.getPassengers()) {
+                if (uuid.equals(p.getUUID().toString())) {
+                    return p;
+                }
+            }
+        }
+        return null;
+    }
+
+    // The available-seat index a passenger is bound to (-1 if not bound yet). Public so the client can
+    // tell "still in the same seat" (the `vision` view switch watches it to re-apply on a seat change).
+    public int seatIndexOf(Entity passenger) {
         String uuid = passenger.getUUID().toString();
         for (String k : this.seatsMap().getAllKeys()) {
-            if (uuid.equals(this.seatsMap().getString(k))) {
-                try {
-                    return Integer.parseInt(k);
-                } catch (NumberFormatException ignored) {
+            try {
+                for (String bound : this.seatUuids(Integer.parseInt(k))) {
+                    if (uuid.equals(bound)) {
+                        return Integer.parseInt(k);
+                    }
                 }
+            } catch (NumberFormatException ignored) {
             }
         }
         return -1;
     }
 
+    // Whether a rider is only ATTACHED to their seat while being pulled out of it: they are on the seat's
+    // binding but not its owner, so a forced swap is already in progress. Their client plays the get-out clip
+    // and drops the binding at its last frame (see RiderAnimations).
+    public boolean isBeingEjected(Entity rider) {
+        int seat = this.seatIndexOf(rider);
+        if (seat < 0) {
+            return false;
+        }
+        List<String> bound = this.seatUuids(seat);
+        return bound.size() > 1 && !bound.get(0).equals(rider.getUUID().toString());
+    }
+
+    // Bind a rider to a seat as its OWNER. Any uuids already on that seat are kept BEHIND it - that is the
+    // forced swap, where the rider being pulled out stays attached while their get-out clip plays.
     private void setSeatBinding(Entity passenger, int seatIdx) {
         CompoundTag tag = this.seatsMap().copy();
         String uuid = passenger.getUUID().toString();
-        for (String k : tag.getAllKeys()) { // drop the passenger's previous binding
-            if (uuid.equals(tag.getString(k))) {
-                tag.remove(k);
+        String key = Integer.toString(seatIdx);
+        for (String k : List.copyOf(tag.getAllKeys())) { // drop the passenger's previous binding
+            if (k.equals(key)) {
+                continue;
+            }
+            List<String> others = new ArrayList<>(List.of(tag.getString(k).split(";")));
+            if (others.remove(uuid)) {
+                if (others.isEmpty()) {
+                    tag.remove(k);
+                } else {
+                    tag.putString(k, String.join(";", others));
+                }
             }
         }
-        tag.putString(Integer.toString(seatIdx), uuid);
+        List<String> value = new ArrayList<>();
+        value.add(uuid);
+        for (String other : this.seatUuids(seatIdx)) {
+            if (!other.equals(uuid)) {
+                value.add(other);
+            }
+        }
+        tag.putString(key, String.join(";", value));
         this.entityData.set(SEATS, tag);
     }
 
@@ -2063,10 +2489,15 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         CompoundTag tag = this.seatsMap().copy();
         String uuid = passenger.getUUID().toString();
         boolean dirty = false;
-        for (String k : tag.getAllKeys()) {
-            if (uuid.equals(tag.getString(k))) {
-                tag.remove(k);
+        for (String key : List.copyOf(tag.getAllKeys())) {
+            List<String> bound = new ArrayList<>(List.of(tag.getString(key).split(";")));
+            if (bound.remove(uuid)) {
                 dirty = true;
+                if (bound.isEmpty()) {
+                    tag.remove(key);
+                } else {
+                    tag.putString(key, String.join(";", bound));
+                }
             }
         }
         if (dirty) {
@@ -2086,8 +2517,131 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return -1;
     }
 
+    // Number of riders attached to a seat only because they are being pulled out of it. They still count as
+    // passengers, so the vehicle must accept that many EXTRA riders on top of its seat count (the swap places
+    // the newcomer while the outgoing rider is still attached - they overlap for the length of the animations).
+    private int transientRiders() {
+        int n = 0;
+        for (int i = 0; i < this.availableSeats().size(); i++) {
+            n += Math.max(0, this.seatUuids(i).size() - 1);
+        }
+        return n;
+    }
+
     private boolean hasFreeSeat() {
-        return this.getPassengers().size() < this.availableSeats().size();
+        return this.getPassengers().size() < this.availableSeats().size() + this.transientRiders();
+    }
+
+    // --- Seat picker (docs/m12-animation.md §4.4) -----------------------------------------------------
+    //
+    // The player chooses their seat by LOOKING at it: every available seat within arm's reach is marked on their
+    // screen, the one nearest the crosshair is the one a right-click takes, and a seat that already has a rider
+    // is taken by force (see interact / swapSeat).
+
+    // How far a seat can be reached, from the player's EYE. Vanilla entity interaction reach (3 blocks).
+    public static final double SEAT_REACH = 3.0;
+
+    // A seat the player could board right now: which vehicle, and which available-seat index.
+    public record SeatPick(VehicleWheelEntity vehicle, int seatIndex) {
+    }
+
+    // The seats riders may currently use (chassis seats minus those whose prerequisites are missing).
+    public List<SeatDef> riderSeats() {
+        return this.availableSeats();
+    }
+
+    // Whether an available seat already has its owner (red marker; a right-click there is a forced swap).
+    public boolean isSeatOccupied(int seatIndex) {
+        return this.passengerAt(seatIndex) != null;
+    }
+
+    // World position of a seat's anchor, interpolated for rendering - the seat markers are drawn there. Same
+    // transform sequence as getPassengerAttachmentPoint (hull tilt, then -yaw), plus the interpolated position.
+    public Vec3 seatAnchorWorld(SeatDef seat, float partialTick) {
+        Vec3 local = this.tiltVehicleLocal(new Vec3(seat.x(), seat.y(), seat.z()), partialTick);
+        double px = Mth.lerp(partialTick, this.xo, this.getX());
+        double py = Mth.lerp(partialTick, this.yo, this.getY());
+        double pz = Mth.lerp(partialTick, this.zo, this.getZ());
+        float yaw = Mth.rotLerp(partialTick, this.yRotO, this.getYRot());
+        return local.yRot((float) Math.toRadians(-yaw)).add(px, py, pz);
+    }
+
+    // The seat nearest the player's CROSSHAIR among EVERY available seat of EVERY vehicle in reach, or null when
+    // none is in reach. Shared by the client (which seat's marker is the "up" one) and the server (which seat a
+    // right-click takes), so the two cannot disagree.
+    //
+    // "Nearest the crosshair" is the ANGLE between the view vector and the direction to the seat: on screen the
+    // distance from the centre is proportional to tan(angle), so this is the same ordering a screen-space
+    // distance would produce - and it is the only metric both sides can compute, because the server has no
+    // camera.
+    @Nullable
+    public static SeatPick pickSeatNearCrosshair(Level level, Player player) {
+        Vec3 eye = player.getEyePosition();
+        Vec3 view = player.getViewVector(1.0f);
+        SeatPick best = null;
+        double bestCos = -2.0;   // highest cosine = smallest angle
+        double bestDist = Double.MAX_VALUE;
+        AABB around = player.getBoundingBox().inflate(SEAT_REACH + 8.0);
+        for (VehicleWheelEntity vehicle : level.getEntitiesOfClass(VehicleWheelEntity.class, around)) {
+            if (vehicle.isRemoved() || !vehicle.hasPhysics() || vehicle.isWrecked() || vehicle.hullFlipped()) {
+                continue;
+            }
+            List<SeatDef> seats = vehicle.riderSeats();
+            for (int i = 0; i < seats.size(); i++) {
+                Vec3 to = vehicle.seatAnchorWorld(seats.get(i), 1.0f).subtract(eye);
+                double distSqr = to.lengthSqr();
+                if (distSqr > SEAT_REACH * SEAT_REACH || distSqr < 1.0e-6) {
+                    continue;
+                }
+                double cos = to.normalize().dot(view);
+                double dist = Math.sqrt(distSqr);
+                if (cos > bestCos + 1.0e-9 || (Math.abs(cos - bestCos) <= 1.0e-9 && dist < bestDist)) {
+                    bestCos = cos;
+                    bestDist = dist;
+                    best = new SeatPick(vehicle, i);
+                }
+            }
+        }
+        return best;
+    }
+
+    // Put a player into a specific seat. `startRiding` alone would have addPassenger bind the lowest free seat,
+    // so the binding is fixed up straight after the mount.
+    private boolean seatPlayer(Player player, int seatIndex) {
+        if (player.getVehicle() != this && !player.startRiding(this)) {
+            return false;
+        }
+        this.setSeatBinding(player, seatIndex);
+        return true;
+    }
+
+    // Forced seat swap: the clicker takes a seat that is already taken. The rider there takes ONE real melee hit
+    // (weapon, enchantments, crit and knockback all apply - it is the same Player.attack a normal hit uses), the
+    // seat changes hands, and the displaced rider stays ATTACHED as the seat's transient entry: both of them keep
+    // riding along with the vehicle while the get-out and get-in clips play at the same time. Their own client
+    // runs the get-out clip and drops the binding on its last frame (RiderAnimations), which frees the seat.
+    private void swapSeat(Player clicker, int seatIndex, LivingEntity displaced) {
+        clicker.attack(displaced);
+        if (clicker.getVehicle() != this) {
+            this.swapSeatPending = seatIndex;
+            boolean mounted;
+            try {
+                mounted = clicker.startRiding(this);
+            } finally {
+                this.swapSeatPending = -1;
+            }
+            if (!mounted) {
+                return;
+            }
+        }
+        this.setSeatBinding(clicker, seatIndex);
+    }
+
+    // Server-only: let this rider leave even while sneaking. Used when the dismount packet arrives for a rider
+    // whose seat was taken from under them, so a player holding Shift cannot stay stuck on a seat that already
+    // has an owner.
+    public void allowForcedDismount() {
+        this.forceDismount = true;
     }
 
     // Server-only (called each server tick): reconcile the SEATS map with the actual passenger list -
@@ -2108,17 +2662,21 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             }
             return;
         }
-        for (String key : List.copyOf(map.getAllKeys())) { // drop stale bindings
-            String uuid = map.getString(key);
-            boolean match = false;
-            for (Entity p : riders) {
-                if (uuid.equals(p.getUUID().toString())) {
-                    match = true;
-                    break;
+        for (String key : List.copyOf(map.getAllKeys())) { // drop stale bindings, keep live ones (incl. transients)
+            List<String> live = new ArrayList<>();
+            for (String uuid : map.getString(key).split(";")) {
+                for (Entity p : riders) {
+                    if (uuid.equals(p.getUUID().toString())) {
+                        live.add(uuid);
+                        break;
+                    }
                 }
             }
-            if (!match) {
+            if (live.isEmpty()) {
                 map.remove(key);
+                dirty = true;
+            } else if (live.size() != map.getString(key).split(";").length) {
+                map.putString(key, String.join(";", live));
                 dirty = true;
             }
         }
@@ -2127,8 +2685,13 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             String uuid = p.getUUID().toString();
             boolean bound = false;
             for (String key : map.getAllKeys()) {
-                if (uuid.equals(map.getString(key))) {
-                    bound = true;
+                for (String b : map.getString(key).split(";")) {
+                    if (uuid.equals(b)) {
+                        bound = true;
+                        break;
+                    }
+                }
+                if (bound) {
                     break;
                 }
             }
@@ -2152,8 +2715,15 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     @Override
     protected boolean canAddPassenger(Entity passenger) {
         // Only a vehicle with driving physics can be ridden, by players, and only while a seat is free.
-        // A WRECK (see onDestroyed) is sealed: nobody can board it.
-        return this.hasPhysics() && passenger instanceof Player && this.hasFreeSeat() && !this.isWrecked();
+        // A WRECK (see onDestroyed) is sealed: nobody can board it. A hull lying on its side/roof is sealed
+        // too - right-click winches it back over instead of mounting (see interact). Same live detection-face
+        // test as interact, so a boarding attempt can never slip through on the tick the state lags behind.
+        //
+        // `swapSeatPending` is the one exception: a forced seat swap inserts the newcomer while the rider being
+        // pulled out is STILL attached (both animate at once), so for that single mount the seat count is allowed
+        // to be exceeded by one.
+        return this.hasPhysics() && passenger instanceof Player && !this.isWrecked() && !this.hullFlipped()
+                && (this.hasFreeSeat() || this.swapSeatPending >= 0);
     }
 
     @Override
@@ -2296,6 +2866,21 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             }
             // bare placeholder (no configured chassis): fall through to the normal mount behaviour.
         }
+        // Rolled over: right-click WINCHES THE HULL BACK OVER (1.5 s) instead of mounting it. Works for any
+        // right-clicker, occupied or not, and it is the only way back onto the wheels without a tow.
+        //
+        // The test is the DETECTION FACE EVALUATED RIGHT NOW, not `rollMode`: the state comes from the
+        // per-tick raycasts with a ROLL_MODE_HYST (3 tick) delay, and it is not updated at all while the hull
+        // is airborne - so for those ticks a hull that was already past the balance angle still read NORMAL
+        // and the click MOUNTED it ("在某些角度会直接上车"). `hullFlipped()` cannot lag: it recomputes which
+        // face the vertical through the centre of mass leaves.
+        if (this.hullFlipped() && this.hasPhysics() && !this.isWrecked()) {
+            if (!this.level().isClientSide && this.rollMode != ROLL_RIGHTING && !this.airborne) {
+                // No winch in mid-air: `startRighting` zeroes the speed, which would kill the flight.
+                this.startRighting();
+            }
+            return InteractionResult.CONSUME;
+        }
         // Sneak + right-click opens the vehicle GUI (维修 / 存储 / 燃料 / 成员). Sneaking is also what stops
         // the vanilla mount below, so this can never steal a normal board - and it is checked AFTER the car
         // key, which keeps its own right-click.
@@ -2306,14 +2891,29 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             }
             return InteractionResult.CONSUME;
         }
-        // Mount a free seat (the empty vehicle's first rider becomes the driver at seat 0; further
-        // riders take the next available passenger seat). A bare placeholder has no physics, so it is
-        // never ridable. Sneaking is blocked (vanilla) - riders exit via the hold-J dismount instead.
-        if (!this.level().isClientSide && this.hasPhysics() && !this.isWrecked()
-                && this.hasFreeSeat() && !player.isShiftKeyDown()) {
-            return player.startRiding(this) ? InteractionResult.CONSUME : InteractionResult.PASS;
+        // SEAT PICKER: the seat lit up on the player's screen (the one nearest their crosshair within reach) is
+        // the one a right-click takes. Empty -> the clicker boards it. Already occupied -> the clicker takes it
+        // anyway: the rider there is pulled out (their client runs the get-out clip, still attached so they ride
+        // along) while the clicker climbs in (get-in clip), and the displaced rider takes one melee hit from the
+        // clicker's held item. No seat lit up on THIS vehicle = no boarding at all.
+        if (player.isShiftKeyDown() || !this.hasPhysics() || this.isWrecked()) {
+            return super.interact(player, hand);
         }
-        return super.interact(player, hand);
+        SeatPick pick = pickSeatNearCrosshair(this.level(), player);
+        if (pick == null || pick.vehicle() != this) {
+            return InteractionResult.PASS;
+        }
+        if (this.level().isClientSide) {
+            return InteractionResult.CONSUME; // the server performs the mount / the swap
+        }
+        int seatIndex = pick.seatIndex();
+        Entity owner = this.passengerAt(seatIndex);
+        if (owner instanceof LivingEntity living && living != player) {
+            this.swapSeat(player, seatIndex, living);
+        } else if (owner == null) {
+            this.seatPlayer(player, seatIndex);
+        }
+        return InteractionResult.CONSUME;
     }
 
     // A click resolved against the OBB hull (ProjectileUtilMixin) arrives as an interactAt with the
@@ -2337,6 +2937,13 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
 
     // The seat a rider is bound to (or the nearest fallback while a fresh binding syncs), or null when
     // the entity is not a passenger of this vehicle.
+    // The seat definition the given rider is sitting in (null when they are not one of our passengers).
+    // Public for the client-side rider animation layer.
+    @Nullable
+    public SeatDef seatOf(Entity rider) {
+        return this.riderSeat(rider);
+    }
+
     private SeatDef riderSeat(Entity rider) {
         if (!this.hasPassenger(rider)) {
             return null;
@@ -2377,13 +2984,20 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return local.yRot(-this.getYRot() * (float) (Math.PI / 180.0));
     }
 
-    // Apply the chassis's VISUAL pitch/roll to a vehicle-local point (no yaw, no translation). This is
-    // the inverse-mirrored version of VehicleWheelRenderer's Y(180-yaw)·X(pitch)·Z(roll): the model
-    // frame is X/Z-mirrored into the seat frame, so M·X(p)·Z(r)·M = X(-p)·Z(-r). Used for riders,
-    // first/third-person anchors and any client rig that must sit on the tilted body.
+    // Apply the chassis's HULL tilt to a vehicle-local point (no yaw, no translation). This is the
+    // inverse-mirrored version of VehicleWheelRenderer's Y(180-yaw)·X(pitch)·Z(roll): the model frame is
+    // X/Z-mirrored into the seat frame, so M·X(p)·Z(r)·M = X(-p)·Z(-r). Used for RIDERS: a passenger is
+    // rigidly attached to the chassis, so a pitched/rolled vehicle must carry them with it.
     public Vec3 tiltVehicleLocal(Vec3 local, float partialTick) {
         Vec3 rolled = rotZ(local, -this.getRoll(partialTick));
         return rotX(rolled, -this.getPitch(partialTick));
+    }
+
+    // The same transform for the CAMERA rig. It used to be a stabilised copy so a tip-over would not swing
+    // the view; with the tip-over gone it is simply the hull tilt (kept as its own name because the seat
+    // cameras and the first-person anchor ask for it).
+    public Vec3 tiltRigLocal(Vec3 local, float partialTick) {
+        return this.tiltVehicleLocal(local, partialTick);
     }
 
     // Whether a rider's seat restricts their look to a yaw arc (SeatDef yaw min/max).
@@ -2408,9 +3022,31 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
         // The cockpit anchor is rigidly attached to the chassis too: tilt it before yaw so a pitching /
         // rolling vehicle carries the camera eye with the body (otherwise the view slides through it).
-        Vec3 tilted = this.tiltVehicleLocal(new Vec3(local.x, local.y, local.z), 1.0f);
+        Vec3 tilted = this.tiltRigLocal(new Vec3(local.x, local.y, local.z), 1.0f);
         Vec3 rotated = tilted.yRot(-this.getYRot() * (float) (Math.PI / 180.0));
         return new Vec3(this.getX() + rotated.x, this.getY() + rotated.y, this.getZ() + rotated.z);
+    }
+
+    // Same anchor with the render partial tick interpolated into the vehicle pose (see
+    // thirdPersonCameraAnchor). Used by the `vision` camera transition, which blends this point against the
+    // chase pose every FRAME - the un-interpolated version above would step at 20 Hz and the blend would
+    // inherit that stepping.
+    public Vec3 firstPersonCameraAnchor(Entity rider, float partialTick) {
+        SeatDef seat = this.riderSeat(rider);
+        if (seat == null || !seat.hasAdvancedFirstPerson()) {
+            return null;
+        }
+        Vec3 local = seat.cameraOffset();
+        if (local == null) {
+            return null;
+        }
+        double px = Mth.lerp(partialTick, this.xo, this.getX());
+        double py = Mth.lerp(partialTick, this.yo, this.getY());
+        double pz = Mth.lerp(partialTick, this.zo, this.getZ());
+        float yaw = Mth.rotLerp(partialTick, this.yRotO, this.getYRot());
+        Vec3 rotated = this.tiltRigLocal(new Vec3(local.x, local.y, local.z), partialTick)
+                .yRot(-yaw * (float) (Math.PI / 180.0));
+        return new Vec3(px + rotated.x, py + rotated.y, pz + rotated.z);
     }
 
     // The world-space anchor of a rider's advanced third-person back camera (their seat's "advanced
@@ -2432,16 +3068,25 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         double py = Mth.lerp(partialTick, this.yo, this.getY());
         double pz = Mth.lerp(partialTick, this.zo, this.getZ());
         float yaw = Mth.rotLerp(partialTick, this.yRotO, this.getYRot());
-        Vec3 rotated = this.tiltVehicleLocal(new Vec3(local.x, local.y, local.z), partialTick)
+        Vec3 rotated = this.tiltRigLocal(new Vec3(local.x, local.y, local.z), partialTick)
                 .yRot(-yaw * (float) (Math.PI / 180.0));
-        return new Vec3(px + rotated.x, py + rotated.y, pz + rotated.z);
+        Vec3 anchor = new Vec3(px + rotated.x, py + rotated.y, pz + rotated.z);
+        // ROLLED OVER (2026-11-24): the orbit centre moves back to the VEHICLE ORIGIN, blended so the camera
+        // travels there instead of jumping. The boom is lengthened by the same blend (see the distance).
+        float blend = this.cameraRolledBlend(partialTick);
+        return blend <= 0.0f ? anchor : anchor.lerp(new Vec3(px, py, pz), blend);
     }
 
     // The retreat distance (blocks) from the anchor for a rider's advanced third-person back camera,
     // or -1 when the seat does not enable it.
     public double thirdPersonCameraDistance(Entity rider) {
         SeatDef seat = this.riderSeat(rider);
-        return (seat != null && seat.hasAdvancedThirdPerson()) ? seat.thirdPersonDistance() : -1.0;
+        if (seat == null || !seat.hasAdvancedThirdPerson()) {
+            return -1.0;
+        }
+        // Rolled over: a hull that is over is much longer than it is tall, so the chase camera needs the extra
+        // boom to keep the whole wreck in frame. Blended like the anchor, so it returns on recovery.
+        return seat.thirdPersonDistance() + CAMERA_ROLLED_EXTRA_DISTANCE * this.cameraRolledBlend(1.0f);
     }
 
     // Clamp a rider's look yaw (degrees, world) into their seat's allowed arc. Seat arcs are authored
@@ -2494,6 +3139,31 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 t.getBoolean("creative"), t.getBoolean("belt"));
     }
 
+    // --- Animation clocks for a station (see TurretPartAnimation / `animation info`) -------------------
+    // Both ride the synced WEAPON_AMMO tag as DERIVED numbers (`rp` / `sl`), so no new SynchedEntityData
+    // accessor is introduced (that is forbidden on this class, see docs/design.md §3.1).
+
+    // True while this station's SELECTED gun is loading a round into its rack. Feeds the `reload` clip.
+    public boolean isReloading(int stationIndex) {
+        return this.reloadProgress(stationIndex) < 0.999f;
+    }
+
+    // Progress through the current loading cycle, 0..1 (1 = settled / nothing loading). A `reload` clip
+    // is scrubbed 0..length by this, so the clip and the rack always finish together.
+    public float reloadProgress(int stationIndex) {
+        CompoundTag all = this.entityData.get(WEAPON_AMMO);
+        String key = Integer.toString(stationIndex);
+        return all.contains(key) ? all.getCompound(key).getFloat("rp") : 1.0f;
+    }
+
+    // Seconds since this station's last shot (99 = has not fired yet). A one-shot `fire` clip restarts
+    // from 0 on every shot instead of looping while the trigger is held.
+    public double shotClock(int stationIndex) {
+        CompoundTag all = this.entityData.get(WEAPON_AMMO);
+        String key = Integer.toString(stationIndex);
+        return all.contains(key) ? all.getCompound(key).getFloat("sl") : 99.0;
+    }
+
     // Server-only, every tick: mirror the selected weapon's magazine/reserve for each station. The tag is
     // only re-sent when a number actually changes (shot, reload, ammo pickup, switch).
     private void updateWeaponAmmoState() {
@@ -2531,6 +3201,19 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             entry.putInt("reserve", reserve);
             entry.putBoolean("creative", creative);
             entry.putBoolean("belt", !weapon.magazineFed());
+            // --- Animation state for this station (see TurretPartAnimation / `animation info`) ---
+            // `rp`  = reload progress 0..1 (1 = settled/idle). The reload clip is clocked by it, which is
+            //        the only way a client can show a load it does not simulate (the rack count alone
+            //        cannot tell "still loading" from "empty and waiting for ammo").
+            // `sl`  = seconds since this gun's last shot (99 = none / long ago): restarts a one-shot fire
+            //        clip. CAPPED at 5 s and then parked at 99, so a gun that fired once does not keep
+            //        changing this tag - and therefore re-sending it - for the rest of the session.
+            // Both are DERIVED values, re-sent only while they change, so they ride the existing ammo tag
+            // and no new SynchedEntityData accessor is needed.
+            entry.putFloat("rp", state == null ? 1.0f : state.reloadProgress());
+            float sinceShot = state == null || state.lastShotTick < 0 ? 99.0f
+                    : (float) ((this.tickCount - state.lastShotTick) * DT);
+            entry.putFloat("sl", sinceShot > 5.0f ? 99.0f : sinceShot);
             all.put(Integer.toString(mount.slotIndex()), entry);
         }
         if (!all.equals(this.entityData.get(WEAPON_AMMO))) {
@@ -2753,6 +3436,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
 
         this.fireWeapon(mount, weapon, gunner);
+        // Stamp the shot for the one-shot fire clip (synced by updateWeaponAmmoState, which already runs
+        // every tick). A looping fire clip ignores it.
+        state.lastShotTick = this.tickCount;
         // Spend one round of the burst AFTER the shot that it paid for. The decrement is deliberately on the
         // success path and not at the top of the tick: the ammo and heat returns above end a burst that can
         // no longer shoot (rack empty, gun overheated), and spending the burst there would instead stall it
@@ -3708,8 +4394,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.id = id;
         }
 
-        // Localization suffix and payload/GUI id: haloomnimotive.fault.<id>. The HUD and the repair page show
-        // this as TEXT only (no icons).
+        // Localization suffix and payload/GUI id: haloomnimotive.fault.<id>. The HUD draws an ICON per fault
+        // (see HaloOmniMotiveClient.FAULT_ICONS); the name is what the vehicle GUI's repair page shows.
         public String id() {
             return this.id;
         }
@@ -4667,39 +5353,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // Vanilla auto-step during move(): the collision step-up in Entity.collide lifts the vehicle
     // onto obstacles up to the tire's "Overcoming heights" when it is grounded and its forward
     // movement is blocked. Walls higher than that cannot be climbed.
+    //
+    // A rolled-over hull has no wheels to climb with: it is a bare chassis scraping along the ground, so it
+    // gets NO step-up at all (0). Otherwise a sliding wreck would crawl up kerbs and slopes on its own -
+    // `move` would lift it over every block it slid into, and the friction tumble's contact-edge pin uses the
+    // same move.
     @Override
     public float maxUpStep() {
-        return (float) this.overcomingHeights;
-    }
-
-    // Airborne step-up search: returns the Y lift (0 = none) that lets the blocked horizontal move `h`
-    // clear an obstacle within `overcomingHeights` while nothing is above the vehicle - the airborne
-    // equivalent of vanilla's grounded step-up, so a vehicle in the air also "climbs" ledges it drives
-    // into. Samples upward in CLIMB_STEP increments (a handful of cheap collision queries, and only on
-    // ticks where the horizontal move is actually obstructed).
-    private double airborneClimbLift(Vec3 h) {
-        if (h.horizontalDistanceSqr() < 1.0e-6) {
-            return 0.0;
-        }
-        AABB box = this.getBoundingBox();
-        List<VoxelShape> hits = this.level().getEntityCollisions(this, box.expandTowards(h));
-        Vec3 blocked = Entity.collideBoundingBox(this, h, box, this.level(), hits);
-        if (blocked.horizontalDistanceSqr() >= h.horizontalDistanceSqr() - 1.0e-9) {
-            return 0.0; // the move is not obstructed
-        }
-        double maxLift = this.maxUpStep();
-        for (double lift = CLIMB_STEP; lift <= maxLift + 1.0e-4; lift += CLIMB_STEP) {
-            AABB raised = box.move(0.0, lift, 0.0);
-            if (!this.level().noCollision(this, raised)) {
-                continue; // not enough room above the vehicle at this height
-            }
-            List<VoxelShape> raisedHits = this.level().getEntityCollisions(this, raised.expandTowards(h));
-            Vec3 moved = Entity.collideBoundingBox(this, h, raised, this.level(), raisedHits);
-            if (moved.horizontalDistanceSqr() > blocked.horizontalDistanceSqr() + 1.0e-7) {
-                return lift; // this lift clears the obstacle
-            }
-        }
-        return 0.0;
+        return this.rollMode != ROLL_NORMAL ? 0.0f : (float) this.overcomingHeights;
     }
 
     // Driving control flow uses the vanilla default isControlledByLocalInstance():
@@ -4769,6 +5430,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     @Override
     public void tick() {
         super.tick();
+        // Snapshot last tick's HUD readings BEFORE anything moves them. The needles are drawn every frame but
+        // these values are integrated once per tick, so the HUD interpolates between the two with the frame's
+        // partial tick - otherwise the needle holds still for 2-3 frames and then jumps ("帧数有点低").
+        this.prevDisplayRpm = this.displayRpm;
+        this.prevBoost = this.boost;
+        this.prevHudSpeed = this.getDisplaySpeed();
         // Crash damage heals back over time (falls / wall hits), 1 HP per 20 ticks: see updateRepair.
         this.updateRepair();
         // A wreck burns down on its own (and smokes while it does): see updateWreckBurn.
@@ -4798,6 +5465,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             // A placeholder (no resolvable vehicle / base part) is never mounted and has no physics,
             // so it only draws - no prediction, no visual-tilt raycasts.
             boolean controlled = this.hasPhysics() && this.isControlledByLocalInstance();
+            boolean wasControlled = this.wasLocallyControlled;
+            this.debugHullState(); // TEMPORARY: see HULL_DEBUG (client side too, so the two can be compared)
             if (controlled && !this.wasLocallyControlled) {
                 // Re-entering control (player just mounted): while not locally controlled the physics
                 // state was frozen, so re-sync from the synced authoritative values before resuming
@@ -4817,8 +5486,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             // World-space OBBs + the entity push-out, on every client instance as well (the driver's
             // prediction pushes what its vehicle rams; remote copies mirror the server's boxes).
             this.updateObbState();
+            // The driver's client OWNS the hull pose - hand it to the server (see syncHullToServer).
+            this.syncHullToServer(controlled, wasControlled);
             return;
         }
+        // TEMPORARY DIAGNOSTIC (2026-11-24): one line a second while anything in the rollover/drive state is
+        // off, so an in-game repro can be READ out of the log instead of guessed at. Delete once the rollover
+        // work is signed off (search for HULL_DEBUG).
+        this.debugHullState();
         // Server: reject a client position packet that jumped farther than the vehicle could have driven.
         this.validateServerMovement();
         // Server: keep the SEATS map aligned with the passenger list - bind any rider missing a seat
@@ -4851,6 +5526,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // World-space OBBs from this tick's final position/orientation, then push overlapping entities
         // out of them (entity collision; damage detection reads the same boxes via obbRayClip).
         this.updateObbState();
+        // Rollover bookkeeping (the state itself is decided by updateObbState's raycasts): the eject timer
+        // after 3 s of ground contact, and the periodic re-publish of the synced state.
+        this.updateRollTimers();
         // Remote clients follow positions but do not run physics; send the motion state they cannot derive.
         this.syncMotionState();
         // Anchor for the next tick's client-position sanity check (after all server movement this tick).
@@ -4954,6 +5632,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.reverseGear = this.powertrain != null ? this.powertrain.reverseGearFor(this.speed) : 1;
         this.shiftTimer = 0;
         this.boost = 0.0;
+        this.turboShaft = 0.0;
         this.displayRpm = this.powertrain != null
                 ? (this.isReversing() ? this.powertrain.rpmReverse(this.speed, this.reverseGear)
                         : this.powertrain.rpmAt(this.speed, this.gear))
@@ -5003,6 +5682,121 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
     }
 
+    // One substep of the move, with the DIAGONAL STEP ASSIST (see STEP_ASSIST_LIFTS).
+    //
+    // Vanilla's own step-up handles a step the hull springs at head-on, but when the move runs across a BLOCK
+    // CORNER (the classic "diagonally up a block slope" case) the raised AABB retry is still caught by the
+    // neighbouring column, the piece is stopped short and the hull loses speed (and the collision test reads
+    // it as a wall). So a piece that came up short is retried with a small upward offset, smallest first, and
+    // the result is KEPT ONLY IF it really gives the horizontal movement back. That is what makes it safe:
+    // a wall (or a tree trunk) gains nothing from being lifted, so every attempt fails, the position is
+    // restored and the plain move is redone - the hull can never climb something vanilla could not.
+    private void moveWithStepAssist(Vec3 piece) {
+        double want = Math.hypot(piece.x, piece.z);
+        double startX = this.getX();
+        double startZ = this.getZ();
+        this.move(MoverType.SELF, piece);
+        if (want < 1.0e-6) {
+            return; // straight up/down: nothing to assist
+        }
+        double got = Math.hypot(this.getX() - startX, this.getZ() - startZ);
+        if (got >= want * STEP_ASSIST_TRIGGER) {
+            return;
+        }
+        // GROUNDED **OR AIRBORNE** (2026-11-24). Vanilla's own step-up needs `onGround() || downward move
+        // blocked`, so a hull crossing a 1-deep pit is in neither state while it falls in - and its far lip
+        // then reads as a wall (sparks, damage, dead stop) even though the tires can climb it. The assist is
+        // safe to run in the air too, because it keeps a lift ONLY when that lift really buys the horizontal
+        // movement back (a wall or a tree gains nothing), so both states go through this one path.
+        double maxLift = this.maxUpStep();
+        if (maxLift <= 0.0) {
+            return;
+        }
+        double savedX = this.getX();
+        double savedY = this.getY();
+        double savedZ = this.getZ();
+        // Whatever the plain move could not do is what the retry asks for.
+        double remX = piece.x - (savedX - startX);
+        double remZ = piece.z - (savedZ - startZ);
+        for (double lift : STEP_ASSIST_LIFTS) {
+            if (lift > maxLift) {
+                break;
+            }
+            // NEVER lift the hull INTO something. A low ceiling / overhang over the hull is exactly the case
+            // where a raise does not help anyway, and doing it would leave the hull overlapping the block -
+            // which then also fools the ground probes above (a block ABOVE the hull read as "ground" and the
+            // body was fitted onto its top face). Every bigger lift is worse, so stop here.
+            if (!this.level().noCollision(this, this.getBoundingBox().move(0.0, lift, 0.0))) {
+                break;
+            }
+            this.setPos(savedX, savedY + lift, savedZ);
+            this.move(MoverType.SELF, new Vec3(remX, 0.0, remZ));
+            if (Math.hypot(this.getX() - startX, this.getZ() - startZ) >= want * STEP_ASSIST_DONE) {
+                // It climbed: keep where the lift actually got it, then SETTLE back down onto the surface it
+                // just climbed onto (bounded by the lift itself, and vanilla resolves it against the ground,
+                // so it cannot fall through). Without this the hull stays floating for the 2-3 ticks gravity
+                // needs to bring it down, and `onGround()` reads false for all of them - which cuts the drive
+                // (the airborne branch) on every single step of a slope.
+                this.move(MoverType.SELF, new Vec3(0.0, -lift, 0.0));
+                return;
+            }
+            this.setPos(savedX, savedY, savedZ);
+        }
+        // Nothing helped: a real wall. Put the hull back EXACTLY where the plain move left it and redo that
+        // move, so the collision flags (horizontalCollision / verticalCollisionBelow / ...) describe the
+        // position that is kept rather than the last failed raised attempt.
+        this.setPos(savedX, savedY, savedZ);
+        this.move(MoverType.SELF, piece);
+    }
+
+    // Gravity on a rolled hull: keeps a wreck rolling to the bottom of the hill instead of freezing halfway.
+    //
+    // The tumble is driven by speed (w = v / r), so the useful place to feed gravity in is the SPEED: the
+    // surface under the detection face gives the downhill direction (updateRollSlope), the wreck's travel is
+    // steered onto it (weakly, so a wreck already sliding fast keeps its line), and g*sin(slope) accelerates
+    // it. The tumble then follows through the rolling constraint it already has - the two directions of that
+    // coupling are one relation, not a second feedback loop.
+    private void updateRollGravity() {
+        if (!this.rollSlopeValid || this.rollSlopeDeg < ROLL_SLOPE_STOP_DEG) {
+            if (this.speed < ROLL_SLIDE_STOP_SPEED) {
+                this.speed = 0.0; // nearly flat: park it, do not creep for ever
+            }
+            return;
+        }
+        // A wall under the downhill side stops the pull (the wreck must not grind into it and spin on the spot).
+        if (this.wallSliding
+                && (this.rollDownhillX * this.wallSideX + this.rollDownhillZ * this.wallSideZ) > 0.0) {
+            return;
+        }
+        float wantYaw = (float) Math.toDegrees(Math.atan2(-this.rollDownhillX, this.rollDownhillZ));
+        float diff = Mth.wrapDegrees(wantYaw - this.velocityYaw);
+        float k = (float) (1.0 - Math.exp(-DT / ROLL_DOWNHILL_TURN_SECONDS));
+        this.velocityYaw = Mth.wrapDegrees(this.velocityYaw + diff * k);
+        this.speed += GRAVITY * Math.sin(Math.toRadians(this.rollSlopeDeg)) * ROLL_ROLL_ACCEL_FACTOR * DT;
+    }
+
+    // TEMPORARY: see the call site. One line per second while the state machine / ground contact / engine is
+    // not in its normal state. Remove with the HULL_DEBUG constant.
+    private static final boolean HULL_DEBUG = true;
+
+    private void debugHullState() {
+        if (!HULL_DEBUG || this.tickCount % 20 != 0) {
+            return;
+        }
+        if (this.rollMode == ROLL_NORMAL && this.onGround() && this.isEngineRunning()) {
+            return; // nothing to see
+        }
+        HaloOmniMotive.LOGGER.info(
+                "[hull] mode={} face={} air={} onGround={} hullGrounded={} fall={} speed={} "
+                        + "slope={}({}) down=({},{}) pitch={} roll={} ign={} crank={} running={} hb={} gear={}",
+                this.rollMode, this.rollFace, this.airborne, this.onGround(), this.hullGrounded,
+                String.format("%.2f", this.fallSpeed), String.format("%.2f", this.speed),
+                String.format("%.1f", this.rollSlopeDeg), this.rollSlopeValid,
+                String.format("%.2f", this.rollDownhillX), String.format("%.2f", this.rollDownhillZ),
+                String.format("%.1f", this.visualPitch), String.format("%.1f", this.visualRoll),
+                this.ignitionOn, this.startupTicksLeft, this.isEngineRunning(), this.handbrake, this.gear);
+    }
+
     // Server-side physics + movement (and client-side prediction for the local driver).
     private void runPhysicsAndMove() {
         // Grounded = the last tick's move contacted the ground below. While AIRBORNE the vehicle keeps the
@@ -5010,11 +5804,59 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // throttle, braking and drifting are skipped, so it flies ballistically instead of handling like
         // it still has wheel grip. (Position/falling are handled by the move below either way.)
         boolean grounded = this.onGround();
-        if (grounded) {
+        if (this.rollMode != ROLL_NORMAL) {
+            // ROLLED OVER: no traction, no steering, no power - the drive is cut exactly like the old
+            // tip-over state. What the hull KEEPS is its momentum: it scrapes along the ground at
+            // ROLL_SLIDE_FRICTION until it stops (and can be shoved by a collision), rather than stopping
+            // dead the instant it goes over.
+            this.drifting = false;
+            this.wheelSpin = false;
+            this.slip = 0.0;
+            this.braking = false;
+            this.handbrake = false;
+            // Scraping friction while it is flat, much lower ROLLING resistance while it is on a slope: a hull
+            // that tumbles is rolling over its edges, not dragging its whole flank, and the scrape value alone
+            // (6 m/s^2) is larger than gravity can ever pull along a slope - it would have kept the wreck
+            // frozen on the hillside no matter what the slope said.
+            //
+            // A hull back ON ITS WHEELS is the exception (2026-11-24, "翻到一半停在半山腰并且抖动"): there it
+            // is NOT rolling anywhere, the base quad is on the ground and the whole flank is scrubbing - so it
+            // gets the scrape friction, which brings it under ROLL_TUMBLE_MIN_SPEED in about a third of a
+            // second and lets the recovery rule below hand the vehicle back. That pairing is what stops the
+            // state machine from oscillating between "rolling down the hill" and "recovered" on the slope.
+            boolean onWheels = this.rollFace == FACE_BOTTOM;
+            double friction = !onWheels && this.rollSlopeValid && this.rollSlopeDeg >= ROLL_SLOPE_STOP_DEG
+                    ? ROLL_ROLL_FRICTION : ROLL_SLIDE_FRICTION;
+            this.speed = Math.max(0.0, this.speed - friction * DT);
+            if (this.rollMode == ROLL_OVER && !this.airborne && this.rollFace != FACE_BOTTOM) {
+                // Only a hull whose detection face is a SIDE/TOP face is a wreck on a hillside. One that is
+                // back on its base quad has its wheels under it: the downhill pull must not keep it sliding
+                // (and therefore keep `speed` above ROLL_TUMBLE_MIN_SPEED, which used to keep the drive cut).
+                this.updateRollGravity();
+            }
+            // ...but the ENGINE is not the drive. With the hull on its roof the wheels cannot put anything
+            // down, so the crank is free: the driver's foot still works the throttle and the engine revs
+            // out exactly as it does in mid-air (`grounded = false` -> Powertrain.airborneRpm) - tacho,
+            // exhaust note and turbo only, no force reaches the hull. It used to be forced to idle here, so
+            // flooring it while lying on the roof sounded and read as a stalled engine.
+            Player rolledDriver = this.getControllingPassenger() instanceof Player p ? p : null;
+            boolean rolledHandbrake = this.handbrakeApplied(rolledDriver);
+            // `reversing = false`: while the hull is on its roof the gear no longer means anything, so the
+            // pedal is simply "W = accelerator" (S reads 0, like the brake).
+            float rolledPedal = acceleratorPedal(rolledDriver, false, rolledHandbrake);
+            this.throttleLevel = rolledPedal;
+            this.updateEngineSpeed(false, rolledPedal, rolledHandbrake);
+        } else if (grounded) {
             this.updatePhysics();
         } else {
-            // Airborne: the travel direction (velocityYaw) and speed are frozen - the vehicle flies on
-            // its take-off velocity - but the driver may still ROTATE the chassis in place. That only
+            // Airborne: the travel DIRECTION (velocityYaw) is frozen - the vehicle flies on its take-off
+            // heading - but the SPEED decays, at the ground coast rate (NATURAL_DECEL, the coast branch of
+            // updateLongitudinal) MULTIPLIED BY THE CHASSIS'S `air resistance` field (2026-11-26: "应用 air
+            // resistance 字段作为载具腾空时速度减少的乘率"). That field sat in every vehicle's data unread
+            // until now; 1 = the plain natural coast rate, 2 = twice as fast, 0.5 = half, 0 = no loss at all.
+            this.speed = Math.max(0.0, this.speed
+                    - this.brakingEfficiencyScaled(massScaled(NATURAL_DECEL)) * this.airResistance * DT);
+            // ...and the driver may still ROTATE the chassis in place. That only
             // turns the facing (setYRot), never the velocity direction. No traction -> no drift/smoke.
             this.drifting = false; // no tire contact: drop the drift state so it can't trail smoke mid-air
             this.wheelSpin = false; // ...and the same for wheel slip: nothing is touching the ground
@@ -5022,14 +5864,18 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             // follow the driver's foot, since the engine is free-revving on throttle alone (docs §1.4).
             // The handbrake still cuts the pedal, and the engine falls to idle even with no wheels loaded.
             Player airDriver = this.getControllingPassenger() instanceof Player p ? p : null;
-            boolean airHandbrake = this.isHandbrakeHeld(airDriver);
+            boolean airHandbrake = this.handbrakeApplied(airDriver);
             this.handbrake = airHandbrake;
             // Brake lights still work in the air (the pedal/handbrake is a driver input, not a contact
             // state); same pedal definition as the grounded branch.
             boolean airW = airDriver != null && airDriver.zza > 0.0f;
             boolean airS = airDriver != null && airDriver.zza < 0.0f;
             this.braking = airHandbrake || (airS && !this.reversing) || (airW && this.reversing);
-            this.throttleLevel = airDriver == null || airHandbrake ? 0.0 : Math.min(1.0, Math.abs(airDriver.zza));
+            // The ACCELERATOR pedal, normalised 0..1 - NOT |zza|. While driving forward S is the brake, so
+            // it must feed 0: reading the raw axis (whose absolute value is also 1 when braking) made a
+            // mid-air brake press free-rev the engine to the redline. Same rule as the grounded branch.
+            float airPedal = acceleratorPedal(airDriver, this.reversing, airHandbrake);
+            this.throttleLevel = airPedal;
             this.slip = 0.0;
             this.shiftTimer = 0; // no shift survives a jump: land in gear rather than mid-shift
             boolean a = airDriver != null && airDriver.xxa > 0.0f;
@@ -5054,9 +5900,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             // ground steering axis.
             this.steeringPivotDisplacement = Vec3.ZERO;
             // The wheels are unloaded, so the engine is no longer tied to road speed: it free-revs
-            // towards the throttle (docs/powertrain.md §1.4). Purely the tacho and the turbo's boost -
-            // the frozen flight physics below is untouched.
-            this.updateEngineSpeed(false, airHandbrake || airDriver == null ? 0.0f : airDriver.zza, airHandbrake);
+            // towards the ACCELERATOR (docs/powertrain.md §1.4). Purely the tacho and the turbo's boost -
+            // the frozen flight physics below is untouched. The brake pedal does not rev the engine.
+            this.updateEngineSpeed(false, airPedal, airHandbrake);
         }
         // Brake-light state is visual and needs no physics tick, but it must follow the PEDAL, including
         // the stationary handbrake/brake-hold case. Push it from the server (edge + periodic re-send) so
@@ -5067,7 +5913,15 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // Gravity supplies the downward speed; move() collision settles the vehicle on the terrain
         // and drops it off ledges. Obstacles up to 2 blocks are auto-stepped by vanilla maxUpStep
         // inside move() (see maxUpStep()).
-        this.updateGravity();
+        // A hull LYING on the terrain does not fall: with gravity on, every tick dropped it ~2.5 cm and the
+        // rest correction pushed it straight back - a 20 Hz vertical tremble of a hull that is standing
+        // still. `hullGrounded` comes from the last rest pass (i.e. the hull has terrain under it).
+        if (this.rollMode == ROLL_NORMAL || !this.hullGrounded) {
+            this.updateGravity();
+        } else {
+            this.fallSpeed = 0.0;
+        }
+        // Gravity supplies the downward speed; no special case for the body tilt (it is purely visual).
         // The velocity step plus this tick's steering-axis pivot shift (set by updateSteering; zero when
         // the body did not yaw, or when the steering axis is the entity origin). Adding it HERE keeps the
         // rotation under normal collision handling instead of teleporting the hull sideways.
@@ -5079,21 +5933,15 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // - so the bumper / turret / wheels damage exactly what they reach. The climb band (the block
         // layer just above the hull) is cleared in the same pass, so a step-up is not blocked by a roof
         // block (see smashBlocksWithObbs).
-        if (h.x != 0.0 || h.z != 0.0) {
+        if (this.rollMode == ROLL_NORMAL && (h.x != 0.0 || h.z != 0.0)) {
             this.smashBlocksWithObbs(h, true);
         }
-        // Airborne climb: vanilla's maxUpStep only steps up when grounded (or the downward move is
-        // blocked - see Entity.collide). A vehicle driving/jumping through the AIR into a ledge would
-        // otherwise just bump the wall, so when it is airborne and its horizontal move is obstructed,
-        // lift it by up to the tire's `overcomingHeights` if that clears the obstacle - the same limit
-        // the grounded step uses.
-        if (!this.verticalCollisionBelow && this.maxUpStep() > 0.0F) {
-            double lift = this.airborneClimbLift(h);
-            if (lift > 0.0) {
-                this.setPos(this.getX(), this.getY() + lift, this.getZ());
-                this.fallSpeed = 0.0; // treat the climbed ledge as ground so it doesn't slam back down
-            }
-        }
+        // NOTE: there is no separate AIRBORNE climbing search any more. Vanilla's maxUpStep only steps up when
+        // the hull is grounded (or its downward move is blocked), which is exactly what a hull crossing a
+        // 1-deep pit is NOT while it falls in - so the far lip of the pit used to block it, read as a wall hit
+        // and stop the vehicle dead. moveWithStepAssist below now runs in BOTH states under the same rules
+        // (it keeps a lift only when that lift really buys the horizontal movement back), so one code path
+        // covers "climb the slope", "climb out of the pit" and "do not climb a wall".
         Vec3 disp = new Vec3(h.x, -this.fallSpeed * DT, h.z);
         this.setDeltaMovement(disp);
         // World-space displacement this tick, in metres. Kept because a round fired from a MOVING vehicle
@@ -5102,7 +5950,18 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.lastTickDisplacement = disp;
         double oldX = this.getX();
         double oldZ = this.getZ();
-        this.move(MoverType.SELF, this.getDeltaMovement());
+        // SUBSTEPPED MOVE. A tick covers well over a block at speed (140 km/h = 1.95 blocks/tick). Vanilla's
+        // step-up searches at most maxUpStep for ONE move, so a single 1.9-block move up a slope needs up to
+        // 1.9 blocks of rise in one go: fine for a shallow slope, but a slope the tyres can climb at low speed
+        // (where a tick only advances 0.3 blocks) fails at speed and reads as a WALL - sparks, damage, dead
+        // stop. Cutting the move into MOVE_SUBSTEP pieces keeps every single step far inside maxUpStep, so
+        // the climb becomes speed-independent, and it removes the high-speed tunnelling risk with it.
+        double travel = Math.hypot(disp.x, disp.z);
+        int pieces = Math.max(1, (int) Math.ceil(travel / MOVE_SUBSTEP));
+        Vec3 piece = pieces == 1 ? disp : disp.scale(1.0 / pieces);
+        for (int i = 0; i < pieces; i++) {
+            this.moveWithStepAssist(piece);
+        }
         // Fall height for the landing gate (FALL_DAMAGE_MIN_BLOCKS): the drop from the highest point of this
         // airtime. Measured from where the entity ACTUALLY ended up, not from the intended displacement, and
         // before the collision handling below because vanilla sets verticalCollisionBelow during the move.
@@ -5117,7 +5976,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         boolean upCollision = this.verticalCollision && !this.verticalCollisionBelow;
         if (this.horizontalCollision || upCollision) {
             boolean blocked = this.computeWallSides(h, this.getX() - oldX, this.getZ() - oldZ);
-            boolean smashed = upCollision
+            boolean smashed = this.rollMode == ROLL_NORMAL && upCollision
                     && this.smashBlocksWithObbs(new Vec3(h.x, CEILING_SMASH_SWEEP, h.z), false);
             if (!smashed) {
                 if (blocked) {
@@ -5128,12 +5987,23 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 double blockedX = Math.abs(h.x) - Math.abs(this.getX() - oldX);
                 double blockedZ = Math.abs(h.z) - Math.abs(this.getZ() - oldZ);
                 double impactSpeed = Math.max(0.0, Math.hypot(blockedX, blockedZ)) / DT;
+                // A ceiling hit is always real; a horizontal one only counts when it really stopped the hull.
+                // A slope the hull rode UP shaves a little of the horizontal move (the step-up trades it for
+                // height), and `shave / DT` is a big number at speed - it must not read as a crash.
+                double intendedH = Math.hypot(h.x, h.z);
+                double achievedH = Math.hypot(this.getX() - oldX, this.getZ() - oldZ);
+                boolean hardHit = upCollision || intendedH < 1.0e-6
+                        || achievedH < intendedH * COLLISION_HARD_BLOCK;
                 // Lava-burst sparks + collision damage only on the FIRST tick of a collision (rising
                 // edge), so a wall slam pops/bleeds once instead of continuously while scraping.
-                if (!this.wasInCollision) {
+                if (!this.wasInCollision && hardHit) {
                     if (!this.level().isClientSide) {
                         this.spawnCollisionSparks(impactSpeed);
-                        this.applyCollisionDamage(impactSpeed);
+                        // A hull that is already on its side does not take collision damage - it is not
+                        // driving into anything, it is being scraped/pushed (same rule as the old tumble).
+                        if (this.rollMode == ROLL_NORMAL) {
+                            this.applyCollisionDamage(impactSpeed);
+                        }
                     }
                     // Both sides see the rising edge, so the impact is exposed for the client's vehicle
                     // sound system (which cannot use the damage amount - that is server-only). `hurt` is the
@@ -5154,8 +6024,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 this.wallSideZ = 0;
                 this.wasInCollision = false;
             }
-        } else {
-            this.wasInCollision = false;
+        } else {            this.wasInCollision = false;
             if (this.wallSliding && !this.stillAgainstWall()) {
                 this.wallSliding = false;
                 this.wallSideX = 0;
@@ -5213,27 +6082,44 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
 
     private void updatePhysics() {
         Player driver = this.getControllingPassenger() instanceof Player p ? p : null;
-        // Handbrake: the driver holding SPACE. Set before the pedal so the engine sees "off throttle"
-        // in the same tick, and before updateLongitudinal so it cannot drive through the handbrake.
-        boolean handbrake = this.isHandbrakeHeld(driver);
+        // Handbrake: the driver holding SPACE, or forced on while the ignition is off (see handbrakeApplied).
+        // Set before the pedal so the engine sees "off throttle" in the same tick, and before updateLongitudinal
+        // so it cannot drive through the handbrake.
+        boolean handbrake = this.handbrakeApplied(driver);
         this.handbrake = handbrake;
         boolean w = driver != null && driver.zza > 0.0f;
         boolean s = driver != null && driver.zza < 0.0f;
         boolean a = driver != null && driver.xxa > 0.0f;
         boolean d = driver != null && driver.xxa < 0.0f;
+        // The Shift stabiliser: decides whether it is driving the pedal this tick, and which pedal. Run
+        // before the brake-light state and the branches below, so everything downstream - the light, the
+        // engine load, the traction demand and the thrust - sees the same pedal in the same tick.
+        this.updateCruiseAssist(driver, w, s, handbrake);
         // Brake-light state. This is the PEDAL / handbrake state, not a deceleration reading: S is the
         // brake while driving forward, W is the brake while reversing, and the handbrake counts in both
         // directions. A car held stationary on the brake has ~zero LONG_G, so deriving the light from
         // acceleration would turn it off exactly when the driver is standing on the pedal.
+        // Read from the DRIVER's pedals only - the stabiliser is not a brake and must not light them.
         this.braking = handbrake || (s && !this.reversing) || (w && this.reversing);
+        // The assist IS the accelerator: it takes over the driven branch (W when driving forward, S while
+        // reversing) so the thrust path runs exactly as if the driver were holding that pedal. At pedal 0
+        // there is nothing to deliver, so the coast branch is left alone and its own drag applies.
+        if (this.cruiseActive && this.cruisePedal > 0.0) {
+            if (this.reversing) {
+                s = true;
+            } else {
+                w = true;
+            }
+        }
         double prevSpeed = this.speed; // for longitudinal G (accel/decel) this tick
 
         // The pedal, as the engine SOUND understands it: the component of the driver's input that asks the
         // engine to work. Forward while driving forward, backward while reversing (that is the accelerator in
         // reverse, not a brake), and nothing otherwise - so coasting, braking and the handbrake are "off
-        // throttle".
-        this.throttleLevel = driver == null || handbrake ? 0.0
-                : Math.min(1.0, Math.abs(this.reversing ? driver.zza : Math.max(0.0f, driver.zza)));
+        // throttle". The stabiliser replaces the foot's value when it is active.
+        this.throttleLevel = this.cruiseActive
+                ? this.cruisePedal
+                : acceleratorPedal(driver, this.reversing, handbrake);
 
         // A tracked chassis runs a different driving model: two track speeds instead of four steering
         // wheels, no drift state, neutral steer. It shares the drivetrain, grade, traction, lateral and
@@ -5286,9 +6172,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // Engine speed + boost for this tick. Grounded, the crank is locked to the wheels through the
         // gearing, so this is a pure read of the speed the vehicle just reached (docs/powertrain.md §1.3) -
         // EXCEPT while a shift is in progress, when the clutch is out and the crank free-revs off the
-        // throttle instead (§2.4). The throttle is passed for that blip: it was irrelevant to the grounded
-        // case before, so this call used to pass a literal 0.
-        this.updateEngineSpeed(true, driver != null ? driver.zza : 0.0f, handbrake);
+        // throttle instead (§2.4) and while the tires are spinning. `throttleLevel` (not the raw axis) is
+        // the accelerator demand: S is the brake while driving forward, so it must not ask for revs.
+        this.updateEngineSpeed(true, this.throttleLevel, handbrake);
         this.updateGForces(prevSpeed);
     }
 
@@ -5349,7 +6235,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.wheelSpin = true;
         }
 
-        this.updateEngineSpeed(true, driver != null ? driver.zza : 0.0f, handbrake);
+        this.updateEngineSpeed(true, this.throttleLevel, handbrake);
         this.updateGForces(prevSpeed);
     }
 
@@ -5576,6 +6462,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 // Reverse drive: the same torque curve and turbo, geared through `reverse ratio`
                 // (docs/powertrain.md §2.6). Without a drivetrain this keeps the old constant.
                 forward -= this.applyTractionLimit(this.reverseDriveAccel(), gradeAccel) * DT;
+                // The un-driven share of the drivetrain still drags towards a stop (see the W branch).
+                forward += this.brakingEfficiencyScaled(massScaled(NATURAL_DECEL)) * (1.0 - this.pedal()) * DT;
                 forward = this.applyGrade(forward, gradeAccel);
             } else if (w) {
                 forward += this.brakingEfficiencyScaled(massScaled(REVERSE_BRAKE)) * DT;
@@ -5599,6 +6487,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             // what makes a slope too steep for the tires read as "wheels spinning, vehicle not climbing"
             // instead of "vehicle climbing anyway" - see applyTractionLimit.
             forward += this.applyTractionLimit(this.forwardDriveAccel(), gradeAccel) * DT;
+            // PART THROTTLE exists now that the Shift stabiliser drives this pedal (docs/new-physics.md
+            // §12), so the un-driven share of the drivetrain has to drag: at full pedal this term is 0
+            // (today's behaviour), at a lifted pedal it is exactly the coast branch's NATURAL_DECEL, and in
+            // between the vehicle engine-brakes proportionally. With a keyboard pedal (0 or 1) it never
+            // contributes, so nothing that existed before this feature changes.
+            forward -= this.brakingEfficiencyScaled(massScaled(NATURAL_DECEL)) * (1.0 - this.pedal()) * DT;
             forward = this.applyGrade(forward, gradeAccel);
         } else if (s) {
             forward -= this.brakeAccel() * DT;
@@ -6411,66 +7305,1212 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
     }
 
-    // Raycast down at the 4 wheel locator points (code constants from the model pivots x MODEL_SCALE)
-    // and derive the visual pitch/roll from the height differences, smoothed over time. Runs on BOTH
-    // sides since the OBB layer joined: clients feed the rendered tilt (docs/m12-animation.md) and the
-    // OBB orientation, the server feeds its authoritative copy of the same for its own OBBs - so the
-    // boxes pitch and roll with the body exactly like the model on screen.
-    private void updateVisualTilt() {
-        double yawRad = Math.toRadians(this.getYRot());
-        double fwdX = -Math.sin(yawRad), fwdZ = Math.cos(yawRad); // vehicle forward (+local z)
-        double rgtX = Math.cos(yawRad),  rgtZ = Math.sin(yawRad); // vehicle right (+local x)
+    // --- Rollover: the hull as a rigid prism --------------------------------------------------------
+    // The hull is the prism whose BASE QUAD is the four rollover locators (the ground-contact points) and
+    // whose height is `roll.height`; its EIGHT corners are the tumble probes.
+    //
+    // Every tick the world-vertical line through the centre of mass (`roll.mass center`) leaves that prism
+    // through exactly one face - the DETECTION FACE - and that face's four corners are the ACTIVE probes.
+    // They get the same treatment the four tyre rays always had: a probe with ground under it is lifted to
+    // it, a probe hanging over a drop makes the hull rotate toward it. Two differences: the angle is NOT
+    // limited (a hung probe tips the hull right over), and the hull is PINNED to the corner it is standing
+    // on, so the rotation also MOVES it - a box rolling over its edge rather than spinning in place, and it
+    // can never sink into the terrain it is lying on.
+    //
+    // While the detection face is the base quad the hull is upright. The moment it is any OTHER face, the
+    // centre of mass is outside the base quad: the hull is on its side or its roof - ROLLED OVER. That is
+    // when the drive is cut and the rider's view stops tilting. A right-click winches the hull back over in
+    // ROLL_RIGHT_TICKS.
+    private static final int ROLL_NORMAL = 0;           // upright: normal driving
+    private static final int ROLL_OVER = 1;             // on its side/roof: controls cut, timer running
+    private static final int ROLL_RIGHTING = 2;         // right-click winch pulling it back over
+    // Friction tumble: a hull that is over and still sliding rolls in the direction it is travelling - the
+    // contact edge catches and the box topples that way, like a barrel skidding on its side. Rolling without
+    // slipping is w = v / r, with r the distance from the contact edge to the centre of mass.
+    private static final double ROLL_TUMBLE_MIN_SPEED = 1.0;  // m/s, below this the friction tumble stops
+    // 2026-11-14: halved on request (rate x0.5, cap 120 -> 60) - the wreck tumbled too fast.
+    private static final double ROLL_TUMBLE_GAIN = 0.5;       // fraction of the geometric w = v / r
+    private static final double ROLL_TUMBLE_MAX_RATE = 60.0;  // deg/s cap
+    private static final int ROLL_RIGHT_TICKS = 30;     // 1.5 s to swing it back upright
+    private static final int ROLL_MODE_HYST = 3;        // ticks a face must persist before the state flips
+    private static final double ROLL_SLIDE_FRICTION = 6.0; // m/s^2, bare hull scraping along the ground
+    // A WRECK ON A HILL KEEPS GOING (2026-11-24). The tumble is driven by speed (w = v / r), so a hull that
+    // lost its speed on a slope froze halfway down. The surface the DETECTION FACE rests on is now fitted
+    // every tick (updateRollSlope) and gravity pulls the wreck along it: the wreck accelerates downhill, the
+    // acceleration feeds the speed, and the speed is what drives the tumble - so the two are one coupled pair
+    // (v <-> w through the rolling constraint), not two separate feedback loops.
+    private static final double ROLL_SLOPE_STOP_DEG = 6.0;      // below this a wreck does not roll on its own
+    private static final double ROLL_ROLL_ACCEL_FACTOR = 0.6;    // share of g*sin(slope) a rolling box gets
+    private static final double ROLL_ROLL_FRICTION = 0.5;        // m/s^2, rolling resistance on a slope
+    private static final double ROLL_DOWNHILL_TURN_SECONDS = 1.2; // how fast its travel turns downhill
+    private static final double ROLL_SLIDE_STOP_SPEED = 0.25;    // m/s, below this a wreck on the flat parks
+    private static final float ROLL_HANG_PUSH_DEG = 3.5f;        // extra press on a side with no ground under it
+    private static final float ROLL_MAX_STEP = 6.0f;    // deg/tick cap on one tick of the probe fit
+    private static final float ROLL_HANG_STEP = 2.0f;   // deg/tick cap while a probe hangs over a drop
+    private static final double ROLL_DEEP_DROP = 24.0;  // blocks an unsupported probe hangs down
+    private static final double ROLL_RAY_UP = 2.5;      // blocks above a probe the ground ray starts at
+    private static final double ROLL_REST_EPS = 0.6;    // how far above its ground a hull may be and still rest
+    private static final double ROLL_REST_DEADBAND = 0.005; // corrections smaller than this are not applied
+    private static final float ROLL_ADOPT_SNAP = 8.0f;  // deg a remote copy tolerates before snapping to the wire
+    private static final float ROLL_PUBLISH_STEP = 4.0f; // deg a mirrored pose may drift before the tag is re-sent
+    private static final double ROLL_PIN_BAND = 0.06;   // blocks: corners this close to the lowest are all "contact"
+    // RIGHTING TORQUE ("翻滚时那股把检测面往底面推的力"): it exists ONLY while the hull is actually rolling -
+    // it is added inside the friction-tumble branch, so once the wreck stops (speed < ROLL_TUMBLE_MIN_SPEED)
+    // there is no force at all and it stays exactly where it lies. Each tumble AXIS gets its own torque,
+    // proportional to THAT axis's angular rate (so a pure somersault only gets a pitch torque, a pure side
+    // roll only a roll torque), and the torque is always applied in the direction that rotates the hull
+    // back towards bottom-down ("add" when it comes at it from the 360 side, "subtract" from the 0 side).
+    //
+    // The two regimes are per the request:
+    //   - A SUMERSAULT (rotating about the left-right axis = the pitch state) gets the torque ALL the time;
+    //   - A SIDE ROLL (about the fore-aft axis = the roll state) only gets the FULL strength once it is
+    //     about to come back onto its wheels; for the rest of the revolution it only gets a weak one, so a
+    //     roll usually keeps going and settles where it stopped, and only a slow one gets caught.
+    // Keeping every gain below 1 is what makes it "felt but not guaranteed": both the tumble and the push
+    // scale with the same angular rate, so the ratio alone decides - at 1.0 they cancel and the hull freezes
+    // mid-roll (measured), above 1 it is dragged upright every single time.
+    //
+    // Raised 2026-11-22 ("力度再大点"): 0.5/0.5/0.15 -> 0.75/0.75/0.30. Raised again 2026-11-24
+    // ("力度再大点"): 0.75/0.75/0.30 -> 0.90/0.90/0.40. Probe (TumbleProbe2, 17 starts per axis, v=15):
+    //
+    //     gains        roll caught   pitch caught   residual @60 deg roll / pitch
+    //     0.75/0.75/0.30   11/17        10/17           16.7 / 15.8 deg
+    //     0.85/0.85/0.35   11/17         9/17           11.2 / 10.2 deg   (one somersault pushed over)
+    //     0.90/0.90/0.40   11/17        10/17            7.9 /  7.5 deg   <-- here
+    //     1.00/1.00/0.50   10/17        10/17            1.9 /  1.9 deg   (hulls pushed over instead)
+    //
+    // So 0.90 is the largest value that keeps every case the old gain caught AND leaves the hull about twice
+    // as close to level when it settles. Above 1.0 the push overruns the tumble and drags hulls over.
+    private static final double ROLL_RIGHTING_GAIN_PITCH = 0.90;   // somersault: always this share of the rate
+    private static final double ROLL_RIGHTING_GAIN_ROLL_NEAR = 0.90; // side roll, about to land on its wheels
+    private static final double ROLL_RIGHTING_GAIN_ROLL_FAR = 0.40; // side roll, still far from bottom-down
+    private static final float ROLL_RIGHTING_NEAR_DEG = 45.0f;    // "about to be bottom-down" window, deg
+    private static final float ROLL_RIGHTING_DONE = 1.0f;         // deg of tilt left: nothing to push any more
+    // WHAT DRIVES THE RIGHTING TORQUE: the hull's SPEED, not its tumble rate (2026-11-24, "回正的力还是太小，
+    // 我推测是车子没有滚动起来").
+    //
+    // The push used to be `GAIN * |axis| * rate`, with `rate` the friction tumble's angular rate. That rate is
+    // `speed / radius * gain`, and it SATURATES at ROLL_TUMBLE_MAX_RATE (60 deg/s) from about 3 m/s up - so
+    // every rollover faster than walking pace got exactly the same, small push, and a wreck that was sliding
+    // without actually rotating (the ground fit holding it, a flat pose, the contact edge not catching) got
+    // very little because the same rate scaled the push. Speed is what the hull really carries into the crash,
+    // so the push now follows speed directly:
+    //
+    //     rightRate = min(ROLL_RIGHT_MAX_RATE, speed * ROLL_RIGHT_RATE_PER_MPS)
+    //
+    // 20 deg/s per m/s reproduces the OLD push below ~3 m/s (there the tumble rate was proportional to speed
+    // too), and keeps GROWING above it instead of hitting the ceiling: at 12 m/s and over the push is 240/60 =
+    // 4x the old one (about 10.8 deg/tick for a somersault instead of 2.7). The tumble itself is unchanged -
+    // it still uses its own rate, so the wreck still rolls with its travel.
+    private static final double ROLL_RIGHT_RATE_PER_MPS = 20.0;  // deg/s of push per m/s of speed
+    private static final double ROLL_RIGHT_MAX_RATE = 240.0;     // deg/s cap, reached at 12 m/s (43 km/h)
+    // ...and a hard cap on ONE TICK of that expectation, i.e. on how fast the hull is expected to come back
+    // up (it is no longer ADDED to the tumble, see expectedTumbleStep, so this is a plain rate ceiling).
+    // 5 deg/tick (2026-11-24, "调回 5"): the expectation semantics make this a pure recovery RATE, so 5 no
+    // longer doubles a somersault the way the old additive push did - it is what brings the hull back up
+    // smartly, and the probe recovers 17/17 somersaults and 14/17 side rolls at this value.
+    private static final float ROLL_RIGHT_MAX_STEP_DEG = 5.0f;   // deg/tick
+    // Above this axis factor (|along| for pitch, |side| for roll) the hull is really tumbling on that axis, so
+    // a hull past a quarter turn is pushed the way it is rolling. Below it the hull is merely SLIDING - a hull
+    // on its side sliding straight ahead has |side| ~ 0 - and there is no direction to continue, so the push
+    // takes the shortest way back instead. (The push MAGNITUDE never uses these factors: a side-lying hull
+    // sliding forward must still be righted, which is exactly what it was not doing.)
+    private static final double ROLL_RIGHT_TIE_MIN_FACTOR = 0.3;
+    // Takeoff tumble: leaving the ground converts the hull's ATTITUDE into angular velocity, so a ramp launch
+    // carries a flip instead of flying flat. The magnitude comes from the angle between the world vertical and
+    // the DETECTION FACE's outward normal at the moment the hull leaves the ground, times this gain
+    // (deg/s per degree), capped. The direction is the hull's own tilt: a nose-up launch keeps pitching up
+    // (a backflip), a side-down launch keeps rolling (a barrel roll).
+    // 2026-11-14: halved on request (4 -> 2, cap 180 -> 90) - the tumble was too violent in game.
+    private static final double TAKEOFF_SPIN_GAIN = 2.0;
+    private static final double TAKEOFF_SPIN_MAX = 90.0;
+    private static final double TAKEOFF_SPIN_MIN_TILT = 1.0; // below this the hull is level: no tumble
+    private boolean airborne;                           // the last tilt update was in the air
+    // All four ACTIVE probes had ground within reach on the last grounded tick. Read by the tilt follow: a
+    // hull hanging part of itself over a drop tips toward the void SLOWLY (see ROLL_HANG_STEP).
+    private boolean allProbesSupported;
+    private boolean justLanded;                         // this tick is the first one back on the ground
+    // Landing recovery: a LANDING_TICKS (0.2 s) smoothstep from the attitude the hull landed with onto the
+    // ground fit, instead of the fit's own slow follow.
+    private static final int LANDING_TICKS = 4;
+    private int landingTicks;                           // ticks of the fast landing recovery left (0 = none)
+    private float landingFromPitch;                     // attitude the hull touched down with
+    private float landingFromRoll;
+    // Landing recoil ("回弹"): the landing SNAP is instant, so on its own it would read as a teleport. The
+    // correction it skipped becomes a damped wobble added on top of the rendered attitude for BOUNCE_TICKS -
+    // the hull overshoots the ground pose, swings back and settles. Amplitude is a fraction of the skipped
+    // correction, capped, so a big flip does not fling the model around.
+    private static final int BOUNCE_TICKS = 10;         // 0.5 s
+    private static final float BOUNCE_GAIN = 0.35f;     // fraction of the skipped correction used as recoil
+    private static final float BOUNCE_MAX = 8.0f;       // deg, cap on the recoil amplitude
+    private static final float BOUNCE_MIN = 1.5f;       // deg of skipped correction below which nothing wobbles
+    private float bounceAmpPitch;                       // recoil amplitude for the current landing
+    private float bounceAmpRoll;
+    private int bounceTicks;                            // ticks of recoil left (0 = none)
+    private float bouncePitch;                          // current recoil offset, added to the rendered attitude
+    private float bounceRoll;
+    private float prevBouncePitch;                      // previous tick's offset, for partial-tick interpolation
+    private float prevBounceRoll;
+    private static final int FACE_BOTTOM = 0;           // the base quad = the four "tyre" probes
+    // Corner rings of the six faces. 0..3 are the base quad (front-left, front-right, rear-left,
+    // rear-right) and 4..7 the same points raised by `roll.height`. A face whose ring contains a raised
+    // corner is not the base quad, i.e. the hull is over.
+    private static final int[][] ROLL_FACES = {
+            {0, 1, 3, 2}, {4, 5, 7, 6}, {0, 1, 5, 4}, {1, 3, 7, 5}, {3, 2, 6, 7}, {2, 0, 4, 6}};
+    private int rollMode = ROLL_NORMAL;
+    private int rollRightTicks;        // progress of the winch-back animation
+    private float rollRightPitch0;     // attitude when the winch-back started
+    private float rollRightRoll0;
+    private float pitchRate;           // deg/s angular velocity - preserved in mid-air (no torque there)
+    private float rollRate;
+    private boolean hullGrounded;      // the hull prism has terrain under it (not falling)
+    // The surface the CURRENT detection face rests on (any face, not just the base): downhill direction in
+    // world space and the angle, fitted from the probes that have ground under them. Consumed by the
+    // rolled-over physics so a wreck keeps rolling to the bottom of a hill (see rollSlope*).
+    private double rollSlopeDeg;
+    private double rollDownhillX;
+    private double rollDownhillZ;
+    private boolean rollSlopeValid;
+    private int rollFace = FACE_BOTTOM; // detection face last tick (state flip + debugging)
+    private int rollFaceTicks;         // consecutive ticks on the far side of the flip (hysteresis)
+    // Server side: ticks left of "the driving client owns the hull pose" (see acceptDriverHullState). While it
+    // is positive the ground fit does not run here at all - the pose is whatever the client last reported.
+    private int hullMirrorTicks;
+    // Attitude the synced tag last carried, so a mirrored pose can be re-published as soon as it has moved far
+    // enough for a watching copy to notice (ROLL_ADOPT_SNAP is what those copies snap at).
+    private float publishedPitch;
+    private float publishedRoll;
+    private double rollHeight = BaseVehicleData.DEFAULT_ROLL_HEIGHT;
+    private Vec3 rollMassCenter = BaseVehicleData.DEFAULT_ROLL_MASS_CENTER;
+    // Camera rollover blend (see getCameraPitch / cameraRolledBlend): eased 0..1 the other way round from the
+    // detection face, so cancelling the view tilt and moving the third-person orbit to the vehicle origin are
+    // transitions instead of snaps. 1.0 s (2026-11-24, asked for) - it is the same knob the rollover screen
+    // overlay fades on, so the view, the boom and the dark border all move together.
+    private static final double CAMERA_ROLL_BLEND_SECONDS = 1.0;
+    private static final double CAMERA_ROLLED_EXTRA_DISTANCE = 2.0; // blocks added to the chase boom
+    private float cameraRolledBlend;
+    private float prevCameraRolledBlend;
 
-        // Data-driven locators: front wheels ahead of center (+z = forward), rear behind.
-        double[] h = new double[4];
+    // The eight corners of the hull prism in the vehicle-local (data) frame.
+    private Vec3[] rollCornersLocal() {
+        List<Vec3> src = this.wheelLocators.size() >= 4
+                ? this.wheelLocators : BaseVehicleData.DEFAULT_WHEEL_LOCATORS;
+        Vec3[] c = new Vec3[8];
         for (int i = 0; i < 4; i++) {
-            Vec3 local = this.wheelLocators.get(Math.min(i, this.wheelLocators.size() - 1));
-            double wx = this.getX() + rgtX * local.x + fwdX * local.z;
-            double wz = this.getZ() + rgtZ * local.x + fwdZ * local.z;
-            h[i] = this.groundHeightAt(wx, wz);
+            Vec3 p = src.get(i);
+            c[i] = p;
+            c[i + 4] = p.add(0.0, this.rollHeight, 0.0);
         }
-        double frontAvg = (h[0] + h[1]) * 0.5;
-        double rearAvg = (h[2] + h[3]) * 0.5;
-        double leftAvg = (h[0] + h[2]) * 0.5;
-        double rightAvg = (h[1] + h[3]) * 0.5;
+        return c;
+    }
 
-        double terrainPitch = Math.toDegrees(Math.atan2(frontAvg - rearAvg, this.wheelbase));
-        double terrainRoll = Math.toDegrees(Math.atan2(leftAvg - rightAvg, this.track));
+    // Vehicle-local (data frame) point -> world, for a body tilted by (pitch, roll). Same composition as
+    // tiltVehicleLocal / the renderer (yaw * X(-pitch) * Z(-roll)), so the probes sit exactly where the
+    // drawn hull is - which is what makes the detection face and the drawn body agree.
+    private Vec3 bodyToWorld(Vec3 local, float yaw, float pitch, float roll) {
+        Vec3 p = rotX(rotZ(local, -roll), -pitch);
+        double rad = Math.toRadians(yaw);
+        double cos = Math.cos(rad);
+        double sin = Math.sin(rad);
+        return new Vec3(this.getX() + p.x * cos - p.z * sin, this.getY() + p.y,
+                this.getZ() + p.x * sin + p.z * cos);
+    }
 
-        // Hand the RAW slope to the physics before it is smoothed or mixed with body lean. The
-        // physics consumes it on the NEXT tick (updateObbState runs after runPhysicsAndMove), which
-        // is one tick of lag on a quantity that changes slowly - and being read on both sides from
-        // the same call is what keeps prediction and authority identical.
-        this.terrainPitch = terrainPitch;
-        this.terrainRoll = terrainRoll;
-        this.terrainPitchValid = true;
+    // Outward unit normal of one face of the (world-space) prism.
+    private static Vec3 rollFaceNormal(Vec3[] w, int face, Vec3 centre) {
+        int[] ring = ROLL_FACES[face];
+        Vec3 a = w[ring[0]];
+        Vec3 b = w[ring[1]];
+        Vec3 c = w[ring[2]];
+        Vec3 n = b.subtract(a).cross(c.subtract(a));
+        n = n.lengthSqr() < 1.0e-12 ? new Vec3(0.0, -1.0, 0.0) : n.normalize();
+        Vec3 mid = a.add(b).add(c).add(w[ring[3]]).scale(0.25);
+        return n.dot(mid.subtract(centre)) < 0.0 ? n.scale(-1.0) : n;
+    }
 
-        // Add the 10°/g body lean from G-forces (cornering roll + accel/brake pitch). The local
-        // driver uses its own predicted G values; remote/parked vehicles use the synced ones.
-        double latG = this.isControlledByLocalInstance() ? this.signedLatG : this.entityData.get(LAT_G);
-        double lonG = this.isControlledByLocalInstance() ? this.longG : this.entityData.get(LONG_G);
-        double gDegPerG = this.tiltDegPerG();
-        double gPitch = gDegPerG * lonG; // accel -> squat (nose up), brake -> dive (nose down)
-        // High-CG motorcycle (`motorcycle center of gravity`): bank INTO the corner instead of the car's
-        // outward body roll. Terrain roll stays as-is (the wheels still follow the ground).
-        double gRoll = gDegPerG * latG * (this.motorcycleCenterOfGravity ? -1.0 : 1.0);
+    // Which face the world-vertical line through the centre of mass leaves the prism through. For a point
+    // strictly inside a convex body this is just the smallest positive crossing of the six face planes, so
+    // no quad containment test is needed - and it makes the mass centre actually matter (a centre nearer
+    // one edge lowers the balance angle on that side).
+    private int rollDetectionFace(Vec3[] w, Vec3 centre, float pitch, float roll) {
+        Vec3 cg = this.bodyToWorld(this.rollMassCenter, this.getYRot(), pitch, roll);
+        double best = Double.MAX_VALUE;
+        int bestFace = FACE_BOTTOM;
+        for (int f = 0; f < ROLL_FACES.length; f++) {
+            Vec3 n = rollFaceNormal(w, f, centre);
+            if (n.y >= -1.0e-6) {
+                continue; // this face does not point down: the line cannot leave through it
+            }
+            double t = n.dot(cg.subtract(w[ROLL_FACES[f][0]])) / n.y;
+            if (t >= 0.0 && t < best) {
+                best = t;
+                bestFace = f;
+            }
+        }
+        return bestFace;
+    }
 
-        double targetPitch = Mth.clamp(terrainPitch + gPitch, -MAX_TILT, MAX_TILT);
-        double targetRoll = Mth.clamp(terrainRoll + gRoll, -MAX_TILT, MAX_TILT);
+    // Ground (block top) straight below a world point, or NaN when nothing is within reach. The ray starts
+    // a little ABOVE the point as well as running far below it: a hull riding against a slope has corners
+    // whose ground is above them, and a purely downward ray would report "nothing there" and tip the hull
+    // INTO the hill.
+    private double groundHeightUnder(Vec3 p) {
+        Vec3 from = new Vec3(p.x, p.y + ROLL_RAY_UP, p.z);
+        Vec3 to = new Vec3(p.x, p.y - TILT_RAY_RANGE, p.z);
+        BlockHitResult hit = this.level().clip(new ClipContext(from, to, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, this));
+        return hit.getType() == HitResult.Type.BLOCK ? hit.getLocation().y : Double.NaN;
+    }
 
+    // Whether this copy owns the hull attitude (the server, or the driver's predicting client). Remote and
+    // parked copies read the state off the synced tag instead of simulating it.
+    private boolean hullAuthoritative() {
+        return !this.level().isClientSide || this.isControlledByLocalInstance();
+    }
+
+    // Publish the rollover state (and attitude) in the existing synced tag - this class may not add
+    // another SynchedEntityData accessor (see the warning at the accessor block).
+    private static final String ROLL_MODE_KEY = "hull mode";
+    private static final String ROLL_PITCH_KEY = "hull pitch";
+    private static final String ROLL_ROLL_KEY = "hull roll";
+
+    private void publishRollState() {
+        if (this.level().isClientSide) {
+            return;
+        }
+        CompoundTag tag = this.entityData.get(WEAPON_SELECTION).copy();
+        tag.putInt(ROLL_MODE_KEY, this.rollMode);
+        tag.putFloat(ROLL_PITCH_KEY, this.visualPitch);
+        tag.putFloat(ROLL_ROLL_KEY, this.visualRoll);
+        this.entityData.set(WEAPON_SELECTION, tag);
+        this.publishedPitch = this.visualPitch;
+        this.publishedRoll = this.visualRoll;
+    }
+
+    // Take the server-owned rollover state from the synced tag. Two things matter here:
+    //
+    //   1. The RIGHTING is a right-click, i.e. a server action the local side cannot predict. EVERY copy
+    //      snapshots the pose it is in when it first sees the wire flip to ROLL_RIGHTING, and then runs the
+    //      same 1.5 s winch locally. Without that snapshot a copy animates 0 -> 0 and the hull pops upright
+    //      in a single tick while the server is still winding it up (the reported "instant righting").
+    //   2. A copy that does not own the hull (not the server, not the driver's prediction) mirrors the
+    //      wire's MODE, and only snaps its pose when the two have drifted apart - the local ground fit
+    //      keeps it moving smoothly between tag updates.
+    private void syncRollState() {
+        CompoundTag tag = this.entityData.get(WEAPON_SELECTION);
+        if (!tag.contains(ROLL_MODE_KEY)) {
+            return;
+        }
+        int wire = tag.getInt(ROLL_MODE_KEY);
+        // `!= RIGHTING` rather than `== OVER`: the winch can now also be started for a hull the STATE still
+        // calls normal (right-click tests the live detection face - see hullFlipped), and a copy that is one
+        // hysteresis behind must still snapshot its pose instead of animating 0 -> 0.
+        if (wire == ROLL_RIGHTING && this.rollMode != ROLL_RIGHTING) {
+            this.rollRightPitch0 = this.visualPitch;
+            this.rollRightRoll0 = this.visualRoll;
+            this.rollRightTicks = 0;
+            this.rollMode = ROLL_RIGHTING;
+            this.speed = 0.0; // the winch rights the hull where it lies (matches the server)
+            return;
+        }
+        if (this.hullAuthoritative() || this.rollMode == ROLL_RIGHTING) {
+            return; // the server / the driver's prediction owns the rest; a winch finishes on its own
+        }
+        this.rollMode = wire;
+        if (wire == ROLL_NORMAL) {
+            return;
+        }
+        float wp = tag.getFloat(ROLL_PITCH_KEY);
+        float wr = tag.getFloat(ROLL_ROLL_KEY);
+        if (Math.abs(wp - this.visualPitch) > ROLL_ADOPT_SNAP || Math.abs(wr - this.visualRoll) > ROLL_ADOPT_SNAP) {
+            this.visualPitch = wp;
+            this.visualRoll = wr;
+            this.pitchRate = 0.0f;
+            this.rollRate = 0.0f;
+        }
+    }
+
+    // Whether a probe (by CORNER index) really has ground under it: a ray that found nothing, or only ground
+    // well below the datum, is "no contact" - the same criterion `allProbesSupported` (liveProbes) uses.
+    private boolean probeHasGround(int index, double[] ground) {
+        double g = ground[index];
+        return !Double.isNaN(g) && g >= this.getY() - ROLL_LAUNCH_DROP;
+    }
+
+    // Fit a plane through the ground under the FOUR WHEEL LOCATORS and store the downhill direction + angle
+    // (fields rollSlope*). Deliberately NOT the detection face's ring: those probes change with the pose (a
+    // hull lying on its side has its face partly vertical, where a ray often finds nothing, which silently
+    // disabled the whole downhill pull). The four locators are the same four physical points whatever the
+    // hull is doing, so the slope is always available. Needs at least 3 of them with ground under it.
+    private void updateRollSlope(Vec3[] world, double[] ground) {
+        this.rollSlopeValid = false;
+        int live = 0;
+        for (int i = 0; i < 4; i++) {
+            if (this.probeHasGround(i, ground)) {
+                live++;
+            }
+        }
+        if (live < 3) {
+            return;
+        }
+        Vec3 fl = world[0];
+        Vec3 fr = world[1];
+        Vec3 rr = world[2];
+        Vec3 rl = world[3];
+        double yfl = ground[0];
+        double yfr = ground[1];
+        double yrr = ground[2];
+        double yrl = ground[3];
+        if (Double.isNaN(yfl) || Double.isNaN(yfr) || Double.isNaN(yrr) || Double.isNaN(yrl)) {
+            return;
+        }
+        double fx = (fl.x + fr.x) * 0.5 - (rl.x + rr.x) * 0.5;
+        double fz = (fl.z + fr.z) * 0.5 - (rl.z + rr.z) * 0.5;
+        double fy = (yfl + yfr) * 0.5 - (yrl + yrr) * 0.5;
+        double rx = (fr.x + rr.x) * 0.5 - (fl.x + rl.x) * 0.5;
+        double rz = (fr.z + rr.z) * 0.5 - (fl.z + rl.z) * 0.5;
+        double ry = (yfr + yrr) * 0.5 - (yfl + yrl) * 0.5;
+        double fLen = Math.hypot(fx, fz);
+        double rLen = Math.hypot(rx, rz);
+        if (fLen < 0.1 || rLen < 0.1) {
+            return;
+        }
+        // Height change per horizontal block along each of the face's own directions, combined into a
+        // world-space gradient; downhill is minus the gradient.
+        double gx = (fy / fLen) * (fx / fLen) + (ry / rLen) * (rx / rLen);
+        double gz = (fy / fLen) * (fz / fLen) + (ry / rLen) * (rz / rLen);
+        double mag = Math.hypot(gx, gz);
+        if (mag < 1.0e-4) {
+            this.rollSlopeDeg = 0.0;   // flat: valid, and no pull
+            this.rollSlopeValid = true;
+            return;
+        }
+        this.rollSlopeDeg = Math.toDegrees(Math.atan(mag));
+        this.rollDownhillX = -gx / mag;
+        this.rollDownhillZ = -gz / mag;
+        this.rollSlopeValid = true;
+    }
+
+    // Per-tick hull attitude. Same idea as the four-tyre terrain tilt it replaces (fit the hull to the
+    // ground under the probes), but the probes are the four corners of the DETECTION FACE of the prism,
+    // the fit is a real least squares over the two angles, the angle is unlimited, and the hull is pinned
+    // to the corner it stands on so it rolls instead of spinning.
+    private void updateVisualTilt() {
         this.prevVisualPitch = this.visualPitch;
         this.prevVisualRoll = this.visualRoll;
-        double t = Mth.clamp(TILT_RATE * DT, 0.0, 1.0);
-        this.visualPitch = (float) (this.visualPitch + (targetPitch - this.visualPitch) * t);
-        this.visualRoll = (float) (this.visualRoll + (targetRoll - this.visualRoll) * t);
+        this.prevBouncePitch = this.bouncePitch;
+        this.prevBounceRoll = this.bounceRoll;
+        this.stepCameraRolledBlend();
+        this.stepLandingBounce();
+        this.syncRollState();
+        if (this.rollMode == ROLL_RIGHTING) {
+            this.stepRighting();
+            return;
+        }
+        if (this.hullMirrorTicks > 0) {
+            // The driving client owns the pose (acceptDriverHullState just wrote it). Do NOT run the fit: it
+            // would immediately drag the hull toward this side's own solution and the two copies would be
+            // back to disagreeing - which is what made the vehicle change pose the moment the rider got out.
+            // All that is left for this side is the hull's PLACEMENT on the terrain, and the state machine is
+            // skipped too: the client reports the state along with the pose, so the two cannot fold apart.
+            this.hullMirrorTicks--;
+            this.justLanded = false;
+            Vec3[] mirrored = new Vec3[8];
+            double[] mirroredGround = new double[8];
+            this.hullCorners(this.visualPitch, this.visualRoll, mirrored, mirroredGround);
+            this.restHullOnGround(mirrored, mirroredGround);
+            return;
+        }
+        float pitch0 = this.visualPitch;
+        float roll0 = this.visualRoll;
+        float yaw = this.getYRot();
+        Vec3[] local = this.rollCornersLocal();
+        Vec3[] world = new Vec3[8];
+        double[] ground = new double[8];
+        int low = this.hullCorners(pitch0, roll0, world, ground);
+        // Put the hull back ON the terrain FIRST, while it is still rolled over: last tick's attitude may
+        // have swung its corners into the ground (rotating about the entity origin does that), and fitting
+        // the next attitude against a buried datum would rotate it the wrong way.
+        if (this.rollMode != ROLL_NORMAL) {
+            this.restHullOnGround(world, ground);
+        }
+        // "Grounded" for a HULL is not onGround(): lying on its side the prism reaches below the entity
+        // origin, so the entity (and the vanilla box) is lifted and vanilla reports no ground contact. A
+        // corner resting on its terrain within a block counts as standing on it.
+        boolean supported = false;
+        for (int i = 0; i < 8; i++) {
+            if (!Double.isNaN(ground[i]) && ground[i] >= world[i].y - 1.0) {
+                supported = true;
+                break;
+            }
+        }
+        if (!this.onGround() && !supported) {
+            // AIRBORNE. The hull has no ground to fit to, so it keeps rotating with the angular velocity it
+            // had - and the FIRST airborne tick derives that velocity from how the hull was leaning when it
+            // left the ground (`applyTakeoffSpin`): launching nose-up keeps pitching up, i.e. a backflip, and
+            // a side-down launch keeps rolling, i.e. a barrel roll. A hull that is already OVER keeps the
+            // tumble rate the fit gave it.
+            if (!this.airborne) {
+                this.airborne = true;
+                if (this.rollMode == ROLL_NORMAL) {
+                    this.applyTakeoffSpin();
+                }
+            }
+            this.visualPitch += this.pitchRate * (float) DT;
+            this.visualRoll += this.rollRate * (float) DT;
+            return;
+        }
+        this.justLanded = this.airborne;
+        this.airborne = false;
+        Vec3 sum = Vec3.ZERO;
+        for (Vec3 w : world) {
+            sum = sum.add(w);
+        }
+        int face = this.rollDetectionFace(world, sum.scale(0.125), pitch0, roll0);
+        if (this.hullAuthoritative()) {
+            // Only the server (and the driver's prediction) decides the state; a remote copy mirrors the
+            // wire instead (see syncRollState), so its fit cannot fight the server's state.
+            this.updateRollMode(face);
+        }
+        int[] active = ROLL_FACES[face];
+
+        // Probe the four active corners and work out where each of them should sit. `base` is the vehicle's
+        // own datum (the entity origin, i.e. the ground the hull was placed on), NOT the corner's current
+        // height - measuring "how far below" from the corner itself would make every lifted hull a fixed
+        // point of its own fit and freeze it mid-tilt.
+        //   - nothing under it      -> it hangs, pulling that side of the hull down (tips it over)
+        //   - ground well below it   -> it dips toward that ground (a slope, a ledge)
+        //   - ground at/just below   -> it rests on it (never pulled into a dip the hull is spanning)
+        //   - ground above it        -> it is lifted onto it (the hull climbs onto what it hits)
+        //
+        // "Ground above it" only makes sense up to what the TYRES could ride up (`maxUpStep`). The probe ray
+        // starts ROLL_RAY_UP (2.5) above the probe, so anything the hull is driving UNDER - a low ceiling, an
+        // overhang, a tree canopy - is hit on its TOP face and comes back as ground several blocks above the
+        // datum. Fitting to that lifted the whole hull onto the ceiling (the reported "车头顶有方块 → 车壳像
+        // 是躺着/立起来" and the weird handling that came with it). Anything above the climbable band is not
+        // ground the hull can be standing on, so it is ignored and the probe simply rests at the datum.
+        double base = this.getY();
+        double highestGround = base + Math.max(0.0, this.maxUpStep()) + 0.1;
+        double[] want = new double[4];
+        double[] raw = new double[4];
+        int liveProbes = 0;
+        for (int k = 0; k < 4; k++) {
+            Vec3 w = world[active[k]];
+            double g = ground[active[k]];
+            if (Double.isNaN(g)) {
+                want[k] = w.y - ROLL_DEEP_DROP;
+                raw[k] = base - TILT_RAY_RANGE;
+                continue;
+            }
+            if (g > highestGround) {
+                g = base; // a ceiling / overhang, not ground: rest on the datum instead of climbing onto it
+            }
+            want[k] = g < base - TILT_SUPPORT_DROP ? g : Math.max(g, base);
+            raw[k] = g;
+            if (g >= base - ROLL_LAUNCH_DROP) {
+                liveProbes++;
+            }
+        }
+        // Remembered for the takeoff tumble: all four probes had a surface under them, i.e. the hull launched
+        // off something it was riding (a ramp, a crest, a kerb) rather than dropping off an EDGE. A probe that
+        // finds nothing, or only ground well below, is the canyon case - see applyTakeoffSpin.
+        this.allProbesSupported = liveProbes == 4;
+        // RAW slope for the PHYSICS (grade resistance). The probe ring is front-left, front-right,
+        // rear-right, rear-left, so the front/rear/left/right pairs are 01 / 23 / 03 / 12.
+        if (face == FACE_BOTTOM) {
+            this.terrainPitch = Math.toDegrees(Math.atan2((raw[0] + raw[1]) * 0.5 - (raw[2] + raw[3]) * 0.5, this.wheelbase));
+            this.terrainRoll = Math.toDegrees(Math.atan2((raw[0] + raw[3]) * 0.5 - (raw[1] + raw[2]) * 0.5, this.track));
+            this.terrainPitchValid = true;
+        }
+        // THE SURFACE THE CURRENT DETECTION FACE RESTS ON (2026-11-24). `terrainPitch/Roll` above only exist
+        // for the BASE face, i.e. while the hull is upright - a rolled-over hull had no slope information at
+        // all, which is why a wreck on a hillside froze instead of rolling to the bottom. This fits a plane
+        // through the probes that ACTUALLY have ground under them (whatever face is down) and stores the
+        // downhill direction in world space plus the angle.
+        this.updateRollSlope(world, ground);
+        // HANGING SIDE (2026-11-24): two probes of one side with no ground under them means that side is
+        // over an edge, and it should be pressed DOWN - the fit on its own only reaches a least-squares
+        // balance there and the hull sits "held up" instead of tipping over. `hangPitch/hangRoll` are extra
+        // degrees on top of the fit's own step, in the same direction the fit wants (never a position snap).
+        boolean frontHang = !this.probeHasGround(active[0], ground) && !this.probeHasGround(active[1], ground);
+        boolean rearHang = !this.probeHasGround(active[2], ground) && !this.probeHasGround(active[3], ground);
+        boolean leftHang = !this.probeHasGround(active[3], ground) && !this.probeHasGround(active[0], ground);
+        boolean rightHang = !this.probeHasGround(active[1], ground) && !this.probeHasGround(active[2], ground);
+        // Only while the hull is not being winched back: that path owns the attitude for its 1.5 s.
+        boolean hangRelevant = this.rollMode != ROLL_RIGHTING;
+        boolean hangFront = hangRelevant && frontHang != rearHang;
+        boolean hangLeft = hangRelevant && leftHang != rightHang;
+        float targetPitch = pitch0;
+        float targetRoll = roll0;
+        double cost = this.fitCost(local, active, want, yaw, targetPitch, targetRoll);
+        for (int it = 0; it < 8; it++) {
+            double jpp = 0.0;
+            double jpr = 0.0;
+            double jrr = 0.0;
+            double ep = 0.0;
+            double er = 0.0;
+            for (int k = 0; k < 4; k++) {
+                Vec3 b = local[active[k]];
+                double h = this.bodyToWorld(b, yaw, targetPitch, targetRoll).y;
+                double hp = this.bodyToWorld(b, yaw, targetPitch + 0.05f, targetRoll).y;
+                double hr = this.bodyToWorld(b, yaw, targetPitch, targetRoll + 0.05f).y;
+                double jp = (hp - h) / 0.05;
+                double jr = (hr - h) / 0.05;
+                double err = want[k] - h;
+                jpp += jp * jp;
+                jpr += jp * jr;
+                jrr += jr * jr;
+                ep += jp * err;
+                er += jr * err;
+            }
+            double det = jpp * jrr - jpr * jpr;
+            if (Math.abs(det) < 1.0e-9) {
+                break;
+            }
+            double stepP = Mth.clamp((jrr * ep - jpr * er) / det, -60.0, 60.0);
+            double stepR = Mth.clamp((jpp * er - jpr * ep) / det, -60.0, 60.0);
+            // Line search: the fit is a rotation, so a plain Gauss-Newton step can overshoot a steep slope
+            // badly enough to oscillate and leave the hull stuck mid-tilt. Half the step until it improves
+            // (a real box tipped onto its side needs no such luck - it just keeps going over).
+            boolean improved = false;
+            for (int ls = 0; ls < 7; ls++) {
+                double c = this.fitCost(local, active, want, yaw,
+                        (float) (targetPitch + stepP), (float) (targetRoll + stepR));
+                if (c < cost - 1.0e-9) {
+                    targetPitch += (float) stepP;
+                    targetRoll += (float) stepR;
+                    cost = c;
+                    improved = true;
+                    break;
+                }
+                stepP *= 0.5;
+                stepR *= 0.5;
+            }
+            if (!improved) {
+                break;
+            }
+        }
+        // `roll.angle per g`: a VISUAL lean on top of the ground fit, and only while the hull is upright
+        // (a rolled-over hull has no driver input left to lean with).
+        if (this.rollMode == ROLL_NORMAL) {
+            double latG = this.isControlledByLocalInstance() ? this.signedLatG : this.entityData.get(LAT_G);
+            double lonG = this.isControlledByLocalInstance() ? this.longG : this.entityData.get(LONG_G);
+            double gDegPerG = this.tiltDegPerG();
+            targetPitch += (float) (gDegPerG * lonG);
+            targetRoll += (float) (gDegPerG * latG * (this.motorcycleCenterOfGravity ? -1.0 : 1.0));
+        }
+        // LANDING: back on the ground the hull is pulled onto the fit FAST - a fixed LANDING_TICKS blend from
+        // the attitude it landed with, instead of the fit's own ~6 deg/tick follow (which needs 1.5 s for a
+        // hull that lands 150 degrees out after a flip). The correction that is skipped becomes a decaying
+        // recoil wobble (BOUNCE_*), so the recovery still reads as an impact. Only while upright: a hull lying
+        // on its side has to settle through the tumble logic instead.
+        boolean landing = this.justLanded && this.rollMode == ROLL_NORMAL;
+        if (landing) {
+            float skippedPitch = pitch0 - targetPitch;
+            float skippedRoll = roll0 - targetRoll;
+            this.landingFromPitch = pitch0;
+            this.landingFromRoll = roll0;
+            this.landingTicks = LANDING_TICKS;
+            if (Math.hypot(skippedPitch, skippedRoll) > BOUNCE_MIN) {
+                // A kerb hop corrects by a degree or two: recovering that is invisible and should not wobble.
+                this.startLandingBounce(skippedPitch, skippedRoll);
+            }
+        }
+        // Follow the target, rate-limited. The ANGLE IS NEVER CLAMPED - a target beyond the balance angle
+        // just keeps turning, which is exactly how a hung probe tips the hull over.
+        //
+        // A hull that is hanging part of itself over a DROP (a probe with nothing under it, or only ground far
+        // below) tips SLOWLY toward the void. Its target there is ROLL_DEEP_DROP blocks down, so at the full
+        // 6 deg/tick it dived about 24 degrees in the handful of ticks before it went airborne - and that dive
+        // then fed the takeoff kick and turned every canyon jump into a frontflip that landed on the roof. The
+        // slow rate is only for an UPRIGHT hull: a hull that is already over needs the full rate to tumble.
+        float maxStep = this.rollMode == ROLL_NORMAL && !this.allProbesSupported ? ROLL_HANG_STEP : ROLL_MAX_STEP;
+        float stepP = (float) Mth.clamp((targetPitch - pitch0) * TILT_RATE * DT, -(double) maxStep, maxStep);
+        float stepR = (float) Mth.clamp((targetRoll - roll0) * TILT_RATE * DT, -(double) maxStep, maxStep);
+        if (this.landingTicks > 0) {
+            // Fast landing recovery: smoothstep from the recorded landing attitude to THIS tick's fit target,
+            // so the blend still tracks a slope the hull rolls onto while it comes down.
+            float t = (LANDING_TICKS - this.landingTicks + 1) / (float) LANDING_TICKS; // 1/N .. 1
+            float e = t * t * (3.0f - 2.0f * t);
+            this.landingTicks--;
+            stepP = (this.landingFromPitch + (targetPitch - this.landingFromPitch) * e) - pitch0;
+            stepR = (this.landingFromRoll + (targetRoll - this.landingFromRoll) * e) - roll0;
+        }
+        // FRICTION TUMBLE: a hull that is over and still travelling rolls the way it is moving - the contact
+        // edge catches and the box topples in that direction, exactly like a barrel skidding on its side.
+        // Rolling without slipping is w = v / r (r = contact edge to centre of mass), decomposed on the body's
+        // forward/right axes: moving ahead pitches the nose DOWN, moving right rolls the RIGHT side down.
+        // It replaces the ground fit's follow while it is fast enough, so the two never fight; once the wreck
+        // is slow the fit takes over again and settles it flat.
+        if (this.rollMode == ROLL_OVER && this.speed >= ROLL_TUMBLE_MIN_SPEED) {
+            double vRad = Math.toRadians(this.velocityYaw);
+            double yawRad = Math.toRadians(this.getYRot());
+            double vX = -Math.sin(vRad);
+            double vZ = Math.cos(vRad);
+            // body forward = (-sin yaw, cos yaw), body right = (cos yaw, sin yaw)
+            double along = vX * -Math.sin(yawRad) + vZ * Math.cos(yawRad);
+            double side = vX * Math.cos(yawRad) + vZ * Math.sin(yawRad);
+            double halfZ = 0.0;
+            double halfX = 0.0;
+            for (int i = 0; i < 4; i++) {
+                Vec3 c = local[i];
+                halfX = Math.max(halfX, Math.abs(c.x));
+                halfZ = Math.max(halfZ, Math.abs(c.z));
+            }
+            double radius = Math.hypot(Math.abs(along) * halfZ + Math.abs(side) * halfX,
+                    Math.max(0.1, this.rollMassCenter.y));
+            double rate = Math.min(ROLL_TUMBLE_MAX_RATE,
+                    Math.toDegrees(this.speed / Math.max(0.2, radius)) * ROLL_TUMBLE_GAIN);
+            stepP = (float) (-along * rate * DT);
+            stepR = (float) (side * rate * DT);
+            // RIGHTING TORQUE - one per tumble axis. The MAGNITUDE comes from the hull's SPEED (`rightRate`)
+            // alone: it must NOT be scaled by the direction factors, or a hull lying on its side and sliding
+            // straight ahead (|side| ~ 0) gets no roll push at all - it just slides, with no tendency to come
+            // back up (2026-11-24, "侧着翻倒... 向前滑行... 没有回正的趋势"). Which axis is actually tilted is
+            // already answered per axis by `rightingStep` itself (nothing to push within 1 degree of level).
+            //
+            // IT IS AN EXPECTATION, NOT AN EXTRA PUSH (2026-11-24: "向前翻滚时由于回正力的作用会导致载具
+            // 向前翻滚非常快，将回正的力作为预期值，而不是直接加上去"). It used to be `step += righting`, and on a
+            // SOMERSAULT the tumble and the push turn the same way - so the hull rotated at the tumble rate
+            // PLUS the push, nearly double. Now the righting only states the rate the recovery is expected at:
+            // the step is the larger of the two when they agree (a wreck that is already rolling faster keeps
+            // its own speed) and the righting when they disagree (the recovery has the last word).
+            double rightRate = Math.min(ROLL_RIGHT_MAX_RATE, this.speed * ROLL_RIGHT_RATE_PER_MPS);
+            float expectPitch = (float) Math.min(ROLL_RIGHT_MAX_STEP_DEG, ROLL_RIGHTING_GAIN_PITCH * rightRate * DT);
+            int pitchTie = Math.abs(along) > ROLL_RIGHT_TIE_MIN_FACTOR ? (along > 0.0 ? -1 : 1) : 0;
+            stepP = expectedTumbleStep(stepP, this.rightingStep(pitch0, expectPitch, pitchTie));
+            // A SIDE ROLL is only gripped near bottom-down. `wrapDegrees` measures how far the hull still is
+            // from lying on its base quad, so the full push arrives once per revolution (just before it
+            // would come down onto its wheels) and the rest of the turn only gets the weak one.
+            double toBottom = Math.abs(Mth.wrapDegrees(roll0));
+            double rollGain = toBottom <= ROLL_RIGHTING_NEAR_DEG
+                    ? ROLL_RIGHTING_GAIN_ROLL_NEAR : ROLL_RIGHTING_GAIN_ROLL_FAR;
+            float expectRoll = (float) Math.min(ROLL_RIGHT_MAX_STEP_DEG, rollGain * rightRate * DT);
+            int rollTie = Math.abs(side) > ROLL_RIGHT_TIE_MIN_FACTOR ? (side > 0.0 ? 1 : -1) : 0;
+            stepR = expectedTumbleStep(stepR, this.rightingStep(roll0, expectRoll, rollTie));
+        }
+        // HANGING SIDE: extra press on top of whatever the fit / tumble decided, applied HERE because the
+        // friction-tumble branch REPLACES stepP/stepR (so adding it before that block made it a no-op for
+        // exactly the case it is for). The DIRECTION is taken from the fit's own target whenever it has one -
+        // that is the ground geometry's answer and cannot be sign-flipped - and from the side that hangs only
+        // when the fit is undecided. It only ever turns the ATTITUDE (never a position snap).
+        if (hangFront) {
+            float dir = Math.abs(targetPitch - pitch0) > 0.5f
+                    ? Math.signum(targetPitch - pitch0) : (frontHang ? -1.0f : 1.0f);
+            stepP += dir * ROLL_HANG_PUSH_DEG;
+        }
+        if (hangLeft) {
+            float dir = Math.abs(targetRoll - roll0) > 0.5f
+                    ? Math.signum(targetRoll - roll0) : (leftHang ? -1.0f : 1.0f);
+            stepR += dir * ROLL_HANG_PUSH_DEG;
+        }
+        this.visualPitch = pitch0 + stepP;
+        this.visualRoll = roll0 + stepR;
+        // The fit's rate is not meaningful while the landing recovery runs: feeding its (huge) step back in
+        // would turn the recovery into a takeoff tumble the moment the hull bounced off the ground again.
+        boolean recovering = landing || this.landingTicks > 0;
+        this.pitchRate = recovering ? 0.0f : stepP / (float) DT;
+        this.rollRate = recovering ? 0.0f : stepR / (float) DT;
+        if (this.rollMode != ROLL_NORMAL) {
+            // Keep the contact patch where it was, then sit the hull on the ground for the attitude it has
+            // JUST been given. The lift at the top of this method was measured at the PREVIOUS attitude, so
+            // without this second pass the hull digs further into the terrain on every tick of a tumble
+            // (6 degrees x 1.3 block radius = ~0.14 blocks per tick) and then pops back out - a hard,
+            // regular shudder for the whole roll.
+            this.pinHullCorner(local, world, world[low].y, yaw);
+            Vec3[] stepped = new Vec3[8];
+            double[] steppedGround = new double[8];
+            this.hullCorners(this.visualPitch, this.visualRoll, stepped, steppedGround);
+            this.restHullOnGround(stepped, steppedGround);
+        } else {
+            this.normaliseAttitude();
+        }
     }
+
+    // A hull that rolled a full revolution and landed back on its wheels carries ~360 degrees of roll in its
+    // state. Everything geometric is periodic in that angle (the model, the seats, the OBBs), but the CAMERA
+    // tilt is not: it scales the angle by 0.5 (first person) / 0.25 (third person), so 360 became 180 degrees
+    // of view roll - the "upside-down view after a full roll". The wheel-lift residual (visual - terrain) has
+    // the same problem. So once the hull is upright again, fold the angle back into (-180, 180].
+    //
+    // `prev` is folded too, and with the same modulus: the two always differ by one tick's step, so folding
+    // both keeps the render interpolation short instead of letting it sweep a whole revolution in one frame.
+    private void normaliseAttitude() {
+        if (Math.abs(this.visualPitch) > 180.0f || Math.abs(this.visualRoll) > 180.0f) {
+            this.visualPitch = Mth.wrapDegrees(this.visualPitch);
+            this.visualRoll = Mth.wrapDegrees(this.visualRoll);
+            this.prevVisualPitch = Mth.wrapDegrees(this.prevVisualPitch);
+            this.prevVisualRoll = Mth.wrapDegrees(this.prevVisualRoll);
+        }
+        // SECOND problem, and the one wrapping alone can never fix: (pitch 180, roll 180) is X(180)Z(180),
+        // which is a 180 degree rotation about the VERTICAL axis. The bottom face is still down, so the
+        // detection face says "recovered" and the state goes NORMAL - but the whole hull now faces BACKWARDS
+        // and the camera tilt is 180, so the view looks behind itself ("前后颠倒"). That pose is not an
+        // alternative spelling of (0,0), it is a real orientation, so the angles have to be folded by 180 into
+        // the forward-facing representative. The hull's TILT survives the fold (its up vector is unchanged);
+        // only the facing is corrected. Only while upright - with the hull on its side or roof the same angles
+        // mean something else entirely (they are an upside-down or side-lying pose, mode != NORMAL).
+        if (Math.abs(this.visualPitch) > 90.0f && Math.abs(this.visualRoll) > 90.0f) {
+            float shiftPitch = this.visualPitch > 0.0f ? -180.0f : 180.0f;
+            float shiftRoll = this.visualRoll > 0.0f ? -180.0f : 180.0f;
+            this.visualPitch += shiftPitch;
+            this.visualRoll += shiftRoll;
+            // `prev` shifts by the same amount so the one-frame correction reads as a 180 turn, not as a
+            // whole-revolution sweep. A landing blend that is still running started from the unfolded pose, so
+            // its origin has to move with it too.
+            this.prevVisualPitch += shiftPitch;
+            this.prevVisualRoll += shiftRoll;
+            this.landingFromPitch += shiftPitch;
+            this.landingFromRoll += shiftRoll;
+            // ... and turn the hull's HEADING with it. The fold above leaves the model's on-screen orientation
+            // EXACTLY as it was (Y(180 - yaw) . X(p-180)Z(r-180) == Y(-yaw), the same as the unfolded pose), so
+            // without this the nose stayed pointing backwards relative to the vehicle's own yaw and snapped round
+            // a moment later - "the nose gets turned to the opposite direction" on landing. Rotating the heading
+            // (and the momentum with it) makes the yaw agree with what the hull already shows, with no visible
+            // change at all.
+            this.turnHullAround();
+        }
+    }
+
+    // Turn the hull's heading and its momentum by 180 degrees WITHOUT changing anything on screen. The momentum
+    // vector is preserved: `velocityYaw` flips and `speed` reverses (a positive speed means "along velocityYaw"),
+    // so the vehicle keeps travelling the same way while its nose now agrees with its yaw.
+    private void turnHullAround() {
+        this.setYRot(Mth.wrapDegrees(this.getYRot() + 180.0f));
+        this.yRotO = Mth.wrapDegrees(this.yRotO + 180.0f);
+        this.velocityYaw = Mth.wrapDegrees(this.velocityYaw + 180.0f);
+        this.speed = -this.speed;
+        if (!Double.isNaN(this.followYaw)) {
+            this.followYaw = Mth.wrapDegrees((float) this.followYaw + 180.0f);
+        }
+    }
+
+    // Arm the landing recoil: remember the correction the snap skipped, scaled and capped, and restart the
+    // wobble. See the BOUNCE_* constants.
+    private void startLandingBounce(float skippedPitch, float skippedRoll) {
+        this.bounceAmpPitch = Mth.clamp(skippedPitch * BOUNCE_GAIN, -BOUNCE_MAX, BOUNCE_MAX);
+        this.bounceAmpRoll = Mth.clamp(skippedRoll * BOUNCE_GAIN, -BOUNCE_MAX, BOUNCE_MAX);
+        this.bounceTicks = BOUNCE_TICKS;
+    }
+
+    // One tick of the landing recoil: a damped sine that starts at 0, overshoots toward the attitude the hull
+    // came from, swings back the other way and settles. The offset is ADDED to the rendered attitude
+    // (getPitch/getRoll) rather than written into the fit's state, so it can never feed back into the fit.
+    private void stepLandingBounce() {
+        if (this.bounceTicks <= 0) {
+            this.bouncePitch = 0.0f;
+            this.bounceRoll = 0.0f;
+            return;
+        }
+        this.bounceTicks--;
+        float t = (BOUNCE_TICKS - this.bounceTicks) / (float) BOUNCE_TICKS; // 0 -> 1
+        float shape = (float) (Math.sin(2.0 * Math.PI * t) * (1.0 - t));
+        this.bouncePitch = this.bounceAmpPitch * shape;
+        this.bounceRoll = this.bounceAmpRoll * shape;
+    }
+
+
+    // One axis of the RIGHTING TORQUE: how far (deg, signed) it turns the hull this tick. `angle` is the
+    // hull's angle on that axis, `push` the torque's magnitude in deg/tick.
+    //
+    // The error is taken MODULO 360: a tumble can leave a whole revolution in the state (370 = 10), and the
+    // nearest upright representative is then a full turn away - unwinding the short way is what the eye
+    // expects, while subtracting the raw angle would push the wreck further round instead.
+    //
+    // It never overshoots the angle it is aiming at (hence the clamp), so a hull that is nearly back on its
+    // wheels is not flung past level by the last tick of the push.
+    //
+    // `pastQuarterSign` is the direction the hull is ALREADY rotating (the friction tumble's own sign). It is
+    // only used once the hull is past a quarter turn (|remaining| > 90), where "the shortest way back" stops
+    // being meaningful: from there, pushing back and pushing over are the same distance, and the push used to
+    // pick a side from `wrapDegrees`, which FLIPS at exactly 180 - with the stronger speed-driven push that
+    // became a stable parking spot (a hull stuck perfectly upside down). Continuing the roll instead makes a
+    // hull past the balance point finish the revolution and come down onto its wheels, which is what a roll
+    // over a wreck should look like anyway.
+    private float rightingStep(float angle, float push, int pastQuarterSign) {
+        float err = -Mth.wrapDegrees(angle);
+        float mag = Math.abs(err);
+        if (mag < ROLL_RIGHTING_DONE) {
+            return 0.0f;
+        }
+        float step = Math.min(mag, push);
+        if (mag >= 90.0f && pastQuarterSign != 0) {
+            return pastQuarterSign * step;
+        }
+        return (err > 0.0f ? 1.0f : -1.0f) * step;
+    }
+
+    // The righting is an EXPECTED RATE, not an extra push (see the tumble branch): this tick rotates by
+    // `tumbleStep`. If the recovery expects MORE (|expectation| > |tumble|) and the two agree on the
+    // direction, the expectation is taken - so a slow wreck is helped up to it. If they agree and the tumble
+    // is already faster, the tumble keeps its speed - that is what stops a forward somersault from being
+    // rotated at "tumble + push". If they DISAGREE (the tumble is carrying the hull further over while the
+    // righting wants it back), the righting wins: it is the recovery.
+    private static float expectedTumbleStep(float tumbleStep, float expectedStep) {
+        if (expectedStep == 0.0f) {
+            return tumbleStep;
+        }
+        if (tumbleStep == 0.0f || Math.signum(tumbleStep) != Math.signum(expectedStep)) {
+            return expectedStep;
+        }
+        return Math.abs(tumbleStep) >= Math.abs(expectedStep) ? tumbleStep : expectedStep;
+    }
+
+    // Leaving the ground: turn the takeoff ATTITUDE into a tumble rate. See the TAKEOFF_SPIN_* constants.
+    // Deliberately NOT the fit's own rate: just before a wheel leaves the ground the fit can be chasing a
+    // fresh step (a kerb, a ramp lip), so its rate says more about the terrain than about the launch.
+    private void applyTakeoffSpin() {
+        float pitch = this.visualPitch;
+        float roll = this.visualRoll;
+        double tilt = Math.hypot(pitch, roll);
+        if (tilt < TAKEOFF_SPIN_MIN_TILT) {
+            this.pitchRate = 0.0f;
+            this.rollRate = 0.0f;
+            return;
+        }
+        float angle = this.detectionFaceTilt(pitch, roll);
+        double rate = Mth.clamp(angle * TAKEOFF_SPIN_GAIN, 0.0, TAKEOFF_SPIN_MAX);
+        double scale = rate / tilt; // the tumble continues the way the hull was already leaning
+        this.pitchRate = (float) (pitch * scale);
+        this.rollRate = (float) (roll * scale);
+    }
+
+    // Angle (degrees) between the world vertical and the outward normal of the DETECTION FACE at the given
+    // attitude: 0 = that face points straight down (hull level). The detection face is whichever face is most
+    // downward, so past the ~45 degree balance angle it swaps to a side face and this angle folds back down -
+    // that is the metric asked for, not the hull's total tilt from the horizontal.
+    private float detectionFaceTilt(float pitch, float roll) {
+        Vec3[] world = new Vec3[8];
+        this.hullCornersAt(pitch, roll, world);
+        Vec3 centre = Vec3.ZERO;
+        for (Vec3 w : world) {
+            centre = centre.add(w);
+        }
+        centre = centre.scale(0.125);
+        int face = this.rollDetectionFace(world, centre, pitch, roll);
+        Vec3 normal = rollFaceNormal(world, face, centre);
+        // World-down is (0,-1,0) and the outward normal points down-ish, so its y is -cos(angle).
+        return (float) Math.toDegrees(Math.acos(Mth.clamp(-normal.y, -1.0, 1.0)));
+    }
+
+    // The eight corners in world space at the given attitude, WITHOUT ground sampling (used by the takeoff
+    // metric, which only needs the prism's orientation).
+    private void hullCornersAt(float pitch, float roll, Vec3[] world) {
+        float yaw = this.getYRot();
+        Vec3[] local = this.rollCornersLocal();
+        for (int i = 0; i < 8; i++) {
+            world[i] = this.bodyToWorld(local[i], yaw, pitch, roll);
+        }
+    }
+
+    // Sum of squared height errors of the four active corners against their wanted heights - the cost the
+    // fit above minimises.
+    private double fitCost(Vec3[] local, int[] active, double[] want, float yaw, float pitch, float roll) {
+        double cost = 0.0;
+        for (int k = 0; k < 4; k++) {
+            double d = want[k] - this.bodyToWorld(local[active[k]], yaw, pitch, roll).y;
+            cost += d * d;
+        }
+        return cost;
+    }
+
+    // This tick's eight corner positions (world) plus the ground under each (NaN = nothing within reach).
+    // Returns the index of the LOWEST corner (the one the hull stands on, which the roll pins).
+    private int hullCorners(float pitch, float roll, Vec3[] world, double[] ground) {
+        float yaw = this.getYRot();
+        Vec3[] local = this.rollCornersLocal();
+        int low = 0;
+        double lowY = Double.MAX_VALUE;
+        for (int i = 0; i < 8; i++) {
+            world[i] = this.bodyToWorld(local[i], yaw, pitch, roll);
+            ground[i] = this.groundHeightUnder(world[i]);
+            if (world[i].y < lowY) {
+                lowY = world[i].y;
+                low = i;
+            }
+        }
+        return low;
+    }
+
+    // The hull is a box lying on the ground, so after it turns it is translated until the contact patch is
+    // back where it was. That is the "displacement caused by the roll": the hull travels as it goes over
+    // instead of pivoting through the terrain, exactly like a barrel rolling on its edge.
+    //
+    // It pins the CENTROID of every corner that is on the ground (within ROLL_PIN_BAND of the lowest), not
+    // the single lowest one: a roll is symmetric front/back, so two corners are equally low and float
+    // rounding picks between them every tick - which moved the hull by a few centimetres back and forth,
+    // i.e. a visible twitch for the whole of a tumble.
+    private void pinHullCorner(Vec3[] local, Vec3[] before, double lowY, float yaw) {
+        if (!this.hullAuthoritative()) {
+            return; // a remote copy follows the server's position; it must not move itself
+        }
+        double bx = 0.0;
+        double bz = 0.0;
+        double ax = 0.0;
+        double az = 0.0;
+        int n = 0;
+        for (int i = 0; i < 8; i++) {
+            if (before[i].y > lowY + ROLL_PIN_BAND) {
+                continue;
+            }
+            Vec3 after = this.bodyToWorld(local[i], yaw, this.visualPitch, this.visualRoll);
+            bx += before[i].x;
+            bz += before[i].z;
+            ax += after.x;
+            az += after.z;
+            n++;
+        }
+        if (n == 0) {
+            return;
+        }
+        double dx = (bx - ax) / n;
+        double dz = (bz - az) / n;
+        if (dx * dx + dz * dz < 1.0e-8) {
+            return;
+        }
+        this.move(MoverType.SELF, new Vec3(dx, 0.0, dz));
+    }
+
+    // Sit the hull on the terrain: translate it up (or, by a little, down) until its deepest corner rests
+    // on its ground. On its side/roof the prism reaches BELOW the entity origin, so the entity (and the
+    // vanilla box that goes with it) has to be lifted for the hull to lie on the ground at all; a hull that
+    // is clearly in mid-air is left to gravity instead of being snapped down. The given corner table is
+    // shifted with it, so the caller keeps working in the corrected frame.
+    private void restHullOnGround(Vec3[] world, double[] ground) {
+        if (!this.hullAuthoritative() || this.rollMode == ROLL_NORMAL) {
+            return;
+        }
+        double worst = Double.NaN;
+        for (int i = 0; i < 8; i++) {
+            if (Double.isNaN(ground[i])) {
+                continue;
+            }
+            double dy = ground[i] - world[i].y;
+            if (Double.isNaN(worst) || dy > worst) {
+                worst = dy;
+            }
+        }
+        // "The hull has ground under it" - true even when nothing has to be corrected. runPhysicsAndMove
+        // reads it to switch gravity OFF: with gravity on, every tick dropped the hull 2.5 cm and the rest
+        // pushed it back, i.e. a 20 Hz vertical tremble of a hull that is lying perfectly still.
+        this.hullGrounded = !Double.isNaN(worst) && worst >= -ROLL_REST_EPS;
+        if (!this.hullGrounded || Math.abs(worst) < ROLL_REST_DEADBAND) {
+            return; // airborne (gravity owns the vertical), or already resting to within a millimetre
+        }
+        this.setPos(this.getX(), this.getY() + worst, this.getZ());
+        this.fallSpeed = 0.0;
+        for (int i = 0; i < 8; i++) {
+            world[i] = world[i].add(0.0, worst, 0.0);
+        }
+    }
+
+    // Enter/leave the rolled-over state from this tick's detection face, with a HYSTERESIS so the balance
+    // angle itself cannot make the state chatter.
+    private void updateRollMode(int face) {
+        this.rollFace = face;
+        boolean over = face != FACE_BOTTOM;
+        if (this.rollMode == ROLL_NORMAL) {
+            this.rollFaceTicks = over ? this.rollFaceTicks + 1 : 0;
+            if (this.rollFaceTicks >= ROLL_MODE_HYST) {
+                this.rollMode = ROLL_OVER;
+                        this.rollFaceTicks = 0;
+                this.flashHullState();
+            }
+        } else if (this.rollMode == ROLL_OVER) {
+            // Recovering needs BOTH "the base quad is the detection face" AND "it is not still tumbling"
+            // (2026-11-24). The face alone was tried and it re-introduced the same misbehaviour from the
+            // other side: the bottom-down window is WIDE (roll up to 69.6 deg, pitch up to 77.8 on the m12),
+            // so a wreck rolling down a hillside is bottom-down for most of every revolution - recovering on
+            // the face alone cut the tumble a few ticks into the roll, i.e. "翻到一半停在半山腰并且抖动".
+            //
+            // With the pairing below it cannot oscillate any more:
+            //   - on a SLOPE, a hull whose face is not the base quad rolls (low rolling friction + the
+            //     downhill pull) and keeps `speed` up, so the recovery is refused - it rolls to the bottom;
+            //   - the moment it lands ON ITS WHEELS the rolled branch switches to the scrape friction, which
+            //     takes it under ROLL_TUMBLE_MIN_SPEED within ~0.3 s, and the recovery fires - no drive cut
+            //     for seconds, no flicker.
+            boolean stillRolling = this.speed >= ROLL_TUMBLE_MIN_SPEED;
+            this.rollFaceTicks = (over || stillRolling) ? 0 : this.rollFaceTicks + 1;
+            if (this.rollFaceTicks >= ROLL_MODE_HYST) {
+                this.rollMode = ROLL_NORMAL;
+                        this.rollFaceTicks = 0;
+                // Back on its wheels: establish GROUND CONTACT and re-select the GEAR in the same tick. A hull
+                // that was rolled was being PLACED on the terrain (restHullOnGround -> setPos), which never
+                // touches vanilla's `onGround` flag, so a 5 cm downward probe re-establishes it. The gearbox
+                // was frozen the whole time the hull was over (see resyncDrivetrain) - putting it in the gear
+                // for the CURRENT speed is what removes the "no power for a second after it came right".
+                this.move(MoverType.SELF, new Vec3(0.0, -0.05, 0.0));
+                this.resyncDrivetrain();
+                this.flashHullState();
+            }
+        }
+    }
+
+    // The winch-back animation: smoothstep from the attitude it went over at to level, over
+    // ROLL_RIGHT_TICKS (1.5 s).
+    //
+    // It deliberately does NOT pin the contact edge the way a tumble does. A tumble rolls a box over its
+    // edge, so it has to travel; a winch pulls the hull upright WHERE IT LIES, so pinning would slide the
+    // vehicle sideways by up to a block while it comes up. The hull therefore turns about the entity
+    // origin and only the VERTICAL settle is applied, so it drops onto its wheels instead of sinking.
+    private void stepRighting() {
+        this.rollRightTicks++;
+        float t = Mth.clamp(this.rollRightTicks / (float) ROLL_RIGHT_TICKS, 0.0f, 1.0f);
+        float e = t * t * (3.0f - 2.0f * t);
+        this.visualPitch = Mth.lerp(e, this.rollRightPitch0, 0.0f);
+        this.visualRoll = Mth.lerp(e, this.rollRightRoll0, 0.0f);
+        this.pitchRate = 0.0f;
+        this.rollRate = 0.0f;
+        Vec3[] corners = new Vec3[8];
+        double[] ground = new double[8];
+        this.hullCorners(this.visualPitch, this.visualRoll, corners, ground);
+        this.restHullOnGround(corners, ground);
+        if (this.rollRightTicks < ROLL_RIGHT_TICKS) {
+            return;
+        }
+        this.rollMode = ROLL_NORMAL;
+        this.rollFaceTicks = 0;
+        this.visualPitch = 0.0f;
+        this.visualRoll = 0.0f;
+        // The box was frozen while the hull was over, and the winch stops the vehicle dead: re-select the gear
+        // for the current (zero) speed so the drive is there the moment the animation ends.
+        this.resyncDrivetrain();
+        this.flashHullState();
+    }
+
+    // Server: keep the synced copy of the hull state fresh for remote viewers (the eject on a slow rollover was
+    // removed on request - the crew stays in the wreck until it is righted or destroyed).
+    private void updateRollTimers() {
+        if (this.level().isClientSide || this.rollMode == ROLL_NORMAL) {
+            return;
+        }
+        // Re-publish often while the hull is actually moving: a remote copy reads the attitude from this
+        // tag, so a 5-tick interval makes a tumbling hull step 5 times a second (a visible stutter) even
+        // though it is a smooth roll on the server.
+        boolean moving = Math.abs(this.pitchRate) + Math.abs(this.rollRate) > 20.0f;
+        if (moving ? (this.tickCount % 2 == 0) : (this.tickCount % 5 == 0)) {
+            this.publishRollState();
+        }
+    }
+
+    // Client: tell the server what the hull looks like (see VehicleHullStatePayload). Two reasons to send:
+    //   - the hull is NOT upright: that is the only time the fit is chaotic enough for the two sides to end up
+    //     with different poses (an upright hull is one deterministic fit either way);
+    //   - control just ENDED (dismount): the server has to keep the pose the player was looking at, whatever
+    //     it is, or the hull jumps the moment this copy stops owning it.
+    private void syncHullToServer(boolean controlled, boolean wasControlled) {
+        if (!this.level().isClientSide || !this.hasPhysics()) {
+            return;
+        }
+        boolean over = controlled && this.rollMode != ROLL_NORMAL;
+        boolean handover = wasControlled && !controlled;
+        if (!over && !handover) {
+            return;
+        }
+        PacketDistributor.sendToServer(new VehicleHullStatePayload(
+                this.getId(), this.visualPitch, this.visualRoll, this.rollMode));
+    }
+
+    // Server: adopt the pose the driving client is drawing. Only that vehicle's own controlling passenger may
+    // speak for it, and never during a winch - righting is a server action and its pose is not negotiable.
+    // The pose itself is trusted exactly like the client's position already is (it predicts the whole vehicle
+    // while it drives); this only makes the two copies agree, it grants nothing new.
+    public void acceptDriverHullState(Player sender, float pitch, float roll, int mode) {
+        if (this.level().isClientSide || this.rollMode == ROLL_RIGHTING) {
+            return;
+        }
+        if (sender == null || this.getControllingPassenger() != sender) {
+            return;
+        }
+        if (!Float.isFinite(pitch) || !Float.isFinite(roll)) {
+            return;
+        }
+        this.visualPitch = pitch;
+        this.visualRoll = roll;
+        this.pitchRate = 0.0f;
+        this.rollRate = 0.0f;
+        // A few ticks of slack: the client sends every tick while over, and a dropped packet must not let this
+        // side's own fit grab the hull back for a tick (which would be exactly the jump this fixes).
+        this.hullMirrorTicks = 3;
+        int wire = mode == ROLL_OVER ? ROLL_OVER : ROLL_NORMAL;
+        if (wire != this.rollMode) {
+            this.rollMode = wire;
+            this.rollFaceTicks = 0;
+            this.flashHullState();
+        } else if (Math.abs(pitch - this.publishedPitch) > ROLL_PUBLISH_STEP
+                || Math.abs(roll - this.publishedRoll) > ROLL_PUBLISH_STEP) {
+            // Keep the synced tag within ROLL_PUBLISH_STEP of the pose the driver sees: a watching copy snaps
+            // when the tag is more than ROLL_ADOPT_SNAP away, and a rolled hull turns fast enough to get there
+            // well inside updateRollTimers' 5-tick idle cadence.
+            this.flashHullState();
+        }
+    }
+
+    // Publish a state CHANGE immediately (the periodic publish in updateRollTimers covers the rest).
+    private void flashHullState() {
+        this.publishRollState();
+    }
+
+    // Start the ROLL_RIGHT_TICKS winch-back (right-click on a rolled-over hull). Server-authoritative.
+    // The hull stops dead first: the winch is a "right it where it lies" action, so neither the residual
+    // momentum nor the contact-edge pin below may slide the vehicle while it comes up.
+    private void startRighting() {
+        this.rollMode = ROLL_RIGHTING;
+        this.rollRightTicks = 0;
+        this.rollRightPitch0 = this.visualPitch;
+        this.rollRightRoll0 = this.visualRoll;
+        this.rollFaceTicks = 0;
+        this.speed = 0.0;
+        this.flashHullState();
+    }
+
+    // Whether the hull is on its side or roof (drivers are locked out, the view is levelled, the crew gets
+    // thrown out after a while). Public so the client HUD/camera code can ask without duplicating the test.
+    public boolean isRolledOver() {
+        return this.rollMode != ROLL_NORMAL;
+    }
+
+    // "The detection face is not the bottom face" - the definition of a rolled-over hull, evaluated AT THIS
+    // MOMENT instead of read off the state machine. Three reasons the state cannot be used for a decision
+    // that happens on an arbitrary tick (a right-click):
+    //   - entering ROLL_OVER needs ROLL_MODE_HYST (3) consecutive ticks on another face, so a hull that has
+    //     just gone past the balance angle still reads NORMAL for those ticks;
+    //   - the state is not touched at all while the hull is airborne (updateVisualTilt returns before
+    //     updateRollMode), so a flipped hull in flight reads whatever it was when it left the ground;
+    //   - a remote copy takes the state from the synced tag, i.e. one round trip behind.
+    // The geometry has no such lag: the same eight corners + centre of mass the raycasts use, this tick's
+    // attitude. Cost is one 8-corner transform, and it only runs on a right-click / a boarding attempt.
+    public boolean hullFlipped() {
+        if (this.rollMode != ROLL_NORMAL) {
+            return true;
+        }
+        Vec3[] world = new Vec3[8];
+        this.hullCornersAt(this.visualPitch, this.visualRoll, world);
+        Vec3 centre = Vec3.ZERO;
+        for (Vec3 w : world) {
+            centre = centre.add(w);
+        }
+        return this.rollDetectionFace(world, centre.scale(0.125), this.visualPitch, this.visualRoll) != FACE_BOTTOM;
+    }
+
+    // Hull attitude interpolated for rendering (degrees). Positive pitch = nose up, positive roll = lean right,
+    // i.e. the exact values the hull model itself rotates by (see VehicleWheelRenderer). Public so the crew's
+    // PlayerAnimator tilt layer can reproduce that rotation on the rider.
+    public float visualPitchAt(float partialTick) {
+        return Mth.lerp(partialTick, this.prevVisualPitch, this.visualPitch);
+    }
+
+    public float visualRollAt(float partialTick) {
+        return Mth.lerp(partialTick, this.prevVisualRoll, this.visualRoll);
+    }
+
 
     // Terrain height (block top) straight below a point, raycast down from just above the vehicle.
     private double groundHeightAt(double wx, double wz) {
         Vec3 from = new Vec3(wx, this.getY() + 2.0, wz);
         Vec3 to = new Vec3(wx, this.getY() - TILT_RAY_RANGE, wz);
         BlockHitResult hit = this.level().clip(new ClipContext(from, to, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, this));
-        if (hit.getType() == HitResult.Type.BLOCK) {
+        this.lastGroundRayHit = hit.getType() == HitResult.Type.BLOCK;
+        if (this.lastGroundRayHit) {
             return hit.getLocation().y;
         }
         return this.getY() - TILT_RAY_RANGE; // no ground within range: tilt toward max
@@ -6487,14 +8527,18 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         ResolvedVehicle v = this.resolveVehicle();
         boolean hasDefs = v != null && !v.obbs().isEmpty();
         // The tilt drives the rendered body and the rider cameras too, so every client physics vehicle
-        // keeps updating it (obb or not); the server only needs the raycasts when there are obbs to
-        // orient. A bare placeholder (no physics) skips them entirely.
-        // A remote client has no physics to feed, so its four downward raycasts run at 10 Hz; the local
-        // driver (prediction) and the server keep the full 20 Hz.
+        // keeps updating it (obb or not). The SERVER always runs it as well now: the rollover state (and
+        // the hull being pinned to the ground while it lies on its side) is decided by those raycasts, not
+        // by the presence of obbs. A bare placeholder (no physics) skips them entirely.
+        // A remote client has no physics to feed, so its raycasts run at 10 Hz; the local driver
+        // (prediction) and the server keep the full 20 Hz. A rolled-over hull is exempt: its state machine
+        // and the righting animation advance per CALL, so at 10 Hz a remote viewer would watch the winch
+        // take twice as long as it does on the server. So is an AIRBORNE hull: the takeoff tumble integrates
+        // the angular velocity per call, and half the calls would mean half the rotation.
         boolean remoteClient = this.level().isClientSide && !this.isControlledByLocalInstance();
         boolean updateTilt = this.level().isClientSide
-                ? (!remoteClient || this.tickCount % 2 == 0)
-                : hasDefs;
+                ? (!remoteClient || this.tickCount % 2 == 0 || this.rollMode != ROLL_NORMAL || this.airborne)
+                : true;
         if (this.hasPhysics() && updateTilt) {
             this.updateVisualTilt();
         }
@@ -6504,9 +8548,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
         // Vehicle-vs-vehicle contact: resolve it FIRST, then build the boxes at the corrected pose (two
         // vehicles would otherwise drive straight through each other - they have no vanilla entity collision).
-        this.worldObbs = List.copyOf(this.buildObbs(this.getYRot(), this.visualPitch, this.visualRoll));
+        // getPitch/getRoll (not the raw fields) so the landing recoil is carried by the boxes too.
+        this.worldObbs = List.copyOf(this.buildObbs(this.getYRot(), this.getPitch(1.0f), this.getRoll(1.0f)));
         if (this.collideWithVehicles()) {
-            this.worldObbs = List.copyOf(this.buildObbs(this.getYRot(), this.visualPitch, this.visualRoll));
+            this.worldObbs = List.copyOf(this.buildObbs(this.getYRot(), this.getPitch(1.0f), this.getRoll(1.0f)));
         }
         this.collideEntitiesWithObbs();
     }
@@ -7009,6 +9054,25 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return this.isControlledByLocalInstance() ? this.displayRpm : this.entityData.get(RPM);
     }
 
+    // --- HUD readings interpolated by the frame's partial tick ---------------------------------------
+    // The gauge needles are drawn EVERY FRAME while every reading below is integrated once per TICK (20 Hz),
+    // so reading them raw made the needles hold still for 2-3 frames and then jump - the "指针帧数有点低"
+    // report. Each pair is snapped at the top of tick(), so lerping between last tick's reading and this
+    // tick's reading is a straight line through the real samples (no extra easing: the values are already
+    // eased at the source - see Powertrain.displayEase and airborneRpm).
+    public double displayRpmAt(float partialTick) {
+        return Mth.lerp(partialTick, this.prevDisplayRpm, this.getDisplayRpm());
+    }
+
+    public double displayBoostAt(float partialTick) {
+        return Mth.lerp(partialTick, this.prevBoost, this.getDisplayBoost());
+    }
+
+    // Road speed in km/h, interpolated the same way (the needle's legacy, no-drivetrain mapping reads it).
+    public double displaySpeedKmhAt(float partialTick) {
+        return Mth.lerp(partialTick, this.prevHudSpeed, this.getDisplaySpeed()) * 3.6;
+    }
+
     // Throttle pedal 0..1 for the engine SOUND system's on-throttle / coasting blend. The local driver (or the
     // server) uses the live value, remote viewers the synced one - the same pattern as getDisplayRpm, so an
     // observer hears the pedal the driver is actually using.
@@ -7045,6 +9109,43 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // system's rev scale (see EngineSoundManager.revFraction).
     public double getRedlineRpm() {
         return this.powertrain != null ? this.powertrain.redline() : 0.0;
+    }
+
+    // Engine speed at which the automatic box upshifts - the engine's POWER PEAK, not an authored constant
+    // (see Powertrain.shiftUpRpm). 0 without a drivetrain. The HUD's red/white warning blink is measured
+    // down from here.
+    //
+    // NOTE this stays non-zero in TOP gear (the blink must survive there). The HUD's `+` shift mark is the
+    // thing that has to disappear in top gear, because there is nothing above to shift to - see
+    // getGearCount() and HaloOmniMotiveClient.shiftMark.
+    public double getShiftUpRpm() {
+        return this.powertrain != null ? this.powertrain.shiftUpRpm() : 0.0;
+    }
+
+    // Number of forward gears (0 without a drivetrain). The HUD compares the displayed gear against this so
+    // the `+` shift mark is suppressed in top gear.
+    public int getGearCount() {
+        return this.powertrain != null ? this.powertrain.gearCount() : 0;
+    }
+
+    // Engine speed at which the box WOULD drop one gear, expressed through the ratio of the gear it is in
+    // NOW: `gearFor` downshifts when the road speed falls under the lower gear's upshift speed, and that
+    // same road speed read through the current gear's longer ratio is
+    //
+    //     downshiftRpm = shiftUpRpm * ratio(gear) / ratio(gear - 1)
+    //
+    // which is well below `shiftUpRpm` (the step between two gears, not the redline). 0 in first gear (there
+    // is nothing below) and without a drivetrain. The HUD's '-' shift mark is drawn just above this speed.
+    public double getShiftDownRpm() {
+        if (this.powertrain == null || this.gear <= 1) {
+            return 0.0;
+        }
+        double here = this.powertrain.gearbox().totalRatio(this.gear);
+        double below = this.powertrain.gearbox().totalRatio(this.gear - 1);
+        if (!(here > 0.0) || !(below > 0.0) || !(this.powertrain.shiftUpRpm() > 0.0)) {
+            return 0.0;
+        }
+        return this.powertrain.shiftUpRpm() * here / below;
     }
 
     // Idle (rpm): the floor the gearing is clamped to, and the BOTTOM of the rev scale the pack's engine
@@ -7534,12 +9635,62 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return this.powertrain.gearbox().totalRatio(g);
     }
 
+    // The rendered attitude: the fit's own pitch/roll plus the landing recoil offset (see BOUNCE_*). Riders,
+    // the camera rig and the OBBs all read these, so a landing wobble is felt and seen everywhere.
     public float getPitch(float partialTick) {
-        return Mth.lerp(partialTick, this.prevVisualPitch, this.visualPitch);
+        return Mth.lerp(partialTick, this.prevVisualPitch, this.visualPitch)
+                + Mth.lerp(partialTick, this.prevBouncePitch, this.bouncePitch);
     }
 
     public float getRoll(float partialTick) {
-        return Mth.lerp(partialTick, this.prevVisualRoll, this.visualRoll);
+        return Mth.lerp(partialTick, this.prevVisualRoll, this.visualRoll)
+                + Mth.lerp(partialTick, this.prevBounceRoll, this.bounceRoll);
+    }
+
+    // The CAMERA rig's tilt - what the view is rolled/pitched by. It is the body tilt while the hull is
+    // upright, and LEVEL once the hull is on its side or roof: a rolled-over vehicle cuts the controls AND
+    // stops dragging the horizon round with it (the camera POSITION still rides with the body, see
+    // tiltRigLocal - only the view's tilt is dropped).
+    //
+    // WRAPPED into (-180, 180]: unlike the model rotation, the camera tilt is NOT periodic - it scales the
+    // angle by a fraction, so a hull that rolled a full revolution (360) would otherwise hand the view 180
+    // degrees of roll and sit upside down after "recovering".
+    //
+    // SMOOTHED (2026-11-24): the cancellation used to be a hard branch on `rollMode`, so the moment the state
+    // machine flipped the horizon snapped level and snapped back on recovery. It is now scaled by an eased
+    // blend (`cameraRolledBlend`), so the tilt fades out as the hull goes over and fades back in as it comes
+    // up. Both the first-person and the third-person view read these two methods, so one blend covers both.
+    public float getCameraPitch(float partialTick) {
+        return Mth.wrapDegrees(this.getPitch(partialTick)) * (1.0f - this.cameraRolledBlend(partialTick));
+    }
+
+    public float getCameraRoll(float partialTick) {
+        return Mth.wrapDegrees(this.getRoll(partialTick)) * (1.0f - this.cameraRolledBlend(partialTick));
+    }
+
+    // 0 = the hull is standing on its base quad with ground under it (normal tilt), 1 = it is not: either the
+    // detection face is no longer the base quad (rolled over) OR the hull is AIRBORNE - both get the same
+    // treatment (tilt cancelled, third-person boom moved to the vehicle origin and made
+    // CAMERA_ROLLED_EXTRA_DISTANCE longer). Eased over CAMERA_ROLL_BLEND_SECONDS so every change is a
+    // transition instead of a snap, which also means a one-tick hop barely moves the blend at all.
+    public float cameraRolledBlend(float partialTick) {
+        return Mth.lerp(partialTick, this.prevCameraRolledBlend, this.cameraRolledBlend);
+    }
+
+    // One tick of the blend. Called from updateVisualTilt (every tick, both sides - it is only ever READ by
+    // the renderer, so the server keeping it up to date costs nothing and keeps the two sides identical).
+    //
+    // `airborne` is the HULL's flag from the tilt pass (no ground under any corner), not `onGround()`: a hull
+    // climbing kerbs / crossing a pit loses vanilla ground contact for a tick at a time and must not flick the
+    // view around - and the ease would swallow those anyway.
+    private void stepCameraRolledBlend() {
+        this.prevCameraRolledBlend = this.cameraRolledBlend;
+        float target = this.rollMode != ROLL_NORMAL || this.airborne ? 1.0f : 0.0f;
+        float k = (float) (1.0 - Math.exp(-DT / CAMERA_ROLL_BLEND_SECONDS));
+        this.cameraRolledBlend += (target - this.cameraRolledBlend) * k;
+        if (Math.abs(target - this.cameraRolledBlend) < 1.0e-3f) {
+            this.cameraRolledBlend = target;
+        }
     }
 
     // --- Turret aim/fire render accessors (server-synced per station, interpolated) ---

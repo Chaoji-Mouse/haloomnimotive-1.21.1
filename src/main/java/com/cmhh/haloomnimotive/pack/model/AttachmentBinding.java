@@ -29,6 +29,10 @@ public record AttachmentBinding(
         List<String> appearanceHide,
         // Key of the parent part in ResolvedVehicle.equippedParts, or null for a chassis-level part.
         @Nullable String parentKey,
+        // The merged `animation info` for this binding (slot -> mount -> weapon, child wins per field -
+        // see AnimationInfo). Never null: a binding that authored nothing keeps AnimationInfo.EMPTY,
+        // i.e. the historical hardcoded clip names and both aim axes granted.
+        AnimationInfo animationInfo,
         // Wheel slots: blocks each wheel bone may travel up/down for terrain adaptation (0 = rigid).
         double terrainAdaptation,
         // CHILD parts only: vehicle-local offset from the parent part's mount point (its own binding
