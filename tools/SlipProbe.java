@@ -9,7 +9,7 @@ import java.util.List;
 // Verifies the UNIFIED slip model: one ceiling, two sources of demand.
 //
 //   demand  = launch thrust (clutch-slip peak torque in 1st) + gravity's pull along the slope
-//   ceiling = mu * g * cos(theta)            (mu = the tire's `maximum lateral g`, scale 1.0)
+//   ceiling = mu * g * cos(theta)            (mu = the tire's `lateral friction`, scale 1.0)
 //   demand > ceiling  =>  the tires spin, and pass only ceiling * 0.75
 //
 // Sections:

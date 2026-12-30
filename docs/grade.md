@@ -5,6 +5,8 @@
 > 相关：[new-physics.md](new-physics.md)（物理总览）、[powertrain.md](powertrain.md)（动力的来源）、[m12-animation.md](m12-animation.md)（车体俯仰/侧倾与渲染）、[devlog.md](devlog.md)（历次改动与实测记录）。
 >
 > **实现状态**：已落地并可用。`GradePhysics` 是**纯数学**（无 Minecraft 依赖，可独立编译测试，见 `tools/GradeProbe.java` / `GradeRunProbe.java` / `GradeDocProbe.java`）。**未在游戏内逐坡试驾验证**。
+>
+> **更新（2026-12-27）**：接地物理已改为逐接地点摩擦，现行口径见 [new-physics.md](new-physics.md) §14。本文 §5–§6 的抓地上限/`applyTractionLimit` 公式及“纵向上限 = `maximum lateral g`”是**旧设计口径**，只供理解 `GradePhysics` 纯数学与设计台近似。现行：**轮式轮胎用摩擦椭圆**（横向半轴=`lateral friction`、纵向半轴=`longitudinal friction`，现有数据横向约大23–25%；归一化半径超1同比例缩），**履带保留独立纵/横上限**。设计台爬坡/换挡的抓地腿现已取 `longitudinal friction`（纵向半轴）。§0–§4 的重力沿坡 `g·tanθ` 与法向载荷仍成立。
 
 ---
 

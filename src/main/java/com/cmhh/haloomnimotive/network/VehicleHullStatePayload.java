@@ -26,7 +26,9 @@ import net.neoforged.neoforge.network.handling.IPayloadContext;
 //
 // Only the vehicle's own controlling passenger is allowed to speak for it (see acceptDriverHullState), and the
 // righting winch stays server-authoritative - the pose of a hull being winched is not up for debate.
-public record VehicleHullStatePayload(int entityId, float pitch, float roll, int mode) implements CustomPacketPayload {
+public record VehicleHullStatePayload(int entityId, float pitch, float roll, float pitchRate, float rollRate,
+                                      float speed, float velocityYaw, int mode)
+        implements CustomPacketPayload {
 
     public static final Type<VehicleHullStatePayload> TYPE =
             new Type<>(ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "vehicle_hull_state"));
@@ -36,10 +38,18 @@ public record VehicleHullStatePayload(int entityId, float pitch, float roll, int
                 buf.writeVarInt(payload.entityId());
                 buf.writeFloat(payload.pitch());
                 buf.writeFloat(payload.roll());
+                buf.writeFloat(payload.pitchRate());
+                buf.writeFloat(payload.rollRate());
+                buf.writeFloat(payload.speed());
+                buf.writeFloat(payload.velocityYaw());
                 buf.writeByte(payload.mode());
             },
             buf -> new VehicleHullStatePayload(
                     buf.readVarInt(),
+                    buf.readFloat(),
+                    buf.readFloat(),
+                    buf.readFloat(),
+                    buf.readFloat(),
                     buf.readFloat(),
                     buf.readFloat(),
                     buf.readByte()));
@@ -55,7 +65,8 @@ public record VehicleHullStatePayload(int entityId, float pitch, float roll, int
                 return;
             }
             if (player.level().getEntity(payload.entityId()) instanceof VehicleWheelEntity vehicle) {
-                vehicle.acceptDriverHullState(player, payload.pitch(), payload.roll(), payload.mode());
+                vehicle.acceptDriverHullState(player, payload.pitch(), payload.roll(),
+                        payload.pitchRate(), payload.rollRate(), payload.speed(), payload.velocityYaw(), payload.mode());
             }
         });
     }

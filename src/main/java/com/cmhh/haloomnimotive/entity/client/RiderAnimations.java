@@ -270,11 +270,13 @@ public final class RiderAnimations {
             track.yawOffset = Double.NaN;
         }
 
-        // 3. Driving: the steering clips scrub with A / D, otherwise idle.
+        // 3. Driving: the steering clips scrub with A / D (keyboard) or with the look direction (Halo-style
+        // "steer with view" - the hull is turning toward the view), otherwise idle.
         boolean driver = vehicle.getControllingPassenger() == player;
         if (driver && def.hasSteering()) {
-            boolean leftHeld = player.xxa > 0.05f;
-            boolean rightHeld = player.xxa < -0.05f;
+            float steerDir = vehicle.riderSteerDirection(player);
+            boolean leftHeld = steerDir > 0.0f;
+            boolean rightHeld = steerDir < 0.0f;
             if (leftHeld) {
                 track.steerDir = 1;
             } else if (rightHeld) {

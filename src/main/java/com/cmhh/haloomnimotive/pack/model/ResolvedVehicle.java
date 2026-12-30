@@ -7,7 +7,7 @@ import javax.annotation.Nullable;
 
 // The fully-resolved vehicle for a vehicle_wheel instance: the chassis (base) + the equipped
 // attachments (with their per-chassis render bindings) + the aggregated final attributes. The
-// physics attributes (maxLateralG/overcomingHeights from the wheel, accelerationPhases/fuel/
+// physics attributes (longitudinalFriction/lateralFriction/overcomingHeights from the wheel, accelerationPhases/fuel/
 // maxFuelConsumption from the engine, turnRadiusMultiplier + high-speed lock from the suspension,
 // electronicStability from electronic devices, tankSize/maxSpeed) are what the entity physics reads.
 public record ResolvedVehicle(
@@ -18,7 +18,12 @@ public record ResolvedVehicle(
         double health,
         double reliability,
         double tankSize,
-        double maxLateralG,
+        // Friction coefficients of the fitted tyre/track (from the attachment parts' `longitudinal friction`
+        // / `lateral friction`). WHEELED tyres: friction ellipse semi-axes
+        // (lateralFriction lateral, longitudinalFriction longitudinal, data lateral slightly larger).
+        // TRACKS: both are independent caps. Read by VehicleWheelEntity.updateFrictionPhysics (docs/new-physics.md §14).
+        double longitudinalFriction,
+        double lateralFriction,
         double overcomingHeights,
         // Tyre rolling radius in metres, from the equipped wheel part (0 = none declared, the drivetrain
         // then falls back to Powertrain.DEFAULT_WHEEL_RADIUS). Feeds the gearing: a bigger tyre is a
@@ -36,6 +41,9 @@ public record ResolvedVehicle(
         double lockTriggerRatio,
         double lockMaxRatio,
         List<StabilityNode> electronicStability,
+        // True when ANY equipped part sets "steer with view": the driver's steering follows the look direction
+        // instead of A/D (Halo-style). See PartAppearance.steerWithView.
+        boolean steerWithView,
         double maxSpeed,
         boolean hasPhysics,
         // The assembled drivetrain (engine curve x gearbox x turbo x chassis efficiency), or null when

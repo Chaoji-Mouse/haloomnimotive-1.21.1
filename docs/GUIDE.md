@@ -4,6 +4,8 @@
 >
 > 建议边读边对照仓库实际文件路径。所有 `src/...`、`docs/...` 路径均为相对仓库根目录。
 
+> **更新（2026-12-27）**：接地运动已改为刚体 + 逐接地点摩擦（[new-physics.md](new-physics.md) §14）。本文中如仍有“`maximum lateral g` 是抓地/甩尾阈值”“纵向附着上限 = maximum lateral g”“applyTractionLimit”等旧速度状态机口径，均以 §14 为准。现行：**轮式轮胎用摩擦椭圆**（横向半轴=`lateral friction`、纵向半轴=`longitudinal friction`；现有数据横向约大23–25%；归一化半径>1同比例缩；手刹锁死也沿滑移方向取椭圆）；**履带保留独立纵/横上限**（纵>横，供差速原地转）。4WS 前轮满舵=`atan((wheelbase/turning radius)/1.3)`、后轮反向=`atan(0.3×tan前轮)`（m12 前24.0°/后7.6°，保持数据 `turning radius` 8m）。
+
 ---
 
 ## 1. 这是什么项目
@@ -110,7 +112,7 @@
 1. **设计台**：手持蓝图右键 `design_desk`（没蓝图会提示“需要蓝图”）。GUI 里选底盘 → 逐个配件标签选配件 → 点“生成设计”把 `{vehicle, parts}` 写进蓝图。
 2. **车床**：手持**已写蓝图**右键 `lathe`（车床只认已写蓝图）。页签列出底盘 / 各配件 / 车钥匙的配方；材料统计玩家背包 + 车床相邻存储方块。全部满足后出现“确认载具”页，点击 → 服务端扣材料（含钥匙配方 1 红石中继器 + 1 铁锭）并**直接给玩家一把绑定该设计的车钥匙**（不再需要空白钥匙）→ 关闭 GUI。
 3. **召唤**：手持已绑钥匙右键地面 → 生成一辆按 `{vehicle, parts}` 配置的 `vehicle_wheel`（钥匙清空）。
-4. **驾驶**：右键上车（首位是司机）；W 加速/S 刹车倒车/A/D 转向；**按住空格手刹**（切断动力、引擎怠速、后轮抱死强制打滑）；**按住 Shift 定速辅助**（不碰 W/S 时把油门踩到"刚好维持当前车速"的位置并停住；速度数字两侧显示 `-`）；第三人称看车、第一人称 advanced 视野；X 换座；长按 J 3 秒下车。
+4. **驾驶**：右键上车（首位是司机）；W 加速/S 刹车倒车/A/D 转向；**按住空格手刹**（切断动力、引擎怠速、**全部轮胎抱死成滑动摩擦**——直线滑停、拉手刹时 A/D 不再能控制方向、坡道保持更强）；**按住 Shift 定速辅助**（不碰 W/S 时把油门踩到"刚好维持当前车速"的位置并停住；速度数字两侧显示 `-`）；**侧翻（探测面为前/右/后/左四个侧面之一）时引擎运行并按住 W 油门会自动回正**（车顶倒扣不触发，仍需右键 winch）；第三人称看车、第一人称 advanced 视野；X 换座；长按 J 3 秒下车。
 5. **收车**：用空白钥匙右键车 → 记下车+parts 并消失（钥匙变已绑）。
 
 ---
@@ -167,7 +169,8 @@
   "texture": "...", "animation": "...",
   "mass": 30, "health": 0, "reliability": 0,
   // --- 按配件类型出现的物理字段（一个配件通常只带其中一组）---
-  "maximum lateral g": 0.8,     // 轮胎：甩尾进入阈值
+  "lateral friction": 1.0,       // 轮胎：摩擦椭圆横向半轴（通常略大于纵向；旧 maximum lateral g 已删除）
+  "longitudinal friction": 0.8,  // 轮胎：纵向半轴（默认 0.8×横向）
   "overcoming heights": 2,      // 轮胎：maxUpStep 爬坡高度
   "wheel radius": 0.35,         // 轮胎：滚动半径（米）→ 参与齿比，换轮胎会改变极速
   "engine": { "idle rpm":800, "redline":7000, "torque":[...] },   // 引擎：转速→扭矩(N·m) 曲线
@@ -176,7 +179,7 @@
   "gearbox": { "gears":[...], "final drive":6.19, "reverse ratio":-4.8, "shift time":4 }, // 变速箱
   "turbo": { "boost":0.45, "spin up ratio":0.42, "full boost ratio":0.75, "lag":0.4, "dump lag":0.12, "coast":1.6, "shift drop":0.45 }, // 强制进气（起压/满压是红线比例；lag = 建压、dump lag = 松油门/断扭泄压；lag 0 = 无迟滞，即机械增压）
   "turning radius multiplier": 1.0, "high-speed steering lock": {...}, // 悬挂
-  "electronic stability": [...],  // 电子设备：甩尾稳定性曲线
+  "electronic stability": [...],  // 电子设备：甩尾稳定性曲线；装有它时 TC 会在打滑时轻微削发动机输出（最多15%）
   "weapon": [...], "view": {...}, "muzzle": {...}, "crosshair": "...", // 炮塔
   "tank size": ..., "bones": [...], "mirrorBones": [...], "recipe": [...]
 }
@@ -209,7 +212,7 @@
 - 载客上限 = 可用座位数（没被 incompatible 排除且满足 prerequisites）。
 - 骑手与座位**按身份绑定**（服务端 `SEATS` 映射：座位序号 → 乘客 UUID，同步给客户端），**不是按列表顺序**——司机下车后乘客不自动接管。
 - **X** 换到下一个空闲座位（司机座空闲时乘客可换入=接管驾驶）。
-- **按住空格** = 手刹：切断动力、引擎回怠速、后轮抱死并强制进入打滑（详见 [new-physics.md](new-physics.md) §9）。
+- **按住空格** = 手刹：切断动力、引擎回怠速、**四轮全部抱死**为滑动摩擦（不再是后轮单独抱死）；拉手刹时不能靠转向控制方向（详见 [new-physics.md](new-physics.md) §9）。
 - 长按 **J** 3 秒下车（Shift 下车对全员屏蔽）。
 - 座位能限制视线（`yaw min/max`），能定义 advanced 第一/第三人称相机。
 
@@ -355,8 +358,8 @@
 改 `m12.json`/配件 JSON 的数值，无需改 Java：
 
 - **动力/极速**：引擎 `engine` 扭矩曲线（`idle rpm`/`redline`/`torque`）、变速箱 `gearbox`（`gears`/`final drive`/`reverse ratio`/`shift time`）、涡轮 `turbo`（`boost`/起压/满压/`lag`/`dump lag`/`coast`/`shift drop`）、轮胎 `wheel radius`。**换挡转速不用填**（由引擎功率峰值自动推导）。详见 [powertrain.md](powertrain.md)。
-- **抓地/爬坡**：轮胎 `maximum lateral g`（抓地上限 + 滚阻）、`overcoming heights`（台阶）；坡度极限还受 `engine efficiency`、齿比与质量（动力上限）影响。
-- **起步打滑**：不再有单独的旋钮——**轮胎 `maximum lateral g` 就是上限**（系数 1.0），而起步推力取**扭矩峰值**。所以"动力太大"是数据自己算出来的：峰值扭矩 × 1 挡 ÷ (半径 × 质量) 超过 `maximum lateral g × 9.81` 就会起步空转。想让它不空转就换抓地更高的胎，或降低 `engine efficiency`（[grade.md](grade.md) §6.2 有全部出货组合的表）。
+- **抓地/爬坡**：轮胎 `lateral friction` / `longitudinal friction`（轮式摩擦椭圆两半轴，通常横向略大；μ×N）、`overcoming heights`（台阶）；坡度极限还受 `engine efficiency`、齿比与质量（动力上限）影响。旧 `maximum lateral g` 已删除。
+- **起步打滑**：不再有单独的旋钮——**轮式纵向摩擦上限 = `longitudinal friction × N`**，而起步推力取**扭矩峰值**。所以"动力太大"是数据自己算出来的：峰值扭矩 × 1 挡 ÷ (半径 × 质量) 超过 `longitudinal friction × 9.81`（近似）就会起步空转。想让它不空转就换抓地更高的胎，或降低 `engine efficiency`（[grade.md](grade.md) §6.2 有旧公式的全部出货组合表）。
 - **定速辅助（Shift）**：**没有可调常量**了——它只在接管那一 tick 解一次"维持当前车速的踏板"，之后冻结（公式见 [new-physics.md](new-physics.md) §12.2）。想要更"顶"或更"轻"，改的是 `NATURAL_DECEL`（拖阻）或轮胎/引擎数据。
 - **转向**：底盘 `turning radius`、悬挂 `turning radius multiplier`、`high-speed steering lock`。
 - **传动效率**：底盘 `engine efficiency`（只影响加速，不封顶极速）。

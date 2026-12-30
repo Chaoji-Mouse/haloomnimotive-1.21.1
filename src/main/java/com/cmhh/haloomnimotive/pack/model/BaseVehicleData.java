@@ -127,7 +127,13 @@ public record BaseVehicleData(
         // as `mass center`). The drawing is moved by `center - R*center`, so this point stays put while
         // everything else swings around it; the eight vertices are then dropped onto the terrain and the
         // lowest one sets how far the hull is lifted. `[0, 1, 0]` = the box centre.
-        Vec3 rollCenter) {
+        Vec3 rollCenter,
+        // `drive torque bias` (wheeled AWD, 0..1, default 0.5): longitudinal centre of the drive torque,
+        // 0 = frontmost driven wheel, 1 = rearmost, 0.5 = balanced. Each driven wheel's share is the
+        // normalized linear weight w_i = 1 - |t_i - bias| where t_i = (frontZ - pz)/(frontZ - rearZ).
+        // Two axles: front gets 1-bias, rear gets bias. Read by VehicleWheelEntity.updateFrictionPhysics
+        // (docs/new-physics.md §14). Ignored by tracks (they distribute left/right).
+        double driveTorqueBias) {
 
     // The fallback scale, matching the m12-tuned VehicleWheelEntity.MODEL_SCALE (5 blocks / 68 units).
     public static final double DEFAULT_MODEL_SCALE = 5.0 / 68.0;
@@ -136,6 +142,7 @@ public record BaseVehicleData(
     // block keeps exactly this, so old packs are unaffected.
     public static final double DEFAULT_ROLL_ANGLE_PER_G = 6.0;
     public static final double DEFAULT_SPRING_FORCE_RATE = 1.0;
+    public static final double DEFAULT_DRIVE_TORQUE_BIAS = 0.5;
 
     // The rollover box a chassis gets when it writes no `roll` geometry: the m12's own hull - a 2-block
     // tall prism on the default locator quad. Its balance angles follow from the quad and the centre of

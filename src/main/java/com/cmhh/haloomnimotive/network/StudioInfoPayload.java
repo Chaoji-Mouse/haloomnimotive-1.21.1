@@ -15,13 +15,11 @@ import net.neoforged.neoforge.network.handling.IPayloadContext;
 import java.util.ArrayList;
 import java.util.List;
 
-// Server -> client: the rows the studio console's "载具详细" page draws. Sent when the GUI opens and again on
-// every refresh request, so the screen itself holds no world knowledge (it must not: the client has no
-// resolved vehicle for a vehicle it is not tracking).
-//
-// Each row is a label plus the tooltip lines shown when the cursor is over it. A tooltip line of the form
-// "icon:<texture>" carries the row's part icon (stripped out of the visible text by the screen).
-public record StudioInfoPayload(BlockPos pos, List<Row> rows, List<Station> stations) implements CustomPacketPayload {
+// Server -> client: the rows the studio console's "载具详细" page draws, the station list, and the
+// editable studio size (width/depth) for the last "编辑工作室" page. Sent when the GUI opens and again on
+// every refresh request, so the screen itself holds no world knowledge.
+public record StudioInfoPayload(BlockPos pos, List<Row> rows, List<Station> stations,
+                                int width, int depth, String notice) implements CustomPacketPayload {
 
     public static final CustomPacketPayload.Type<StudioInfoPayload> TYPE =
             new CustomPacketPayload.Type<>(ResourceLocation.fromNamespaceAndPath(HaloOmniMotive.MODID, "studio_info"));
@@ -34,7 +32,6 @@ public record StudioInfoPayload(BlockPos pos, List<Row> rows, List<Station> stat
     }
 
     // One linked gas station: its kind ("diesel"/"gasoline"/"energy"/""), the stored amount and the capacity.
-    // The console turns these into the numbered "加油站N" pages.
     public record Station(String kind, int amount, int capacity) {
         public static final StreamCodec<RegistryFriendlyByteBuf, Station> STREAM_CODEC = StreamCodec.composite(
                 ByteBufCodecs.STRING_UTF8, Station::kind,
@@ -47,6 +44,9 @@ public record StudioInfoPayload(BlockPos pos, List<Row> rows, List<Station> stat
             BlockPos.STREAM_CODEC, StudioInfoPayload::pos,
             Row.STREAM_CODEC.apply(ByteBufCodecs.list()), StudioInfoPayload::rows,
             Station.STREAM_CODEC.apply(ByteBufCodecs.list()), StudioInfoPayload::stations,
+            ByteBufCodecs.VAR_INT, StudioInfoPayload::width,
+            ByteBufCodecs.VAR_INT, StudioInfoPayload::depth,
+            ByteBufCodecs.STRING_UTF8, StudioInfoPayload::notice,
             StudioInfoPayload::new);
 
     @Override
@@ -64,7 +64,8 @@ public record StudioInfoPayload(BlockPos pos, List<Row> rows, List<Station> stat
         for (StudioCmdBlockEntity.StationInfo info : entity.stationInfos()) {
             stations.add(new Station(info.kind(), info.amount(), info.capacity()));
         }
-        return new StudioInfoPayload(pos, List.copyOf(rows), List.copyOf(stations));
+        return new StudioInfoPayload(pos, List.copyOf(rows), List.copyOf(stations),
+                entity.width(), entity.depth(), entity.editNotice());
     }
 
     public void handle(IPayloadContext context) {

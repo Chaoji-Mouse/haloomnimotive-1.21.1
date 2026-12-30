@@ -5,7 +5,7 @@
 //
 // The model is the one in VehicleWheelEntity:
 //
-//   friction   = slope >= ROLL_SLOPE_STOP_DEG ? ROLL_ROLL_FRICTION : ROLL_SLIDE_FRICTION   (m/s^2)
+//   friction   = ROLL_OTHER_FACE_MU(0.2) * g * cos(slope)   (non-wheel faces, m/s^2)
 //   speed     -= friction * dt
 //   speed     += g * sin(slope) * ROLL_ROLL_ACCEL_FACTOR * dt                              (downhill only)
 //   tumble w   = min(ROLL_TUMBLE_MAX_RATE, deg(speed / r) * ROLL_TUMBLE_GAIN)              (drives the rotation)
@@ -18,16 +18,18 @@ public class RollSlopeProbe {
     static final double DT = 0.05;
 
     // VehicleWheelEntity constants
-    static final double ROLL_SLIDE_FRICTION = 6.0;
-    static final double ROLL_ROLL_FRICTION = 0.5;
+    static final double ROLL_SLIDE_FRICTION = 6.0; // base face / wheels: quick recovery stop (not this probe's faces)
+    static final double ROLL_OTHER_FACE_MU = 0.2;
     static final double ROLL_ROLL_ACCEL_FACTOR = 0.6;
     static final double ROLL_SLOPE_STOP_DEG = 6.0;
     static final double ROLL_SLIDE_STOP_SPEED = 0.25;
     static final double ROLL_TUMBLE_MAX_RATE = 60.0;
     static final double ROLL_TUMBLE_GAIN = 0.5;
-    static final double ROLL_TUMBLE_MIN_SPEED = 1.0;
+    static final double ROLL_TUMBLE_MIN_SPEED = 1.0; // blend reference only (continuous law, not a cutoff)
+    static final double ROLL_TUMBLE_ROLLING_RESISTANCE = 1.2; // m/s^2 extra while side-rolling (strength 1)
 
     // m12 side roll: the contact edge sits at this radius from the centre of mass.
+    // 2026-12-28: side roll is the SHORT edge (halfX 1.345 < halfZ 2.315), so the aspect strength is 1.0 here.
     static final double RADIUS = 1.43;
 
     record Run(double distance, double seconds, double endSpeed, double totalRollDeg, boolean stillMoving) {
@@ -41,16 +43,19 @@ public class RollSlopeProbe {
         double t = 0.0;
         boolean moving = true;
         while (t < seconds) {
-            double friction = slopeDeg >= ROLL_SLOPE_STOP_DEG ? ROLL_ROLL_FRICTION : ROLL_SLIDE_FRICTION;
+            double friction = ROLL_OTHER_FACE_MU * G * Math.cos(Math.toRadians(slopeDeg));
             speed = Math.max(0.0, speed - friction * DT);
+            if (speed > 0.0) {
+                speed = Math.max(0.0, speed - ROLL_TUMBLE_ROLLING_RESISTANCE * DT);
+            }
             if (slopeDeg >= ROLL_SLOPE_STOP_DEG) {
                 speed += G * Math.sin(Math.toRadians(slopeDeg)) * ROLL_ROLL_ACCEL_FACTOR * DT;
             } else if (speed < ROLL_SLIDE_STOP_SPEED) {
                 speed = 0.0;
             }
-            double rate = speed >= ROLL_TUMBLE_MIN_SPEED
-                    ? Math.min(ROLL_TUMBLE_MAX_RATE, Math.toDegrees(speed / RADIUS) * ROLL_TUMBLE_GAIN)
-                    : 0.0;
+            // 2026-12-28 unified law: the rolling drive is continuous through speed=1 (blend reference
+            // only), and an actually rolling short edge gets the extra rolling resistance.
+            double rate = Math.min(ROLL_TUMBLE_MAX_RATE, Math.toDegrees(speed / RADIUS) * ROLL_TUMBLE_GAIN);
             roll += rate * DT;
             s += speed * DT;
             t += DT;
@@ -67,8 +72,9 @@ public class RollSlopeProbe {
     }
 
     public static void main(String[] args) {
-        System.out.printf("friction: scrape %.1f m/s2 (flat) / rolling %.1f m/s2 (slope >= %.0f deg)%n",
-                ROLL_SLIDE_FRICTION, ROLL_ROLL_FRICTION, ROLL_SLOPE_STOP_DEG);
+        System.out.printf("other-face friction: mu=%.2f -> %.3f m/s2 on flat (%.3f * cos(slope))%n",
+                ROLL_OTHER_FACE_MU, ROLL_OTHER_FACE_MU * G, ROLL_OTHER_FACE_MU * G);
+        System.out.printf("wheel/base face recovery friction: %.1f m/s2%n", ROLL_SLIDE_FRICTION);
         System.out.printf("gravity along slope: g*sin(slope)*%.1f%n%n", ROLL_ROLL_ACCEL_FACTOR);
 
         System.out.println("=== 1. starts at rest on the hill, 40 blocks of slope, 20 s budget ===");
@@ -97,8 +103,8 @@ public class RollSlopeProbe {
 
         System.out.println();
         System.out.println("NOTE: 0-4 deg is deliberately 'no pull' (ROLL_SLOPE_STOP_DEG): a wreck must still park on");
-        System.out.println("flat ground. Above it gravity (g*sin*0.6) beats the rolling resistance (0.5 m/s2), so");
-        System.out.println("anything from ~5 deg up keeps going.");
+        System.out.println("flat ground. Above it gravity (g*sin*0.6) adds acceleration while the slide friction");
+        System.out.println("(mu=0.2 -> 0.2*g*cos) plus the 1.2 m/s^2 rolling resistance decelerates; net acceleration is positive above ~29.6 deg.");
     }
 
     static String fmt(double v) {

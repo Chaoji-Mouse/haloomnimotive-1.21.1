@@ -7,7 +7,8 @@
   "mass": 30,
   "health": 0,
   "reliability": 0,
-  "maximum lateral g":0.8,
+  "longitudinal friction": 0.8,
+  "lateral friction": 1,
   "overcoming heights":2,
   "wheel radius": 0.35,
   "armor":{

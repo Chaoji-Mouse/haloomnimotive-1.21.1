@@ -16,7 +16,7 @@ import net.minecraft.resources.ResourceLocation;
 // The part model renders on the chassis's base bones (see AttachmentDef / AttachmentBinding); `tag`
 // links it to the chassis attachment catalog. mass/health/reliability/tankSize contribute to the
 // vehicle's final values (base + sum of equipped attachments). The remaining fields carry that
-// part's PHYSICS attributes: wheels (maxLateralG / overcomingHeights / wheelRadius), engines
+        // part's PHYSICS attributes: wheels (longitudinalFriction / lateralFriction / overcomingHeights / wheelRadius), engines
 // (accelerationPhases / fuel / maxFuelConsumption), suspension (turnRadiusMultiplier / high-speed
 // steering lock) and electronic devices (electronicStability - the drift slide-angle -> with-turn
 // steering sensitivity curve).
@@ -75,7 +75,13 @@ public record PartAppearance(
         // A NON-engine part's `sound` block (one-shot folders + gain) - e.g. a WHEEL's tire audio, the
         // natural home for skid / brake / blowout noise. Null when the part authors none. See PartSoundSpec.
         @Nullable PartSoundSpec partSound,
-        double maxLateralG,
+        // Friction coefficients (docs/new-physics.md §14). WHEELED tyres: friction ELLIPSE with
+        // `lateralFriction` (lateral semi-axis, typically slightly larger) and `longitudinalFriction`
+        // (longitudinal semi-axis, default 0.8*lateral); cap = mu*N per axis. TRACKS: both are independent caps (longitudinal > lateral, so the
+        // left/right drive differential can pivot in place). 0 = not authored -> PackManager defaults
+        // lateral = 1.0, longitudinal = 0.8*lateral (tyres) / 1.6*lateral (tracks).
+        double longitudinalFriction,
+        double lateralFriction,
         double overcomingHeights,
         double wheelRadius,
         List<AccelPhase> accelerationPhases,
@@ -93,6 +99,11 @@ public record PartAppearance(
         @Nullable Double lockMaxRatio,
         double tankSize,
         List<StabilityNode> electronicStability,
+        // "steer with view": true makes this equipped part switch the DRIVER's steering from WASD (A/D yaw)
+        // to the driver's LOOK direction (Halo-style: the hull turns toward where the camera points; A/D are
+        // ignored, W = throttle, S = brake/reverse with the nose still facing the view). Only electronic
+        // devices author it. Absent/false = the classic keyboard steering. See docs/new-physics.md §13.
+        boolean steerWithView,
         List<String> recipe,
         List<WeaponDef> weapons,
         @Nullable TurretView view,

@@ -36,6 +36,7 @@ public record StudioRefreshPayload(BlockPos pos) implements CustomPacketPayload 
             if (player.level().getBlockEntity(this.pos) instanceof StudioCmdBlockEntity cmd
                     && player.distanceToSqr(net.minecraft.world.phys.Vec3.atCenterOf(this.pos)) <= 64.0) {
                 PacketDistributor.sendToPlayer(player, StudioInfoPayload.of(this.pos, cmd));
+                PacketDistributor.sendToPlayer(player, StudioTuneInfoPayload.of(this.pos, cmd));
             }
         });
     }

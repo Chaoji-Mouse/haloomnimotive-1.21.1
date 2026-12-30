@@ -34,14 +34,15 @@ import javax.annotation.Nullable;
 // The studio's fuel/charge point: a THREE-block-tall column that holds EITHER one liquid fuel (diesel or
 // gasoline, 16 buckets) OR electricity (1600 FE) - never two of them, and never two different fuels.
 //
-//   - FACING is where the nozzle side looks; the BACK (the opposite face) is what attaches to a `studio_base`,
-//     the same rule the studio console follows (see findFloorSeed).
+//   - FACING is where the nozzle side looks. The column can be placed anywhere inside a studio footprint
+//     (the working area + the console's edge row); the studio console detects it by position, with no
+//     orientation/back-side requirement and no studio_base floor.
 //   - The three segments are tied together: placing one places all three, breaking any removes all three, and
 //     only the bottom segment carries the block entity (the storage + capabilities).
 //   - Contents are NOT kept when the block is broken.
 //
-// The storage itself lives in GasStationBlockEntity; the studio console lists every station linked to its floor
-// as its own "加油站N" page.
+// The storage itself lives in GasStationBlockEntity; the studio console lists every station inside its
+// footprint as its own "加油站N" page.
 public class GasStationBlock extends BaseEntityBlock {
     public static final DirectionProperty FACING = HorizontalDirectionalBlock.FACING;
     // 0 = bottom (holds the block entity), 1 = middle, 2 = top.
@@ -149,14 +150,6 @@ public class GasStationBlock extends BaseEntityBlock {
         return belowState.is(this) && belowState.getValue(PART) == part - 1;
     }
 
-    // The floor this station belongs to: the block against its BACK face, the only face that connects (same
-    // rule as the studio console).
-    @Nullable
-    public static BlockPos findFloorSeed(net.minecraft.world.level.BlockGetter level, BlockPos pos, Direction facing) {
-        BlockPos back = pos.relative(facing.getOpposite());
-        return level.getBlockState(back).getBlock() instanceof StudioBaseBlock ? back : null;
-    }
-
     @Override
     protected InteractionResult useWithoutItem(BlockState state, Level level, BlockPos pos, Player player,
             BlockHitResult hit) {
@@ -236,7 +229,7 @@ public class GasStationBlock extends BaseEntityBlock {
     }
 
     // Server ticker on the BOTTOM segment (the one that owns the block entity): the station refuels vehicles
-    // parked on the studio floor it is bolted to even while nobody has any GUI open (see
+    // parked in the studio whose footprint contains it even while nobody has any GUI open (see
     // GasStationBlockEntity.serverTick).
     @Nullable
     @Override

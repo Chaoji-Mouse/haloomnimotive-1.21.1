@@ -19,7 +19,7 @@ public class ShiftClimbProbe {
     static final double DT = 0.05;
     static final double G = 9.81;
     static final double MASS = 66700.0;      // m808 + track_std + diesel V12 + trans_heavy
-    static final double GRIP = 1.0;          // track_std maximum lateral g
+    static final double GRIP = 1.0;          // track_std lateral friction
     static final double LONG_GRIP = 1.3;     // VehicleWheelEntity.TRACK_LONGITUDINAL_GRIP_SCALE
     static final double SLIP_FRACTION = 0.75;
     static final double REF_MASS = 3000.0;

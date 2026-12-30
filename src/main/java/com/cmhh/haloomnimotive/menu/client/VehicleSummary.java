@@ -117,13 +117,15 @@ public final class VehicleSummary {
 
         // 爬坡极限: "爬坡极限 39°" - the steepest grade the vehicle can ACTUALLY climb. It is the lower
         // of two ceilings (see GradePhysics.maxClimbGradeDeg):
-        //   - what the fitted tire/track can hold: tan(theta) = mu (its `maximum lateral g`);
+        //   - what the fitted tire/track can hold: tan(theta) = mu. A straight climb is limited by the
+        //     tyre's longitudinal semi-axis (`longitudinal friction`) of the wheeled friction ellipse
+        //     (lateral is slightly larger); tracks use their independent longitudinal cap too.
         //   - what the engine can push: the best 1st-gear wheel thrust (peak torque, gearing, mass and
         //     the chassis `engine efficiency`) against the slope's gravity component.
         // So a weak or low-efficiency drivetrain lowers the number even on a high-grip tire, and a
         // strong one is simply grip-limited. ("机密" until a tire and an engine are both selected.)
         boolean hasGrip = resolved != null && resolved.equippedParts().values().stream()
-                .anyMatch(app -> app.maxLateralG() > 0);
+                .anyMatch(app -> app.lateralFriction() > 0 || app.longitudinalFriction() > 0);
         if (resolved == null || !hasGrip || enginePart == null) {
             lines.add(Component.translatable("haloomnimotive.design.grade").copy().append(" ")
                     .append(Component.translatable("haloomnimotive.design.speed_secret")));
@@ -138,7 +140,8 @@ public final class VehicleSummary {
             } else {
                 driveAccel = 0.0;
             }
-            double maxGrade = GradePhysics.maxClimbGradeDeg(resolved.maxLateralG(), driveAccel, resolved.mass());
+            double tractionMu = resolved.longitudinalFriction();
+            double maxGrade = GradePhysics.maxClimbGradeDeg(tractionMu, driveAccel, resolved.mass());
             lines.add(Component.translatable("haloomnimotive.design.grade").copy().append(" ")
                     .append(Component.literal((int) Math.round(maxGrade) + "°")));
         }

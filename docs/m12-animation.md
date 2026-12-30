@@ -70,6 +70,7 @@ M12 车身模型（`m12.geo.json`）**不再包含轮胎方块**——`wheel` �
 ### 3.2 客户端每 tick（`updateVisualState`，所有客户端实例）
 
 - **轮子自转**：`wheelAngle += speed·DT / WHEEL_RADIUS`（模 2π 防精度损失）。速度来源：本地控制用预测 `this.speed`，远程用同步 `SPEED`。
+- **抱死轮停转**（2026-12-29）：`handbrake` 或脚刹抱死（无电子设备底盘的 `brakeLockActive`）时 `wheelAngle` 冻结——抱死的轮子在地上滑，不再滚动（顺带修正了此前手刹滑移时轮子照转）。本地驾驶端读数：远程观众没有该状态，轮子照转；胎烟由服务端生成，与 `wheelSpin` 同限制。
 - **地形倾斜**：`updateVisualTilt()` — 4 条向下射线取地形高 → 前/后均值差算 pitch、左/右均值差算 roll → 指数平滑。
   **只往上抬**：探测点地面高于车体 → 抬起那一端；低于车体 → 按车体自身高度算（不会往坑里折下去）；
   只有该探测点**下方没有方块**（悬崖/洞）时那一端才向下掉，且**不限角度**。
@@ -93,6 +94,8 @@ poseStack.mulPose(Axis.ZP.rotationDegrees(roll));    // 符号进游戏核对
 ```
 
 ## 4. 车身姿态（地形跟随 + 翻滚）
+
+> **2026-12-27 姿态惯性系统**：本节第 4 项的 `TILT_RATE` 直接跟随、空中按角度产生 `TAKEOFF_SPIN_*`、落地 `LANDING_TICKS`+`BOUNCE_*` 已被替换/删除。当前姿态是 角位移+角速度 的临界阻尼角弹簧（ωn=8, ζ=1；360°/s 帽），地形+G 是目标，NORMAL 有探针需上抬时当 tick 瞬时对齐目标（不等弹簧），向下仍弹簧；空中只保角速度；落地若为NORMAL且fallSpeed≥1.0 m/s，接下来1.8s内地面弹簧改用ζ=.35欠阻尼（悬挂惯性晃动，期间暂缓瞬时上抬，之后回ζ1）；探测点悬空时（ground=NaN 或角点比自身地面高> TILT_SUPPORT_DROP=0.45 的低地面）且本tick无任何地形抬高目标时，该点按竖直 g=10 匀加速下落（雅可比力臂下限0.02 → α≤500°/s²，方向=下降梯度，不经过弹簧）；**地形适配只向上抬、不向下吸**：所有非 NaN 探针目标不得低于当前角点（`want=max(want,w.y)`）；并且只有原版碰撞箱 `onGround()` 时才能上抬（悬空时 `want=当前角点高度`，零残差）；NaN 与 gap>0.45 的低地面悬空点都仍按 g=10 匀加速下落（非NaN want仍只抬不吸）；只要有抬高目标（onGround && want>当前角点）就绝不让 g-fall 接管，仍走地形弹簧；NORMAL有上抬目标时当tick直接瞬时对齐目标（不再等弹簧）；详见 [new-physics.md §3.6](new-physics.md)。以下 4.x 文字中涉及这些旧 step/回弹常量的部分仅作几何/历史参考。
 
 车壳是一个**长方体**：底面四角 = `roll.locators` 的 4 个定位点（也是轮胎接地点），向上 `roll.height`。
 8 个顶点每 tick 按当前 (pitch, roll) 转到世界坐标，然后：
@@ -138,14 +141,8 @@ poseStack.mulPose(Axis.ZP.rotationDegrees(roll));    // 符号进游戏核对
     但那时车已经是 ROLL_OVER 状态，走的是翻滚那套速率，不经过这里。
   - 这同时是老版本"空中抽搐"的解药：当时空中还在按脚下的地面拟合、再钳 ±45°。
   - ⚠️ 副作用：坡上小跳也会翻一点点（20° 坡上跳 0.3 s ≈ 多转 24°），落地后由地形拟合拉回。
-- **落地（快速拉回 + 回弹）**：只要落地时**不在翻车状态**，姿态在 **`LANDING_TICKS = 4` tick（0.2 s）**内
-  smoothstep 从"落地时的姿态"过渡到地形拟合目标（不走 `TILT_RATE` 那种 6°/tick 的慢跟随——那是为地面微调
-  准备的，翻完一圈落地的 150° 要 1.5 s）。同时把"本来要走的那段修正"按比例变成一段**回弹**：叠加在渲染
-  姿态上的阻尼正弦，`BOUNCE_TICKS = 10` tick（0.5 s）、幅度 = `修正量 × 0.35`、上限 `8°`，先朝落地时的
-  方向过冲、再反向、最后归零。修正量小于 `1.5°`（路沿小跳）既不回弹也看不出来。
-  - 回弹只加在 `getPitch/getRoll` 上（渲染、座位、相机、OBB 都读它），**不写回拟合状态**，所以不会和
-    地形拟合打架；落地后的恢复期内空中角速度保持 0，避免"落地一弹又起飞翻滚"。
-  - 翻车状态下落地**不**走这条快恢复：那种情况要靠翻滚逻辑慢慢躺平。
+- **落地悬挂惯性（2026-12-28 重加；旧 LANDING_TICKS/BOUNCE_* 仍已删除）**：落到地面前一帧 airborne=true；`onLanded(impactSpeed)` 在真实落地上升沿且 `rollMode==NORMAL`、冲击速≥`LANDING_SUSPENSION_MIN_IMPACT=1.0 m/s` 时启动 `landingSuspensionTicks=36`（1.8s）。窗口内 `integrateAttitudeSpring` 阻尼比 ζ=0.35（ωn8；旧临界ζ1），空中保留的 pitch/roll 角速度/与地形目标的差都会自然过冲 1–2 次并衰减（过冲30.9%，1s约6%，1.8s约0.65%）；期间 NORMAL `anyRaiseTarget` 的瞬时对齐暂缓，让弹簧真正晃动。窗口结束恢复ζ1/瞬时对齐，不留常驻抖动。若落地时是 ROLL_OVER 或冲击过小（<1m/s），不启动该窗口，仍用翻滚律/正常处理。
+  - **上下悬挂（2026-12-28 用户：给悬挂添加上下的晃动）**：同一窗口叠加纯视觉垂直偏移 `suspensionOffsetY`：落地给向下速度 `clamp(0.10·impact,0.15,1.0)` blocks/s（落速5→.50、10→1.0），ω=10rad/s、ζ=.28 的垂直振子（4 substeps/20Hz），约0.65s周期；例如10m/s落地先压约6.4cm、回弹约2.6cm，1.8s内衰减归零。偏移只加在模型渲染（applyRotations 的 yaw/pitch/roll 之前）、实体第一/三人称相机锚点、座位相机/灯光原点；碰撞/物理OBB仍用getY()。窗口/ROLL_NORMAL外归零。
 
 ### 4.1 G 力倾斜（6°/g，叠加在地形倾斜上）
 
@@ -171,12 +168,15 @@ G 力：
 - 转向 / 驱动 / 刹车全部失效，车壳按 `ROLL_SLIDE_FRICTION = 6 m/s²` 刮地减速（保留惯性，能被撞动）；
   **但发动机不会熄火**：轮子使不上力 = 无载荷，所以给油是**空转**——转速表、排气声、涡轮跟着油门上，
   只是不产生任何推力（和腾空同一条路径，见 [powertrain.md](powertrain.md) §1.4）。手刹按住仍然切断油门；
-- **摩擦力翻滚**：还在跑的翻车壳会**朝速度方向翻滚**——接触棱咬住地面、箱子朝行进方向倒过去，就像
-  侧躺的桶在地面上滚。滚动约束 `ω = 0.5 × v / r`（`r` = 接触棱到重心的距离，按 `pitch/roll` 在车身
-  前后/左右轴上分解：往前跑 → 车头往下压；往右跑 → 右侧往下压），封顶 `ROLL_TUMBLE_MAX_RATE = 60°/s`，
-  速度低于 `ROLL_TUMBLE_MIN_SPEED = 1 m/s` 就交回地形拟合让它躺平。
-  - （**不做**几何衰减：曾经按"力臂 / 重心高度"给每个轴一个 `strength`、长边或低重心就翻不动，已按要求删除——
-    现在所有车体都是同样的翻滚强度，只有 `r` 本身还随车体尺寸变化。）
+- **摩擦力翻滚（2026-12-28 统一律；最新：接触面摩擦×支点×重心杠杆）**：翻车壳的滚动驱动在所有速度连续存在：
+  `mix=clamp(speed/ROLL_TUMBLE_MIN_SPEED=1,0,1)`；`contactMix=mix×rollingStrengthAlongVelocity`；弹簧权重`1−contactMix`、接触伺服率`grip=5+(20−5)·contactMix` s⁻¹。
+  方向物理：`ω_dir=up×v`（纯滚动轴）投影到实际 pitch 轴 `Ry(yaw)e_x` / roll 轴 `Ry(yaw)Rx(-pitch)e_z`；`tumbleRateP/R = rate·proj·signedStrength`，只有面内切向分量驱动翻面，自旋分量只滑。
+  **强度**：对当前贴地 face，`hCG`=重心到该面高度，`lever`=重心垂线到该方向支点棱的水平距离（`n=up×a`，+rate 支点在 max n·corner，−rate 在 min）；`strength=clamp(μ·hCG/lever,0,1)`（μ=.2）。随姿态/角度/重心坐标变化，无经验指数。m12 例：roof pitch .624/roll 1.0；front→wheels pitch+ **1.0**、front→roof 1.0；right side→roof roll+.596、side→wheels roll− **1.0**；bottom仅.017/.030。所以车头/车身立起来（CG靠近轮侧支点）时摩擦可把它翻回去，不再被旧 .114 固定指数卡死；向车顶/远端棱翻仍需 friction>gravity回正。
+  speed≥1且 strength1→20/s rolling servo；speed0→ωn8临界拟合弹簧（或gfall）+5/s粘性朝0；中间连续。
+  - **滚阻**：非轮面且rollingStrength>0时，速度额外减 `ROLL_TUMBLE_ROLLING_RESISTANCE=1.2 m/s² × rollingStrengthAlongVelocity`
+    （与μ=.2的1.96叠加）；例如 m12 roof→side 1→+1.2，side→roof .596→+.715，side→wheels1→+1.2，front→roof1→+1.2。
+  - **探测点物理保留**：ROLL_OVER speed<1时若 falling（NaN或gap>.45）、非三点hold/无raise，仍走g-fall（权重1−contactMix），
+    否则ωn8拟合弹簧；两者都叠加5/s粘性朝0。若仍满足 `updateRollMode` 底面+低速3tick交还NORMAL；否则留在翻倒姿态，需油门回正/右键winch。
   - 翻滚期间**检测面会转到"底面朝下"的姿势**，所以状态机加了"还在跑就不退出翻车"的守卫，否则它会
     每转一圈"恢复"三次、把控制和翻滚都切断；
   - **翻车状态不能爬坡**：`maxUpStep()` 在翻车时返回 **0**。没有轮子就没有爬升能力，车壳只是一块刮地的
@@ -184,19 +184,10 @@ G 力：
     同理 `airborneClimbLift` 的 `maxUpStep() > 0` 守卫也一并失效，空中不会再去"找台阶上"；
 - **砸方块、吃撞击伤害**都关掉；
 - **相机不再跟着车身倾斜**（`getCameraPitch/Roll` 归 0；机位仍然跟着车走）；
-- **翻滚时的扶正力矩**（2026-11-22 新增，按轴分开，详见 [new-physics.md](new-physics.md) §3.3）：只在
-  **还在翻滚**时存在（写在摩擦翻滚分支里），每个翻滚轴各拿一份、大小 ∝ **该轴自己的**角速度
-  （`ω` 按速度方向分解成 `|along|·ω` / `|side|·ω`），方向始终把**检测面往底面推**
-  （朝最近的整圈代表，误差取 `-wrapDegrees`，且不会越过目标）：
-  - **前后翻跟头**（pitch 轴）：全程 `0.5 ×` 该轴角速度；
-  - **左右侧滚**（roll 轴）：只有 `|wrapDegrees(roll)| ≤ 45°`（每圈经过底面那一下）才给足 `0.5 ×`，
-    其余相位只有 `0.15 ×` —— 所以侧滚通常继续滚过去躺下，只有慢下来才会在最后被"接住"。
-- **车一停下力就消失**（`speed < ROLL_TUMBLE_MIN_SPEED` 时整支分支不跑）：车壳保持停下的那个姿态，
-  不会再"躺着自愈"，要起来得右键回正。增益必须 **< 1**（`1.0` 会与翻滚正好抵消、卡在某个角度贴地滑行；
-  `>= 1.2` 则压过翻滚、高速翻车翻不过 ~55°）——所以"能感觉到，但不保证每次都能翻回来"。
+- **翻滚时的扶正力矩 —— 2026-12-23 移除；2026-12-27 起仅“司机油门 + 四个侧面”恢复**：无油门时统一翻滚律（见上）只由速度和接触粘性决定，停下即停不会自己站起来；若探测面是前/右/后/左四个侧面之一、引擎运行且司机按住油门，仍用油门回正弹簧（目标0，速度衰减factor）接管并切回 NORMAL。车顶面（倒扣）不触发；右键1.5s winch 对任意翻面仍可用，下坡仍可自然滚下。详见 [new-physics.md](new-physics.md) §3.3/§3.6。
 - **不踢人**（2026-11-16 移除）：原来"贴地 + 慢速满 1 秒弹人"那一整套（`ROLL_EJECT_TICKS` /
   `ROLL_EJECT_UNDER_KMH` / `rollGroundTicks` / `hullSupported`）已删除，乘员一直留在车里，
-  直到右键回正或载具被摧毁（见 [new-physics.md](new-physics.md) §3.2）；
+  直到回正（右键，或四个侧面时按住油门；见 [new-physics.md](new-physics.md) §3.3）或载具被摧毁（§3.2）；
 - 右键 → **1.5 秒回正**（`ROLL_RIGHT_TICKS = 30`，smoothstep 从当前姿态转到 0）。回正是**原地转正**：
   不做翻滚那套"钉接触棱"的水平位移，只有竖直方向按最深顶点贴合地面（所以车会从侧躺的高度落回轮子高度，
   但**水平不挪窝**）；开始回正时速度直接清零，残余惯性不会把车带着滑走；
@@ -332,6 +323,7 @@ G 力：
 | `ROLL_TUMBLE_MIN_SPEED` | 1 m/s | 低于它摩擦翻滚停止（交给地形拟合） |
 | `ROLL_TUMBLE_GAIN` | 0.5 | 摩擦翻滚角速度 = 0.5 × 几何值 `v/r` |
 | `ROLL_TUMBLE_MAX_RATE` | 60 °/s | 摩擦翻滚角速度上限 |
+| `tumble strength` | 短轴1 / 长轴shortHalf/longHalf | 2026-12-28恢复：按roll locator的半宽/halfX、半长/halfZ；短边更易翻滚；乘在tumble目标角速度上（帽后）。旧CG公式未恢复 |
 | `ROLL_RIGHT_TICKS` | 30（1.5 s） | 右键回正耗时（回正完成前不能上车） |
 | `roll.angle per g` | 6°/g（缺省） | **底盘数据字段**：G 力倾斜比例（参考 REF_MASS），实际值 = 该值 × 3000/车重 |
 

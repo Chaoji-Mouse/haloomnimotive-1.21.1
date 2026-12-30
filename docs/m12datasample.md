@@ -24,6 +24,11 @@
   "physics": "vehicle_wheel",
   # "turning radius"是指载具在不锁舵且不考虑甩尾的理想情况下的转向半径，并不是最终值，后续可以通过配件与调教更改
   "turning radius": 8,
+  # "drive torque bias"（可选，0~1，缺省 0.5）：轮式 AWD 驱动扭矩的纵向重心——0 = 最前方驱动轮，1 = 最后方驱动轮，0.5 = 均衡。
+  #   每个驱动轮按纵向归一化位置 t（最前0，最后1）得权重 w=1-|t-bias|，归一化后分配引擎纵向力；两轴时前轴=(1-bias)、后轴=bias。
+  #   m12 写 0.7 → 前轴总驱动 30%、后轴 70%（AWD 偏后，缓和给油推头）。缺省/没写=0.5 四轮均分；履带不使用该字段（仍左右差速）。
+  #   见 docs/new-physics.md §14.4。
+  "drive torque bias": 0.7,
   # "tank size"为底盘油箱容量（基础值），供燃料系统使用；最终值同样为底盘 + 配件之和,对于液体燃料来说单位是mb，对于电力燃料来说单位是 ---这个还没想好---
   "tank size": 1000,
   # "storage"（可选）：**底盘自己的货舱**，也是载具 GUI「存储」页里的一张卡片。取值只有三档：
@@ -43,7 +48,7 @@
   # 注意走 "acceleration phase" 回退曲线（没装变速箱）时，它按旧语义缩放曲线的速度节点与油耗（见 docs/powertrain.md §4.2）。
   "engine efficiency":1,
   # "breaking efficiency"是**制动效率**（可选，默认 1，不能为负；键名也接受 "braking efficiency"）：
-  # 乘在**自然滑行减速与刹车**上（含手刹、倒车踩 W 刹停、甩尾侧向刮擦）。
+  # 乘在**自然滑行减速与刹车需求**上（倒车踩 W 刹停也走这个）；手刹是全部轮胎抱死的滑动摩擦，不乘 breaking efficiency。
   #   >1 = 刹车更狠、滑行更短；<1 = 反之。与 "engine efficiency" 完全分开（引擎效率只管驱动）。
   # 重型履带/老旧车可以调低做差异化；调到 0 = 没有刹车、也永不滑行减速（等同失效，不建议）。
   "breaking efficiency":1,
@@ -61,8 +66,11 @@
   #   "wheelbase" / "track"：前后轴距 / 左右轮距（格）。
   #   4 个"定位点"已经搬进 "roll.locators"（见下），顶层的 "wheel locators" **不再读取**。
   #   "turning wheel locators"：会转向的轮子的车体局部坐标（2 个前轮 / 四轮转向时 4 个都写），数量 >=1。
-  #       这些点的**平均 x/z** 就是车体转向的 yaw 轴：车身绕它旋转，而不是绕实体原点。不写/写空则
-  #       回退到全部 "roll.locators"（对称布局的中心 = 原点，旧包行为不变）。
+  #       2026-12-27 现行：轮式前后轴都写（4WS）时，前轮满舵 = atan((wheelbase/turning radius)/1.3)，
+  #       后轮反向 = atan(0.3×tan前轮)（m12: 前24.0°、后7.6°）；两者 tan 之和仍=wheelbase/turning radius，
+  #       所以数据里的 turning radius 仍成立、后轮只承担前轮 30% 的转向。m274 写前2个 → 只有前轮转向。
+  #       这些点的平均 x/z 现在只供空中 updateSteering 的转向轴补偿；地面物理用刚体绕实体原点转（见 new-physics §10/§14）。
+  #       不写/写空则回退到全部 "roll.locators"（旧包按四轮转向处理）。
   #   "visual wheel radius"：轮子旋转动画用的视觉半径（格），与轮胎配件的 "wheel radius"（齿比用）分开。
   # 不写这些字段时使用 m12 的旧常量，因此旧包行为不变。
   "wheelbase": 4.63,

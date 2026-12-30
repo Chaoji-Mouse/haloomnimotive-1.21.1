@@ -251,10 +251,9 @@ public class GasStationBlockEntity extends BlockEntity implements GeoBlockEntity
     }
 
     // --- Refuelling a parked vehicle ---------------------------------------------------------------
-    // A station bolted to a studio_base floor tops up EVERY vehicle parked on that floor whose engine burns
-    // what the station holds (diesel / gasoline / electricity). It runs here, on the station, rather than on a
-    // console: a studio refuels even when nobody ever placed a console on it. Once per second, 400 units at a
-    // time - a 2000 mB tank takes five seconds.
+    // A station inside a studio footprint tops up EVERY vehicle parked in that studio's working area whose
+    // engine burns what the station holds (diesel / gasoline / electricity). It runs here, on the station,
+    // once per second, 400 units at a time - a 2000 mB tank takes five seconds.
 
     private static final int REFUEL_INTERVAL_TICKS = 20;
     private static final int REFUEL_PER_INTERVAL = 400;
@@ -276,7 +275,7 @@ public class GasStationBlockEntity extends BlockEntity implements GeoBlockEntity
         if (fuelKind.isEmpty()) {
             return;
         }
-        Optional<StudioCmdBlockEntity.Studio> studio = this.floorBehind();
+        Optional<StudioCmdBlockEntity.Studio> studio = this.studioHere();
         if (studio.isEmpty() || !studio.get().valid()) {
             return;
         }
@@ -285,21 +284,16 @@ public class GasStationBlockEntity extends BlockEntity implements GeoBlockEntity
         }
     }
 
-    // The studio floor this station is bolted to: its BACK face has to touch a studio_base cell - the same
-    // connection the console lists on its "加油站N" pages.
-    private Optional<StudioCmdBlockEntity.Studio> floorBehind() {
+    // The studio whose footprint (working area + the console's edge row) contains this station column.
+    // No floor block and no facing requirement: the console's own rectangle is the detection area.
+    private Optional<StudioCmdBlockEntity.Studio> studioHere() {
         if (this.level == null) {
             return Optional.empty();
         }
-        BlockState state = this.getBlockState();
-        if (!(state.getBlock() instanceof GasStationBlock)) {
+        if (!(this.getBlockState().getBlock() instanceof GasStationBlock)) {
             return Optional.empty();
         }
-        BlockPos back = this.worldPosition.relative(state.getValue(GasStationBlock.FACING).getOpposite());
-        if (!StudioCmdBlock.isStudioBase(this.level.getBlockState(back))) {
-            return Optional.empty();
-        }
-        return StudioCmdBlockEntity.scanFloor(this.level, back);
+        return StudioCmdBlockEntity.findStudioContaining(this.level, this.worldPosition);
     }
 
     // What an engine's `fuel` field calls this kind.

@@ -6,10 +6,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.OptionalDouble;
 
 import org.joml.Matrix4f;
@@ -19,6 +21,10 @@ import com.cmhh.haloomnimotive.block.entity.client.DesignDeskRenderer;
 import com.cmhh.haloomnimotive.block.entity.client.LatheRenderer;
 import com.cmhh.haloomnimotive.block.entity.client.GasStationRenderer;
 import com.cmhh.haloomnimotive.block.entity.client.StudioCmdRenderer;
+import com.cmhh.haloomnimotive.block.entity.client.StudioMarkBloomRenderer;
+import com.cmhh.haloomnimotive.block.entity.client.StudioMarkRenderer;
+import com.cmhh.haloomnimotive.block.entity.StudioCmdBlockEntity;
+import com.cmhh.haloomnimotive.block.entity.StudioMarkBlockEntity;
 import com.cmhh.haloomnimotive.client.sound.EngineSoundManager;
 import com.cmhh.haloomnimotive.client.sound.PackSoundInstance;
 import com.cmhh.haloomnimotive.client.sound.VehicleSoundManager;
@@ -66,6 +72,8 @@ import com.mojang.blaze3d.vertex.VertexFormat;
 import com.mojang.math.Axis;
 
 import net.minecraft.client.CameraType;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
@@ -143,6 +151,7 @@ public class HaloOmniMotiveClient {
         event.registerBlockEntityRenderer(HaloOmniMotive.DESIGN_DESK_BE.get(), DesignDeskRenderer::new);
         event.registerBlockEntityRenderer(HaloOmniMotive.LATHE_BE.get(), LatheRenderer::new);
         event.registerBlockEntityRenderer(HaloOmniMotive.STUDIO_CMD_BE.get(), StudioCmdRenderer::new);
+        event.registerBlockEntityRenderer(HaloOmniMotive.STUDIO_MARK_BE.get(), StudioMarkRenderer::new);
         event.registerBlockEntityRenderer(HaloOmniMotive.GAS_STATION_BE.get(), GasStationRenderer::new);
         event.registerEntityRenderer(HaloOmniMotive.VEHICLE_WHEEL.get(), VehicleWheelRenderer::new);
         event.registerEntityRenderer(HaloOmniMotive.LARGE_CALIBER_BULLET_ENTITY.get(), LargeCaliberBulletRenderer::new);
@@ -841,6 +850,9 @@ public class HaloOmniMotiveClient {
         // Chassis light blooms (headlights / brake / reverse lights) from the `light_bloom` data. Same
         // screen-space treatment and same frame FOV as the shell glow above.
         VehicleLightBloomRenderer.render(event.getGuiGraphics(), pt);
+        // Studio corner marks: the four torch-bright pillars chase a blue bloom clockwise
+        // (StudioMarkBloomRenderer / StudioMarkBlockEntity.blinkLit).
+        StudioMarkBloomRenderer.render(event.getGuiGraphics(), pt);
         // Seat-picker markers: every seat within reach, with the one nearest the crosshair marked "up" (red when
         // it is already taken, because that click is a forced swap). See SeatMarkers.
         SeatMarkers.render(event.getGuiGraphics(), pt);
@@ -1624,7 +1636,10 @@ public class HaloOmniMotiveClient {
         // (The m808's only seat is both driver and gunner, so this is the branch that used to make the
         // sight swing with the hull's travel direction above 15 km/h.)
         boolean stabilized = SeatCameraAnchor.isStabilized(vehicle, mc.player);
-        boolean following = !stabilized && vehicle.getDisplaySpeed() > 15.0 / 3.6;
+        // Halo-style look steering ("steer with view"): the view is the steering aim, so it must stay
+        // exactly where the player's mouse put it - no velocity-follow, which would drag the aim back
+        // onto the travel direction (the exact opposite of what look steering wants).
+        boolean following = !stabilized && !vehicle.isSteerWithView() && vehicle.getDisplaySpeed() > 15.0 / 3.6;
         if (following && !cameraWasFollowing) {
             vehicle.resetDriverCamera(); // avoid a stale-baseline jump when the follow starts
         }
@@ -1676,10 +1691,10 @@ public class HaloOmniMotiveClient {
         }
     }
 
-    // Hold J for 1 second (DISMOUNT_HOLD_TICKS) to dismount (Shift-dismount is blocked by
+    // Hold J for half a second (DISMOUNT_HOLD_TICKS) to dismount (Shift-dismount is blocked by
     // VehicleWheelEntity.removePassenger for every rider). Runs for the driver AND any passenger, since
-    // passengers can't get out any other way.
-    private static final int DISMOUNT_HOLD_TICKS = 20; // 1 s at 20 tps
+    // passengers can't get out any other way. 2026-12-29 user: "下车从1秒改为0.5秒".
+    private static final int DISMOUNT_HOLD_TICKS = 10; // 0.5 s at 20 tps
 
     private static void updateDismountHold(Minecraft mc) {
         // The get-out clip IS the dismount: while it runs, the request is already in flight (RiderAnimations
@@ -1701,7 +1716,7 @@ public class HaloOmniMotiveClient {
                 }
             } else {
                 // Item-bar hint: 长按 {bound key} 离开 {remaining seconds}
-                double remaining = 1.0 - dismountHoldTicks / 20.0;
+                double remaining = DISMOUNT_HOLD_TICKS / 20.0 - dismountHoldTicks / 20.0;
                 mc.gui.setOverlayMessage(
                         Component.translatable("haloomnimotive.dismount.hint",
                                 dismountKey.getTranslatedKeyMessage(),
@@ -1809,10 +1824,10 @@ public class HaloOmniMotiveClient {
         event.setFOV(fov);
     }
 
-    // The F3+B wireframe's render type: vanilla's lines() but with the depth test off, so the hulls
-    // draw as an always-visible x-ray overlay - the boxes coincide with the model surface, and a
-    // depth-tested wireframe would z-fight/shimmer against that very surface (and hide half of every
-    // box inside the model).
+    // The F3+B wireframe's X-RAY render type, now used ONLY for the vehicle the LOCAL PLAYER IS
+    // RIDING (user, 十一改: "当玩家在这个载具上时要覆盖在最上面"): no depth test, so its hull, probes
+    // and CG stay readable through the body while driving. Every other vehicle draws with the
+    // depth-tested twin below instead.
     private static final RenderType OBB_LINES = RenderType.create("haloomnimotive_obb_lines",
             DefaultVertexFormat.POSITION_COLOR_NORMAL, VertexFormat.Mode.LINES, 1536, false, false,
             RenderType.CompositeState.builder()
@@ -1821,6 +1836,42 @@ public class HaloOmniMotiveClient {
                     .setLayeringState(RenderStateShard.VIEW_OFFSET_Z_LAYERING)
                     .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
                     .setDepthTestState(RenderStateShard.NO_DEPTH_TEST)
+                    .setWriteMaskState(RenderStateShard.COLOR_WRITE)
+                    .setCullState(RenderStateShard.NO_CULL)
+                    .createCompositeState(false));
+
+    // The depth-tested twin of OBB_LINES (user, 十一改: "开F3+B时，OBB 碰撞箱、探测点、重心也要和
+    // 线框一样不要覆盖在最上面"): every vehicle the player is NOT riding draws its debug wireframe
+    // with a normal LEQUAL depth test, so terrain, walls and other hulls correctly hide it - exactly
+    // the rule the studio outline strips follow. No depth WRITE (it can never occlude anything
+    // drawn after it), and VIEW_OFFSET_Z_LAYERING keeps the on-surface lines from z-fighting the
+    // model they coincide with.
+    private static final RenderType OBB_LINES_DEPTH = RenderType.create("haloomnimotive_obb_lines_depth",
+            DefaultVertexFormat.POSITION_COLOR_NORMAL, VertexFormat.Mode.LINES, 1536, false, false,
+            RenderType.CompositeState.builder()
+                    .setShaderState(RenderStateShard.RENDERTYPE_LINES_SHADER)
+                    .setLineState(new RenderStateShard.LineStateShard(OptionalDouble.empty()))
+                    .setLayeringState(RenderStateShard.VIEW_OFFSET_Z_LAYERING)
+                    .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
+                    .setDepthTestState(RenderStateShard.LEQUAL_DEPTH_TEST)
+                    .setWriteMaskState(RenderStateShard.COLOR_WRITE)
+                    .setCullState(RenderStateShard.NO_CULL)
+                    .createCompositeState(false));
+
+    // The studio area outline's render type: flat translucent COLOURED QUADS - a genuinely wide
+    // painted strip on the ground. Depth-TESTED (so terrain and vehicles correctly hide the
+    // strips, exactly like Create's area outlines) but never WRITING depth, and submitted FIRST
+    // inside the AFTER_WEATHER pass (drawStudioAreaOutlines, called before the F3+B block), so
+    // the x-ray wireframes always paint over it. (The old version reused the x-ray OBB_LINES type: no
+    // depth test made the outline draw through everything above it, including the F3+B OBB boxes
+    // and probe crosses - user: "这个线为什么会遮挡他上方的东西，包括f3+b里面的obb碰撞箱和
+    // 探测点之类的".)
+    private static final RenderType OBB_QUADS = RenderType.create("haloomnimotive_obb_quads",
+            DefaultVertexFormat.POSITION_COLOR, VertexFormat.Mode.QUADS, 256, false, false,
+            RenderType.CompositeState.builder()
+                    .setShaderState(RenderStateShard.POSITION_COLOR_SHADER)
+                    .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
+                    .setDepthTestState(RenderStateShard.LEQUAL_DEPTH_TEST)
                     .setWriteMaskState(RenderStateShard.COLOR_WRITE)
                     .setCullState(RenderStateShard.NO_CULL)
                     .createCompositeState(false));
@@ -1848,7 +1899,15 @@ public class HaloOmniMotiveClient {
         // blooms project through it later in the same frame.
         worldProjection.set(event.getProjectionMatrix());
         Minecraft mc = Minecraft.getInstance();
-        if (mc.level == null || !mc.getEntityRenderDispatcher().shouldRenderHitBoxes()) {
+        if (mc.level == null) {
+            return;
+        }
+        // ALWAYS on (independent of F3+B): the studio area outline strips. Drawn and FLUSHED first,
+        // inside THIS handler - no reliance on event stage or listener order (user, 2026-12-29:
+        // "OBB 碰撞箱、探测点、重心永远画在线框上面，不再被盖这点没实现" with the separate
+        // AFTER_PARTICLES stage) - so whatever the F3+B block below submits paints strictly after.
+        drawStudioAreaOutlines(mc, event);
+        if (!mc.getEntityRenderDispatcher().shouldRenderHitBoxes()) {
             return;
         }
         float partialTick = event.getPartialTick().getGameTimeDeltaPartialTick(false);
@@ -1856,11 +1915,14 @@ public class HaloOmniMotiveClient {
         Vec3 cam = event.getCamera().getPosition();
         poseStack.pushPose();
         poseStack.translate(-cam.x, -cam.y, -cam.z); // event pose = camera rotation only -> world space
-        VertexConsumer buffer = mc.renderBuffers().bufferSource().getBuffer(OBB_LINES);
+        // The debug wireframe batch is picked PER VEHICLE inside the loop: x-ray (always on top)
+        // only for the vehicle the local player is riding, depth-tested for everyone else.
+        VertexConsumer buffer = null;
+        Entity ridingEntity = mc.player == null ? null : mc.player.getVehicle();
         PoseStack.Pose pose = poseStack.last();
         boolean drew = false;
         for (Entity e : mc.level.entitiesForRendering()) {
-            if (!(e instanceof VehicleWheelEntity vehicle) || !vehicle.hasObbs()) {
+            if (!(e instanceof VehicleWheelEntity vehicle) || vehicle.getResolvedVehicle() == null) {
                 continue;
             }
             // Interpolated body pose - the same values the model renderer draws with.
@@ -1872,36 +1934,269 @@ public class HaloOmniMotiveClient {
                 continue;
             }
             drew = true;
+            // X-ray batch for the RIDING player's own vehicle, depth-tested batch (hidden behind
+            // terrain / hulls, like the studio outline strips) for every other vehicle.
+            buffer = mc.renderBuffers().bufferSource().getBuffer(e.is(ridingEntity) ? OBB_LINES : OBB_LINES_DEPTH);
             Vec3 origin = new Vec3(px, py, pz);
             float pitch = vehicle.getPitch(partialTick);
             float roll = vehicle.getRoll(partialTick);
-            ResolvedVehicle resolved = vehicle.getResolvedVehicle();
-            List<ResolvedObb> defs = resolved == null ? List.of() : resolved.obbs();
-            // Joint aims are interpolated too, so a jointed box tracks the drawn turret/barrel instead
-            // of stepping at 20 Hz. Each box follows ITS OWN station (ResolvedObb.stationIndex): the
-            // interpolated synced value only describes the driven station, so a second mount (the
-            // m808's mini-turret light weapon) is drawn at its own angle.
-            for (ResolvedObb def : defs) {
-                int station = def.stationIndex();
-                float turretYaw = station < 0 ? 0.0f : vehicle.getTurretYaw(station, partialTick);
-                float barrelPitch = station < 0 ? 0.0f : vehicle.getBarrelPitch(station, partialTick);
-                OrientedBox box = OrientedBox.of(def, origin, yaw, pitch, roll, turretYaw, barrelPitch);
-                for (int[] edge : OrientedBox.EDGES) {
-                    Vec3 a = box.corner(edge[0]);
-                    Vec3 b = box.corner(edge[1]);
-                    double dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
-                    double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
-                    float nx = len < 1.0e-6 ? 0.0f : (float) (dx / len);
-                    float ny = len < 1.0e-6 ? 0.0f : (float) (dy / len);
-                    float nz = len < 1.0e-6 ? 0.0f : (float) (dz / len);
-                    buffer.addVertex(pose, (float) a.x, (float) a.y, (float) a.z).setColor(255, 255, 0, 255).setNormal(pose, nx, ny, nz);
-                    buffer.addVertex(pose, (float) b.x, (float) b.y, (float) b.z).setColor(255, 255, 0, 255).setNormal(pose, nx, ny, nz);
+            if (vehicle.hasObbs()) {
+                // Joint aims are interpolated too, so a jointed box tracks the drawn turret/barrel
+                // instead of stepping at 20 Hz. Each box follows ITS OWN station
+                // (ResolvedObb.stationIndex): the interpolated synced value only describes the driven
+                // station, so a second mount (the m808's mini-turret light weapon) is drawn at its
+                // own angle.
+                ResolvedVehicle resolved = vehicle.getResolvedVehicle();
+                List<ResolvedObb> defs = resolved == null ? List.of() : resolved.obbs();
+                for (ResolvedObb def : defs) {
+                    int station = def.stationIndex();
+                    float turretYaw = station < 0 ? 0.0f : vehicle.getTurretYaw(station, partialTick);
+                    float barrelPitch = station < 0 ? 0.0f : vehicle.getBarrelPitch(station, partialTick);
+                    OrientedBox box = OrientedBox.of(def, origin, yaw, pitch, roll, turretYaw, barrelPitch);
+                    for (int[] edge : OrientedBox.EDGES) {
+                        Vec3 a = box.corner(edge[0]);
+                        Vec3 b = box.corner(edge[1]);
+                        debugLine(buffer, pose, a, b, 255, 255, 0);
+                    }
                 }
             }
+            // ROLLOVER DEBUG (F3+B, user 2026-12-29): the rollover solver's own geometry - the 8
+            // PROBE POINTS, the DETECTION FACES outlined (all 12 prism edges, with the face the
+            // CG's plumb line currently leaves through highlighted red), the CG itself and its
+            // VERTICAL PLUMB LINE. Same prism, same mass centre the solver reads.
+            Vec3[] w = vehicle.debugRollCornersWorld(partialTick);
+            debugLine(buffer, pose, w[0], w[1], 200, 200, 255);
+            debugLine(buffer, pose, w[1], w[3], 200, 200, 255);
+            debugLine(buffer, pose, w[3], w[2], 200, 200, 255);
+            debugLine(buffer, pose, w[2], w[0], 200, 200, 255);
+            debugLine(buffer, pose, w[4], w[5], 200, 200, 255);
+            debugLine(buffer, pose, w[5], w[7], 200, 200, 255);
+            debugLine(buffer, pose, w[7], w[6], 200, 200, 255);
+            debugLine(buffer, pose, w[6], w[4], 200, 200, 255);
+            for (int i = 0; i < 4; i++) {
+                debugLine(buffer, pose, w[i], w[i + 4], 200, 200, 255);
+            }
+            int[] ring = VehicleWheelEntity.debugRollFaceRing(vehicle.debugRollFace());
+            for (int i = 0; i < 4; i++) {
+                debugLine(buffer, pose, w[ring[i]], w[ring[(i + 1) % 4]], 255, 80, 80);
+            }
+            for (Vec3 p : w) {
+                debugLine(buffer, pose, p.add(-0.08, 0.0, 0.0), p.add(0.08, 0.0, 0.0), 255, 255, 255);
+                debugLine(buffer, pose, p.add(0.0, -0.08, 0.0), p.add(0.0, 0.08, 0.0), 255, 255, 255);
+                debugLine(buffer, pose, p.add(0.0, 0.0, -0.08), p.add(0.0, 0.0, 0.08), 255, 255, 255);
+            }
+            Vec3 cg = vehicle.debugRollMassCenterWorld(partialTick);
+            debugBox(buffer, pose, cg, 0.06, 80, 255, 80);
+            debugLine(buffer, pose, cg.add(0.0, 1.2, 0.0), cg.add(0.0, -3.0, 0.0), 80, 255, 80);
         }
         if (drew) {
+            mc.renderBuffers().bufferSource().endBatch(OBB_LINES_DEPTH);
             mc.renderBuffers().bufferSource().endBatch(OBB_LINES);
         }
         poseStack.popPose();
+    }
+
+    // --- The studio area outlines (user 2026-12-29: "工作区和机器区分开框2个框框...8格开始") -------
+    // Create-style WORLD-SPACE lines, always on (NOT the F3+B debug pass): within 8 blocks of a
+    // studio, two ground boxes fade in - the WORKING AREA (the parked-vehicle rect; halo blue while
+    // empty, red once a vehicle stands on it, matching the corner beacons) and the MACHINE ROW (the
+    // console's own front edge row, always halo blue). The colours are sampled from the HUD bloom
+    // textures themselves (blue_bloom.png tint 24,0,255 / red_bloom.png 255,0,0), so the outlines
+    // and the beacons read as one system. Lines ride the shared OBB_LINES buffer with depth
+    // testing, so a box hides behind terrain exactly like Create's area outlines.
+    // The halo blue (user, corrected 2026-12-29: "那个蓝色是工作站gui里面的那个蓝色") is the
+    // STUDIO CONSOLE GUI's own slider blue - StudioCmdScreen's fill colour #4EA3C4.
+    private static final int[] OUTLINE_BLUE = {78, 163, 196};
+    // Occupied = yellow-orange (user 2026-12-29 六改: "把红色改为黄橙色").
+    private static final int[] OUTLINE_OCCUPIED = {255, 179, 0};
+    // The working area's distance gate (user, 十改: "停车框显示距离改为32格"): fades in from 32
+    // blocks, solid from 24 (the old 8/6 window scaled up).
+    private static final double OUTLINE_TRIGGER = 32.0;
+    private static final double OUTLINE_SOLID = 24.0;
+    // The machine row is a CLOSE-RANGE, AIMED reveal (user, 十改: "设备区框框只有当在玩家reach
+    // 范围内且准心移动到附近时显示"): within vanilla interaction reach of the row, and fading in as
+    // the crosshair's world point comes within 3.0 blocks of the row's rect (solid within 1.5).
+    private static final double OUTLINE_MACHINE_REACH = 4.5;
+    private static final double OUTLINE_MACHINE_AIM = 3.0;
+    // Line "thickness" is a REAL flat quad strip per edge (the old three-parallel-lines trick read
+    // as three separate lines - user: "怎么一条边渲染了3条线啊"). The strip HALF-width grows with
+    // proximity (user: "框框线条粗细应该在粗些，进入范围之后应该再粗点"): 0.05 at the fade-in
+    // edge, 0.09 when standing next to it. No corner verticals (removed on user feedback).
+    private static final double OUTLINE_STRIP_FAR = 0.05;
+    private static final double OUTLINE_STRIP_NEAR = 0.09;
+    // Occupancy colour CROSSFADE (user, 2026-12-29 七改: "颜色变化添加淡入"): the working-area
+    // colour eases between the empty blue and the occupied amber instead of snapping when the
+    // 2 s occupancy cache flips.
+    private static final Map<BlockPos, Float> OCCUPANCY_BLEND = new HashMap<>();
+    private static final double OCCUPANCY_BLEND_RATE = 5.0;   // 1/s exponential - about a 0.2 s fade
+    private static long lastOutlineNanos;
+
+    // The studio area outline pass, called from onRenderLevelStage BEFORE the F3+B block. It draws
+    // into its OWN batch (OBB_QUADS) and flushes it before the debug overlay's OBB_LINES is even
+    // requested - one method, one call order, so the strips can never end up over the debug
+    // wireframes regardless of how the event stages, the listener order or the buffer source's
+    // lazy flushing interleave.
+    private static void drawStudioAreaOutlines(Minecraft mc, RenderLevelStageEvent event) {
+        if (mc.player == null) {
+            return;
+        }
+        List<StudioMarkBlockEntity.StudioArea> areas = StudioMarkBlockEntity.loadedStudioAreas();
+        if (areas.isEmpty()) {
+            return;
+        }
+        double px = mc.player.getX();
+        double py = mc.player.getY() + 1.0;
+        double pz = mc.player.getZ();
+        PoseStack poseStack = event.getPoseStack();
+        Vec3 cam = event.getCamera().getPosition();
+        poseStack.pushPose();
+        poseStack.translate(-cam.x, -cam.y, -cam.z); // event pose = camera rotation only -> world space
+        VertexConsumer buffer = mc.renderBuffers().bufferSource().getBuffer(OBB_QUADS);
+        PoseStack.Pose pose = poseStack.last();
+        boolean drew = false;
+        long nowNanos = System.nanoTime();
+        double dt = lastOutlineNanos == 0L ? 0.0 : Math.min(0.25, (nowNanos - lastOutlineNanos) / 1.0e9);
+        lastOutlineNanos = nowNanos;
+        Set<BlockPos> seen = new HashSet<>();
+        for (StudioMarkBlockEntity.StudioArea area : areas) {
+            StudioCmdBlockEntity.Studio studio = area.studio();
+            // The WORKING AREA rect (the area cells only - the console row draws as its own box).
+            double ax0 = studio.minX();
+            double ax1 = studio.maxX() + 1.0;
+            double az0 = studio.minZ();
+            double az1 = studio.maxZ() + 1.0;
+            // The MACHINE ROW rect: the console's own front edge row (d = 0), the same width span.
+            Direction right = studio.facing().getClockWise();
+            int minOff = -(studio.width() / 2);
+            int lastOff = minOff + studio.width() - 1;
+            BlockPos ra = studio.cmdPos().offset(right.getStepX() * minOff, 0, right.getStepZ() * minOff);
+            BlockPos rb = studio.cmdPos().offset(right.getStepX() * lastOff, 0, right.getStepZ() * lastOff);
+            double mx0 = Math.min(ra.getX(), rb.getX());
+            double mx1 = Math.max(ra.getX(), rb.getX()) + 1.0;
+            double mz0 = Math.min(ra.getZ(), rb.getZ());
+            double mz1 = Math.max(ra.getZ(), rb.getZ()) + 1.0;
+            seen.add(studio.cmdPos());
+            // The occupancy blend (per console, exponential toward the 2 s cache's answer).
+            float target = area.occupied() ? 1.0f : 0.0f;
+            float blend = OCCUPANCY_BLEND.getOrDefault(studio.cmdPos(), target);
+            blend += (target - blend) * (float) (1.0 - Math.exp(-OCCUPANCY_BLEND_RATE * dt));
+            OCCUPANCY_BLEND.put(studio.cmdPos(), blend);
+            // The WORKING AREA: its own distance gate (32 blocks).
+            double cx = Mth.clamp(px, ax0, ax1);
+            double cy = Mth.clamp(py, studio.y(), studio.y() + 3.0);
+            double cz = Mth.clamp(pz, az0, az1);
+            double dist = Math.sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy) + (pz - cz) * (pz - cz));
+            double frac = Mth.clamp((OUTLINE_TRIGGER - dist) / (OUTLINE_TRIGGER - OUTLINE_SOLID), 0.0, 1.0);
+            int alpha = (int) (frac * 255.0);
+            if (alpha > 4) {
+                drew = true;
+                double halfWidth = OUTLINE_STRIP_FAR + (OUTLINE_STRIP_NEAR - OUTLINE_STRIP_FAR) * frac;
+                int[] working = {
+                        (int) Math.round(OUTLINE_BLUE[0] + (OUTLINE_OCCUPIED[0] - OUTLINE_BLUE[0]) * blend),
+                        (int) Math.round(OUTLINE_BLUE[1] + (OUTLINE_OCCUPIED[1] - OUTLINE_BLUE[1]) * blend),
+                        (int) Math.round(OUTLINE_BLUE[2] + (OUTLINE_OCCUPIED[2] - OUTLINE_BLUE[2]) * blend)};
+                drawAreaOutline(buffer, pose, ax0, az0, ax1, az1, studio.y() + 0.02, working, alpha, halfWidth);
+            }
+            // The MACHINE ROW: within reach AND aimed at. The aim point is the crosshair's picked
+            // block position, or the eye ray's endpoint when aiming into the air above the row.
+            double mcx = Mth.clamp(px, mx0, mx1);
+            double mcy = Mth.clamp(py, studio.y(), studio.y() + 3.0);
+            double mcz = Mth.clamp(pz, mz0, mz1);
+            double reach = Math.sqrt((px - mcx) * (px - mcx) + (py - mcy) * (py - mcy) + (pz - mcz) * (pz - mcz));
+            if (reach <= OUTLINE_MACHINE_REACH) {
+                Vec3 look = Vec3.directionFromRotation(event.getCamera().getXRot(), event.getCamera().getYRot());
+                Vec3 aim = mc.hitResult != null ? mc.hitResult.getLocation()
+                        : event.getCamera().getPosition().add(look.scale(OUTLINE_MACHINE_REACH));
+                double adx = Math.max(mx0 - aim.x, 0.0) + Math.max(aim.x - mx1, 0.0);
+                double adz = Math.max(mz0 - aim.z, 0.0) + Math.max(aim.z - mz1, 0.0);
+                double aimDist = Math.sqrt(adx * adx + adz * adz);
+                int machineAlpha = (int) (Mth.clamp((OUTLINE_MACHINE_AIM - aimDist) / 1.5, 0.0, 1.0) * 255.0);
+                if (machineAlpha > 4) {
+                    // Inset the row's SHARED edge (七改): its far edge IS the area's near edge -
+                    // pull that one edge inward so the two outlines never draw on top of each other.
+                    double inset = OUTLINE_STRIP_NEAR + 0.08;
+                    if (Math.abs(mz0 - az1) < 1.0e-9) {
+                        mz0 += inset;
+                    } else if (Math.abs(mz1 - az0) < 1.0e-9) {
+                        mz1 -= inset;
+                    } else if (Math.abs(mx0 - ax1) < 1.0e-9) {
+                        mx0 += inset;
+                    } else if (Math.abs(mx1 - ax0) < 1.0e-9) {
+                        mx1 -= inset;
+                    }
+                    drew = true;
+                    drawAreaOutline(buffer, pose, mx0, mz0, mx1, mz1, studio.y() + 0.02,
+                            OUTLINE_BLUE, machineAlpha, OUTLINE_STRIP_NEAR);
+                }
+            }
+        }
+        OCCUPANCY_BLEND.keySet().retainAll(seen);
+        if (drew) {
+            mc.renderBuffers().bufferSource().endBatch(OBB_QUADS);
+        }
+        poseStack.popPose();
+    }
+
+    // One area box: a ground rectangle painted as four flat translucent strips.
+    private static void drawAreaOutline(VertexConsumer buffer, PoseStack.Pose pose,
+                                        double x0, double z0, double x1, double z1, double y,
+                                        int[] colour, int alpha, double halfWidth) {
+        drawStrip(buffer, pose, new Vec3(x0, y, z0), new Vec3(x1, y, z0), colour, alpha, halfWidth);
+        drawStrip(buffer, pose, new Vec3(x1, y, z0), new Vec3(x1, y, z1), colour, alpha, halfWidth);
+        drawStrip(buffer, pose, new Vec3(x1, y, z1), new Vec3(x0, y, z1), colour, alpha, halfWidth);
+        drawStrip(buffer, pose, new Vec3(x0, y, z1), new Vec3(x0, y, z0), colour, alpha, halfWidth);
+    }
+
+    // One edge as a flat quad on the ground: the edge inflated by halfWidth along its XZ
+    // perpendicular - a genuinely thick painted line, one quad, no gaps, no triple lines.
+    private static void drawStrip(VertexConsumer buffer, PoseStack.Pose pose, Vec3 a, Vec3 b,
+                                  int[] colour, int alpha, double halfWidth) {
+        double dx = b.x - a.x;
+        double dz = b.z - a.z;
+        double len = Math.sqrt(dx * dx + dz * dz);
+        double ox = len < 1.0e-6 ? 0.0 : -dz / len * halfWidth;
+        double oz = len < 1.0e-6 ? 0.0 : dx / len * halfWidth;
+        buffer.addVertex(pose, (float) (a.x + ox), (float) a.y, (float) (a.z + oz))
+                .setColor(colour[0], colour[1], colour[2], alpha);
+        buffer.addVertex(pose, (float) (b.x + ox), (float) b.y, (float) (b.z + oz))
+                .setColor(colour[0], colour[1], colour[2], alpha);
+        buffer.addVertex(pose, (float) (b.x - ox), (float) b.y, (float) (b.z - oz))
+                .setColor(colour[0], colour[1], colour[2], alpha);
+        buffer.addVertex(pose, (float) (a.x - ox), (float) a.y, (float) (a.z - oz))
+                .setColor(colour[0], colour[1], colour[2], alpha);
+    }
+
+    // One debug line segment on the shared OBB_LINES buffer (the F3+B overlay draws everything with
+    // it: the OBB edges, the rollover prism, the probe crosses and the CG plumb line).
+    private static void debugLine(VertexConsumer buffer, PoseStack.Pose pose, Vec3 a, Vec3 b, int r, int g, int bl) {
+        debugLine(buffer, pose, a, b, r, g, bl, 255);
+    }
+
+    // The alpha-taking variant: the area outlines fade with the player's distance.
+    private static void debugLine(VertexConsumer buffer, PoseStack.Pose pose, Vec3 a, Vec3 b,
+                                  int r, int g, int bl, int alpha) {
+        double dx = b.x - a.x;
+        double dy = b.y - a.y;
+        double dz = b.z - a.z;
+        double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        float nx = len < 1.0e-6 ? 0.0f : (float) (dx / len);
+        float ny = len < 1.0e-6 ? 0.0f : (float) (dy / len);
+        float nz = len < 1.0e-6 ? 0.0f : (float) (dz / len);
+        buffer.addVertex(pose, (float) a.x, (float) a.y, (float) a.z).setColor(r, g, bl, alpha).setNormal(pose, nx, ny, nz);
+        buffer.addVertex(pose, (float) b.x, (float) b.y, (float) b.z).setColor(r, g, bl, alpha).setNormal(pose, nx, ny, nz);
+    }
+
+    // A small axis-aligned wire box around a world point (the CG marker).
+    private static void debugBox(VertexConsumer buffer, PoseStack.Pose pose, Vec3 centre, double half, int r, int g, int bl) {
+        Vec3[] q = {
+                centre.add(-half, -half, -half), centre.add(half, -half, -half),
+                centre.add(half, -half, half), centre.add(-half, -half, half),
+                centre.add(-half, half, -half), centre.add(half, half, -half),
+                centre.add(half, half, half), centre.add(-half, half, half)};
+        int[][] edges = {{0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6}, {6, 7}, {7, 4},
+                {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+        for (int[] edge : edges) {
+            debugLine(buffer, pose, q[edge[0]], q[edge[1]], r, g, bl);
+        }
     }
 }

@@ -9,6 +9,7 @@ import com.cmhh.haloomnimotive.network.VehicleHullStatePayload;
 import com.cmhh.haloomnimotive.network.VehicleImpactEventPayload;
 import com.cmhh.haloomnimotive.network.VehicleInfoPayload;
 import com.cmhh.haloomnimotive.network.VehicleMotionStatePayload;
+import com.cmhh.haloomnimotive.network.VehicleTunePayload;
 import com.cmhh.haloomnimotive.pack.PackManager;
 import com.cmhh.haloomnimotive.pack.model.AccelPhase;
 import com.cmhh.haloomnimotive.pack.model.ArmorMath;
@@ -21,6 +22,7 @@ import com.cmhh.haloomnimotive.pack.model.ChassisSoundSpec;
 import com.cmhh.haloomnimotive.pack.model.ObbUnit;
 import com.cmhh.haloomnimotive.pack.model.EngineSoundSpec;
 import com.cmhh.haloomnimotive.pack.model.GradePhysics;
+import com.cmhh.haloomnimotive.pack.model.Gearbox;
 import com.cmhh.haloomnimotive.pack.model.HitboxDef;
 import com.cmhh.haloomnimotive.pack.model.ResolvedObb;
 import com.cmhh.haloomnimotive.pack.model.PartAppearance;
@@ -31,6 +33,7 @@ import com.cmhh.haloomnimotive.pack.model.SeatDef;
 import com.cmhh.haloomnimotive.pack.model.StabilityNode;
 import com.cmhh.haloomnimotive.pack.model.TurretTraverse;
 import com.cmhh.haloomnimotive.pack.model.TurretView;
+import com.cmhh.haloomnimotive.pack.model.TurboSpec;
 import com.cmhh.haloomnimotive.pack.model.WeaponDef;
 import com.cmhh.haloomnimotive.pack.model.WeaponEntry;
 import com.cmhh.haloomnimotive.pack.model.WeaponMount;
@@ -115,7 +118,9 @@ import software.bernie.geckolib.util.GeckoLibUtil;
 // on the base's bones). A bare/unknown vehicle is a static placeholder (placeholder model, no physics,
 // not drivable). The chassis `physics` field selects the driving model:
 //   - vehicle_wheel: W/S accelerate & brake, A/D steer with a fixed turn radius, lateral-G drift,
-//     holding SPACE is the handbrake (clutch out, engine idles, rear tires forced into the slip state);
+//     holding SPACE is the handbrake (clutch out, engine idles, ALL tires locked into sliding friction);
+//     the FOOT BRAKE also locks the tires on a chassis without electronic devices (the same sliding
+//     model); electronics keep the brake demand under the lock threshold instead - simulated ABS;
 //   - vehicle_track: differential track speeds, neutral steer with a dual-flow transmission, no drift
 //     (docs/new-physics.md §11).
 // Both share gravity + vanilla maxUpStep climbing. Physics run server-side only; the driver's client
@@ -131,56 +136,65 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private static final double REVERSE_ACCEL = 2.0;       // m/s^2, S accelerates backward (mass-scaled)
     private static final double REVERSE_BRAKE = 6.0;       // m/s^2, W brakes the reverse (mass- and breaking-efficiency-scaled)
     private static final double REVERSE_ENTER_SPEED = 0.5; // m/s, below this holding S starts reversing
+    // FOOT BRAKE TYRE LOCK / ABS (2026-12-29): without electronic devices the foot brake locks all
+    // tyres into the handbrake's sliding model once its torque exceeds the patch grip (the same test
+    // on which a real car's wheels lock) - steering is lost, the hull plows on its momentum, and the
+    // drift flag drives the smoke / skid-squeal. Vehicles WITH electronic devices simulate ABS
+    // instead: the brake demand is clamped below the lock threshold (tuning.absLimit() x capLon,
+    // default notch 8 -> 0.90), so the tyres keep rolling and the car stays steerable. Both the ABS
+    // rate and the electronics master switch are per-instance TUNABLE ("载具调教", VehicleTuning).
     private static final double TURN_RADIUS = 8.0;         // m at full lock (below cap)
     private static final double OMEGA_CAP = 2.0;           // rad/s
-    private static final double DRIFT_MIN_OMEGA = 1.5;     // rad/s, floor for the drift target yaw rate (kills low-speed understeer)
-    private static final double DRIFT_FLOOR_START = 4.0;   // m/s: the drift min-omega floor starts ramping in at this speed
-    private static final double DRIFT_FLOOR_FULL = 9.0;    // m/s: the drift min-omega floor is fully active at this speed (~drift entry)
     private static final double STOP_DRIFT_SPEED = 0.5;    // m/s: below this the drift ends (vehicle effectively stopped)
-    private static final double DRIFT_STEER_INERTIA = 6.5;   // 1/s, yaw rate follows input during a drift at FULL slide (with-turn fine-tune); lower = inward steering at big slide is less eager (over-rotate less)
-    private static final double DRIFT_COUNTER_RESISTANCE = 2.0; // 1/s, counter-steer resistance at full slide angle (unchanged feel)
-    private static final double DRIFT_LOW_INERTIA_RESPONSE = 30.0; // 1/s, drift-model response at ~0 slide angle (eases the gripped->drift transition; lower = less eager to swing into a big slide)
-    private static final double DRIFT_SMALL_RAMP_RATE = 2.0;    // rad/s^2, small-angle drift WITH-TURN steering ramp (duller than gripped 3.0 so a drift can't whip into a big slide)
-    private static final double DRIFT_SMALL_COUNTER_RAMP = 2.0; // rad/s^2, small-angle drift COUNTER-steer ramp (duller in both directions)
-    private static final double DRIFT_COUNTER_FULL_ANGLE = 30.0; // degrees of slide at which the drift inertia reaches its full DRIFT_STEER_INERTIA / DRIFT_COUNTER_RESISTANCE
-    private static final double INERTIA_SPEED_SCALE = 0.12;  // per m/s: drift inertia grows with speed
-    private static final double TURN_DRAG_COEFF = 0.06;      // turning bleeds speed: decel = coeff × speed × |yawRate| (gripped + drift; not massScaled, grip decel is mass-independent)
+    // Low-speed static stick (wheeled only): below these thresholds with no drive / foot-brake and a
+    // slope the coast drag can hold, the body snaps to rest. Stops the 20 Hz yaw limit cycle that the
+    // explicit per-patch Coulomb projection otherwise leaves after stopping (docs §14.6).
+    private static final double STICK_SPEED = 0.35;         // m/s
+    private static final double STICK_OMEGA = 0.45;         // rad/s
+    // Wheeled friction ellipse: lateral demand is relaxed by this factor. 1.0 (an explicit one-tick
+    // cancellation of each patch's own vLat) over-shoots because the four patches also share the yaw
+    // inertia; ordinary 4-8 degree cornering produced a 20 Hz yaw/force limit cycle. 0.5 gives a calm
+    // corner with the same steady radius (probe: 4 deg @8m/s R=33.2m vs geometry 33.1m, no saturation).
+    private static final double LAT_SOLVE_RELAX = 0.5;
+    // Four-wheel steering: rear angle is opposite, with tan(rear) = REAR_STEER_RATIO * tan(front).
+    // The front full lock is divided by (1+ratio) so tan(front)+tan(rear) stays wheelbase/turningRadius
+    // (m12 keeps 8 m: front 24.0 deg, rear 7.6 deg, instead of both axles at 16.1 deg).
+    private static final double REAR_STEER_RATIO = 0.30;
     private static final double STEER_RAMP_RATE = 3.0;       // rad/s^2, linear steering-rate ramp (gripped, no instant lock)
     private static final double STEER_COUNTER_RAMP_RATE = 3.0; // rad/s^2, ramp when counter-steering (wheel not back to center yet; same as base for now, tunable separately)
     private static final double GRAVITY = 9.81;            // m/s^2
-    private static final double SLIP_DECAY_RATE = 0.8;     // 1/s, accumulated steering load bleeds off when the wheel is released (slow: rapid taps keep it climbing)
-    private static final double SLIP_CAP = 4.0;            // G, clamp on the accumulated steering load
-    private static final double DRIFT_MIN_TIME = 0.4;      // s, a fresh drift cannot exit until the slide has had time to develop
-    private static final double DRIFT_SLIDE_FULL_G_DEG = 50.0; // slide angle that counts as 1.0 slide-G
-    private static final double GRIP_RECOVERY = 3.0;       // 1/s, exponential ease rate for realigning the velocity direction to the heading after a drift
+
+    // --- Look steering ("steer with view", e.g. halo_electronic_devices) ------------------------------
+    // The driver's LOOK yaw (player yRot) becomes the target heading; the hull turns toward it within the
+    // SAME speed/turn-radius/grip authority as keyboard steering, and A/D are ignored while driving.
+    // On tyres the friction model turns toward the view by giving the steering wheels a target angle
+    // proportional to the heading error; tracks steer with a P-D target yaw rate for their left/right
+    // drive differential. In reverse the nose still tracks the view while S drives backwards.
+    private static final double VIEW_STEER_GAIN = 2.5;          // 1/s: desired yaw rate per radian of heading error
+    private static final double VIEW_STEER_DAMP = 0.40;         // damping on the current yaw rate (prevents overshoot)
+    private static final float VIEW_STEER_FULL_DEG = 45.0f;     // heading error at which front wheels visually reach full lock
+    private static final float VIEW_STEER_DEADBAND_DEG = 0.75f; // look-offset below this counts as aligned
+    private double viewSteerRate;                               // rad/s, the view-steer target rate computed this tick
 
     // --- Handbrake (driver holds the jump key / SPACE) ---
     // The clutch is out, so the engine no longer drives the wheels and drops to idle (the third
-    // engine-speed state in updateEngineSpeed), while the locked rear axle forces the tires into the
-    // drift state even without the slip build-up a normal drift needs. The handbrake's own
-    // deceleration is deliberately a fraction of the foot brake: it locks the rear axle only, not
-    // all four wheels. Lateral grip is cut while it is held, so a steered handbrake keeps sliding
-    // instead of scrubbing the slide off at the normal braking rate.
-    private static final double HANDBRAKE_BRAKE_RATIO = 0.55;   // x brakeAccel()
-    private static final double HANDBRAKE_LATERAL_GRIP = 0.35;  // x brakeAccel() lateral bleed while held
+    // engine-speed state in updateEngineSpeed). In the friction solver ALL contact patches (four wheeled
+    // tyres, four track patches) become SLIDING friction patches: one force opposite the contact-point
+    // slip velocity, capped by lockCap (wheeled friction-ellipse boundary along the slip / track capLon). The direction of that vector
+    // is set by the contact velocity, NOT by the steering angle - a locked tyre cannot steer, so holding
+    // the handbrake gives no normal directional control (the car skids on its momentum until it stops).
     private static final int HANDBRAKE_SMOKE_COUNT = 2;         // minimum smoke per wheel in a straight-line lock-up
 
     // --- Track physics ("vehicle_track", docs/new-physics.md §11) ---
-    // A tracked chassis steers by DRIVING its two tracks at different speeds, not by pointing wheels.
-    // The model here is a skid-steer one: the body's forward speed is the mean of the two track speeds
-    // and its yaw rate is their difference over the track gauge. Steering is therefore available at a
-    // standstill (with a dual-flow transmission, where the steering unit is a separate hydraulic flow
-    // that counter-rotates the tracks), and it costs longitudinal thrust because the engine feeds both
-    // the drive and the steering pumps.
+    // Tracks are four contact patches on the same rigid-body friction solver as tyres, but they keep
+    // SEPARATE longitudinal/lateral caps (the tyre friction ellipse is not used - see updateFrictionPhysics).
+    // Steering is a left/right DRIVE DIFFERENTIAL (a torque request, clamped by each patch's longitudinal cap):
+    // dual-flow transmissions can counter-rotate at a standstill, clutch-and-brake units need road
+    // speed. The steering pump's thrust share (`trackDriveEfficiency`) still applies.
     private static final double TRACK_STEER_OMEGA = 1.1;       // rad/s at full dual-flow steering authority (~63 deg/s)
     private static final double TRACK_STEER_IDLE = 0.5;        // fraction of that authority at zero throttle (steering pump at idle)
     private static final double TRACK_PIVOT_SPEED = 1.0;       // m/s below which a steered track vehicle is pivoting, not turning
-    private static final double TRACK_SCRUB = 1.0;             // m/s^2 of speed lost per rad/s of yaw (tracks scrub sideways)
-    private static final double TRACK_BRAKE_STEER_DECEL = 3.5; // m/s^2 extra drag while brake-steering (no dual flow)
     private static final double TRACK_STEER_POWER_SPLIT = 0.35; // fraction of drive thrust the steering pumps take at full yaw
-    // rad/s of yaw a FULL thrust imbalance produces (one side driving, the other gone): see trackDriveAsymmetry.
-    private static final double TRACK_ASYM_OMEGA = 0.9;
-    private static final double TRACK_LONGITUDINAL_GRIP_SCALE = 1.30; // tracks pass ~30% more thrust than the tyre figure
     private static final double TRACK_DEFAULT_GAUGE = 2.7;     // blocks, fallback when the chassis declares no track locators
 
     // --- Model animation (client-side visuals, see docs/m12-animation.md) ---
@@ -199,7 +213,61 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             new Vec3(+WHEEL_HALF_X, 0.0, -DEFAULT_WHEELBASE / 2.0));
     private static final double DEFAULT_VISUAL_WHEEL_RADIUS = 0.7;    // blocks, effective rolling radius for the spin
     private static final float STEER_SMOOTH_RATE = 8.0f;              // 1/s, front-wheel visual steer follow rate
-    private static final double TILT_RATE = 4.0;                      // 1/s, visual pitch/roll smoothing
+    // The old first-order "visual smoothing" rate. Since the attitude-inertia rewrite it is NOT used to
+    // move the rendered angle; it only computes the legacy "wanted step" that the low-contact latch
+    // detector watches for reversal.
+    private static final double TILT_RATE = 4.0;
+    // ATTITUDE INERTIA (2026-12-27): pitch/roll is a real angular state (angle + angular velocity), not a
+    // first-order snap to the fitted angle. The terrain fit + G-force lean gives an EQUILIBRIUM angle; a
+    // critically damped angular spring (same target frequency for every chassis) pulls the hull toward
+    // it, using the chassis' own mass/roll-geometry moment of inertia. In the air there is no spring:
+    // the angular velocity at takeoff is simply preserved. Winch / throttle righting are commanded
+    // angular targets; the friction tumble drives the angular velocity toward its rolling constraint.
+    private static final double ATTITUDE_SPRING_OMEGA = 8.0; // rad/s, critical spring target frequency
+    private static final double ATTITUDE_DAMPING_RATIO = 1.0; // critical = no artificial rebound
+    private static final float ATTITUDE_MAX_RATE = 360.0f; // deg/s safety cap on the ground-fit spring
+    private static final double ROLL_TUMBLE_RATE_GRIP = 20.0; // 1/s, contact friction pulls omega to rolling w
+    // ONLY a probe that found no block falls under uniform acceleration g=ROLL_PROBE_FALL_G blocks/s^2. This is
+    // a vertical acceleration of the missing probe point, converted to angular acceleration with the fit
+    // Jacobian; no spring/damping/rate cap is applied while it is falling. Terrain RISING stays on the
+    // normal fast spring above (the previous global 8->6 / 360->120 tuning was reverted at user request).
+    // Follow-ups (user): g 5 -> 3 -> 0.7 -> 10 blocks/s^2. The Jacobian lever is floored at
+    // ROLL_PROBE_FALL_MIN_LEVER so alpha cannot blow up when the missing
+    // probe's vertical Jacobian approaches zero (pitch/roll near 90 deg: jp/jr -> 0, old alpha=5/jp
+    // reached thousands..500000 deg/s^2). alphaMax = 10 / 0.02 = 500 deg/s^2.
+    private static final double ROLL_PROBE_FALL_G = 10.0; // blocks/s^2, falling-probe uniform fall
+    private static final double ROLL_PROBE_FALL_MIN_LEVER = 0.02; // blocks/deg floor for the fit Jacobian
+    // THROTTLE RIGHTING force (2026-12-27): linear in road speed - maximum at 0, zero at 16 km/h (HUD).
+    // 2026-12-28 user: throttle righting time should be about 5 seconds. Calibrated against the 20Hz
+    // spring+rollDetectionFace model at the logged sideways pose (-179deg pitch, 63deg roll): 0.0225
+    // recovered in ~1.6s, 0.014 in 2.0s, now 0.0021 (effective wn=8*sqrt(scale)=0.367 rad/s, still
+    // critical) takes ~4.95s. Speed fade to 0 at 16 km/h unchanged.
+    private static final double ROLL_THROTTLE_RIGHT_SPEED = 16.0 / 3.6; // m/s = 16 km/h on the HUD
+    private static final double ROLL_THROTTLE_RIGHT_STRENGTH = 0.0021; // torque scale at speed0 (wn_eff~.367)
+    // LANDING SUSPENSION INERTIA (2026-12-28 user: after airborne landing, attitude change should have
+    // inertia causing the suspension to rock). For a real landing (rising edge, impact >=1 m/s, NORMAL),
+    // run the ground spring under-damped (zeta .35 vs critical) for 1.8 s: attitude/momentum overshoots
+    // once or twice and decays (exp(-0.35*8*t): 6% left at 1 s, ~1% at 1.8 s). During the window the
+    // NORMAL instant-raise snap is held off so this spring can actually rock; afterwards normal critical
+    // spring / snap resumes. Rolled landings keep the rolled law.
+    private static final double LANDING_SUSPENSION_DAMPING_RATIO = 0.35;
+    private static final int LANDING_SUSPENSION_TICKS = 36; // 1.8 s at 20 Hz
+    private static final double LANDING_SUSPENSION_MIN_IMPACT = 1.0; // m/s fall speed (~2 ticks of free fall)
+    // VERTICAL SUSPENSION BOUNCE (2026-12-28 user: suspension should also move up and down). Purely
+    // VISUAL offset added to the rendered body, first/third-person anchors and light origin; collision,
+    // OBB and physics stay at getY(). At landing the body gets a downward velocity proportional to
+    // impact (blocks/s), then a damped vertical oscillator: wn=10 rad/s, zeta=.28 (period ~.65s,
+    // envelope 6% after 1s), integrated 4 sub-steps per tick. Same 1.8s landing window; zeroed at end.
+    private static final double LANDING_BOUNCE_OMEGA = 10.0; // rad/s
+    private static final double LANDING_BOUNCE_ZETA = 0.28;
+    private static final double LANDING_BOUNCE_VEL_PER_IMPACT = 0.10; // (blocks/s) per (m/s impact)
+    private static final double LANDING_BOUNCE_MIN_VEL = 0.15; // blocks/s
+    // 2026-12-29 (user: "从高处摔落到底面时悬挂应该因惯性上下弹"): the old 1.00 cap flattened every
+    // impact >=10 m/s into the same ~10 cm squat, so a big drop bounced exactly like a small hop.
+    // At 2.50 the compression SCALS with the fall (0.10 x impact -> ~14-25 cm for 15-25 m/s drops,
+    // i.e. falls from ~10-30 blocks) while small landings stay unchanged; zeta=.28 still rings 2-3
+    // times inside the 1.8 s window.
+    private static final double LANDING_BOUNCE_MAX_VEL = 2.50; // blocks/s
     // Degrees of body lean per g is DATA (`roll.angle per g`): it is the parameter an author actually tunes
     // per vehicle, so it lives in BaseVehicleData.rollAnglePerG (default 6.0) and is scaled by
     // REF_MASS/mass in tiltDegPerG(). It is a VISUAL quantity - see docs/new-physics.md §7.
@@ -271,9 +339,20 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private double lockMaxRatio = 0.7;         // lock retained at max speed
     private double reliability = 0.0;          // damage reduction (fraction, can be negative)
     private double tankSize;                   // fuel capacity, base + attachments (fuel system: S2)
-    private double maxLateralG = 1.0;          // tire grip limit - drift entry threshold
+    // Friction coefficients (docs/new-physics.md §14). WHEELED tyres: friction ELLIPSE with semi-axes
+    // lateralFriction (lateral) and longitudinalFriction (longitudinal); data has lateral slightly larger
+    // (the lateral cap is not the total anymore). TRACKS: both are independent caps (longitudinal >
+    // lateral, so the left/right drive differential can pivot in place). Cap = coefficient * normal load.
+    private double longitudinalFriction = 0.8;
+    private double lateralFriction = 1.0;
+    // Chassis `drive torque bias` (wheeled AWD): 0 = frontmost driven wheel, 1 = rearmost, 0.5 = balanced.
+    private double driveTorqueBias = 0.5;
     private double overcomingHeights = 2.0;    // tire max climb -> maxUpStep
     private List<StabilityNode> electronicStability = List.of(); // drift slide-angle -> with-turn steering sensitivity (electronic stability; empty = off)
+    // Halo-style look steering: an equipped part with "steer with view": true (halo_electronic_devices).
+    // When on, the driver's steering target is their LOOK yaw instead of A/D, and A/D are ignored while
+    // driving. W/S (zza) still drive throttle/brake/reverse unchanged. See docs/new-physics.md §13.
+    private boolean steerWithView;
     private List<AccelPhase> accelerationPhases = List.of(new AccelPhase(0, 2.5), new AccelPhase(100, 0));
     private String fuel = "";                  // engine fuel type
     private double maxFuelConsumption;         // engine max fuel use (mb/tick)
@@ -489,9 +568,51 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return null;
     }
 
-    // Full-lock front-wheel visual angle, from the chassis turning radius (bicycle model).
+    // Whether the steering locators include a front (z>0) / rear (z<0) axle.
+    private boolean hasFrontSteeringWheels() {
+        for (Vec3 t : this.turningWheelLocators) {
+            if (t != null && t.z > 0.05) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasRearSteeringWheels() {
+        for (Vec3 t : this.turningWheelLocators) {
+            if (t != null && t.z < -0.05) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean steersBothAxles() {
+        return this.hasFrontSteeringWheels() && this.hasRearSteeringWheels();
+    }
+
+    // Full-lock FRONT visual steer angle, in degrees, from the chassis turning radius (bicycle model).
+    // A four-wheel-steer chassis (m12: locators on both axles) counter-steers its rear by only
+    // REAR_STEER_RATIO of the front tan: front tan = (wheelbase / turnRadius) / (1 + ratio), rear =
+    // atan(ratio * front tan). Sum of the two tans is unchanged, so the authored radius is preserved
+    // (m12 8 m: front 24.0 deg + rear 7.6 deg; previously both axles at 16.1 deg). Front-only chassis
+    // (m274) are unchanged: atan(wheelbase / turnRadius).
     private float steerMaxDeg() {
-        return (float) Math.toDegrees(Math.atan(this.wheelbase / this.turnRadius));
+        double tan = this.wheelbase / this.turnRadius;
+        if (this.steersBothAxles()) {
+            tan /= 1.0 + REAR_STEER_RATIO;
+        }
+        return (float) Math.toDegrees(Math.atan(tan));
+    }
+
+    // Renderer entry point: the visual rear steering angle (radians, signed like `getSteerAngle`) for a
+    // given signed front angle. On a 4WS chassis tan(rear) = REAR_STEER_RATIO * tan(front); otherwise the
+    // caller's legacy rear angle (the same magnitude, opposite visual sign) is returned unchanged.
+    public float rearSteerRadFromFrontRad(float frontSteerRad) {
+        if (!this.trackPhysics && this.steersBothAxles()) {
+            return (float) Math.atan(Math.tan(frontSteerRad) * REAR_STEER_RATIO);
+        }
+        return frontSteerRad;
     }
 
     // Speed damping factor for the steering: 1.0 below the lock trigger speed, linearly down to
@@ -665,8 +786,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private float velocityYaw;   // horizontal direction of travel (degrees)
     private double yawRate;      // rad/s, heading angular velocity (steering inertia)
     private boolean drifting;    // grip lost, sliding
-    private boolean handbrake;   // driver holds SPACE this tick: clutch out + rear axle locked
+    private boolean handbrake;   // driver holds SPACE this tick: clutch out + ALL tyres locked (sliding)
     private boolean braking;     // driver is braking this tick: S forward, W in reverse, or handbrake
+    private boolean brakeLockActive;  // foot brake exceeded the tyres' grip on a no-ABS chassis this tick: ALL tyres locked (sliding) + wheels visually frozen
     private boolean remoteBraking;    // client-only: brake state received for a non-locally-controlled vehicle
     private boolean lastSentBraking;  // server-only: edge detection for VehicleBrakeStatePayload
     // Server-only edge detection for the remote motion state. A plain packet is used because the class is
@@ -832,7 +954,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private float visualRoll;        // degrees, client-side total tilt (terrain + G-force), lean
     private float prevVisualPitch;   // degrees, for partial-tick interpolation
     private float prevVisualRoll;    // degrees, for partial-tick interpolation
-
+    private double attitudeInertiaPitch = 1.0; // kg*m^2 about local X (pitch), mass + roll geometry
+    private double attitudeInertiaRoll = 1.0;  // kg*m^2 about local Z (roll/lean)
 
     // Per-render-frame smoothing of the wheel terrain-adaptation lift (model units), keyed by the wheel
     // binding slot name. 0.25 = ~4 frames to catch up; prevents a tyre teleporting when it steps onto a
@@ -1022,6 +1145,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.prevVisualPitch = this.visualPitch;
             this.prevVisualRoll = this.visualRoll;
             }
+        // Per-instance TUNE ("载具调教"): read before the first resolve so applyResolvedAttributes
+        // folds the notches into the effective fields on the very first tick.
+        if (tag.contains("tuning")) {
+            this.tuning.load(tag.getCompound("tuning"));
+            this.tuningPristine = false;
+        }
 
     }
 
@@ -1071,6 +1200,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             tag.putFloat("repair pool", this.repairPool);
         }
         tag.putDouble("fuel", this.fuelLevel);
+        // Per-instance TUNE ("载具调教"): rides with the vehicle entity (see VehicleTuning).
+        tag.put("tuning", this.tuning.save());
         if (this.faultMask != 0) {
             tag.putInt("faults", this.faultMask);
         }
@@ -1146,20 +1277,27 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // Copy the chassis + attachment aggregated attributes onto the instance fields used by physics
     // and rendering (both sides resolve, so the local driver's prediction uses them too).
     private void applyResolvedAttributes(ResolvedVehicle v) {
-        this.mass = Math.max(0.1, v.mass());
+        this.baseMass = Math.max(0.1, v.mass());
+        this.mass = this.baseMass;
         this.maxHealth = (float) Math.max(1.0, v.health());
         this.turnRadius = Math.max(0.5, v.base().turningRadius() * v.turnRadiusMultiplier());
         this.lockTriggerRatio = v.lockTriggerRatio();
-        this.lockMaxRatio = v.lockMaxRatio();
+        this.baseLockMaxRatio = v.lockMaxRatio();
+        this.lockMaxRatio = this.baseLockMaxRatio;
         this.reliability = v.reliability();
         this.tankSize = v.tankSize();
         if (this.fuelLevel > this.tankSize) {
             this.fuelLevel = Math.max(0.0, this.tankSize); // the pack shrank the tank
         }
-        this.maxLateralG = Math.max(0.1, v.maxLateralG());
+        this.longitudinalFriction = Math.max(0.01, v.longitudinalFriction());
+        this.lateralFriction = Math.max(0.01, v.lateralFriction());
+        this.baseDriveTorqueBias = Mth.clamp(v.base().driveTorqueBias(), 0.0, 1.0);
+        this.driveTorqueBias = this.baseDriveTorqueBias;
         this.overcomingHeights = Math.max(0.1, v.overcomingHeights());
         this.startupTicksTotal = Math.max(0, v.startupTicks());
         this.electronicStability = v.electronicStability();
+        this.baseSteerWithView = v.steerWithView();
+        this.steerWithView = this.baseSteerWithView;
         this.accelerationPhases = v.accelerationPhases();
         this.fuel = v.fuel();
         this.maxFuelConsumption = v.maxFuelConsumption();
@@ -1185,7 +1323,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // The rollover box: the locator quad (above) raised by `roll.height`, with the mass centre that
         // picks the detection face. See the ROLL_* block further down.
         this.rollHeight = Math.max(BaseVehicleData.MIN_ROLL_EXTENT, v.base().rollHeight());
-        this.rollMassCenter = v.base().rollMassCenter();
+        this.baseRollMassCenter = v.base().rollMassCenter();
+        this.rollMassCenter = this.baseRollMassCenter;
 
         if (this.trackPhysics) {
             if (!v.base().trackLocators().isEmpty()) {
@@ -1195,6 +1334,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.steeringAxisLocal = centroidXZ(this.wheelLocators);
             this.trackGauge = Math.max(0.3, trackGaugeOf(this.wheelLocators));
         }
+        this.updateAttitudeInertia();
         // Engine audio block, straight off the equipped engine part's `sound` field. Only an ENGINE carries
         // one, so this is silent unless a real engine is fitted - and swapping engines swaps the loop set
         // with no extra bookkeeping (the client keys its sound off this spec). Scan by partType: equipped
@@ -1220,7 +1360,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // a gearbox can never leave a gear index the new one does not have (docs §2.8). Compared by
         // value, not identity: resolve() builds a fresh Powertrain per call, so an identity check would
         // also fire when an unrelated part (a bumper) is swapped. The records compare structurally.
-        if (!Objects.equals(v.powertrain(), this.powertrain)) {
+        if (!Objects.equals(v.powertrain(), this.basePowertrain)) {
+            this.basePowertrain = v.powertrain();
             this.powertrain = v.powertrain();
             this.gear = 1;
             this.reverseGear = 1;
@@ -1230,14 +1371,212 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.turboShaft = 0.0;
             this.displayRpm = 0.0;
         }
+        // Fold the per-instance TUNE ("载具调教") into the effective fields; every resolve re-bases
+        // the notches on the freshly resolved pack values.
+        this.applyTuning();
 
         // Server-side diagnostic: confirms the resolved stability curve. Empty [] = the electronics
         // part isn't loaded/equipped (a stale config/haloomnimotive/packs copy without the new file).
         if (!this.level().isClientSide && HaloOmniMotive.LOGGER.isDebugEnabled()) {
             HaloOmniMotive.LOGGER.debug("vehicle_wheel '{}' resolved: mass={}kg grip={}g topSpeed={}km/h electronicStability={}",
-                    this.entityData.get(VEHICLE), (int) this.mass, this.maxLateralG,
+                    this.entityData.get(VEHICLE), (int) this.mass,
+                    Math.max(this.lateralFriction, this.longitudinalFriction),
                     (int) this.getMaxSpeedKmh(), this.electronicStability);
         }
+    }
+
+    // Fold the current TUNE notches ("载具调教") into the EFFECTIVE fields the physics reads. Runs
+    // after every resolve (the pack's resolved values are the BASE) and whenever a notch set arrives
+    // (console apply on the server / VehicleTunePayload on the driver's client). Idempotent.
+    private void applyTuning() {
+        // A never-tuned vehicle keeps its authored high-speed lock, expressed on the slider's own
+        // 0 = 不锁 .. 10 = 锁死 scale, instead of starting at 0 and silently changing the handling.
+        if (this.tuningPristine) {
+            this.tuning.steerLock = Math.round((float) ((1.0 - this.baseLockMaxRatio) / VehicleTuning.LOCK_STEP));
+        }
+        // High-speed steering lock.
+        this.lockMaxRatio = this.tuning.lockMaxRatio();
+        // Drive torque distribution (驱动重心): the front/rear share of the drive demand.
+        this.driveTorqueBias = this.tuning.driveTorqueBias(this.baseDriveTorqueBias);
+        // ONE electronics master switch (user: "电子设备全部合为一个"): traction control + ABS + the
+        // drift stability curve + the halo view steering all follow it. A vehicle with no electronic
+        // part cannot switch it on.
+        boolean hasElectronics = !this.electronicStability.isEmpty() || this.baseSteerWithView;
+        this.electronicsActive = this.tuning.electronicsOn && hasElectronics;
+        this.steerWithView = this.baseSteerWithView && this.tuning.electronicsOn;
+        this.tunedTcCut = this.tuning.tcMaxCut();
+        this.tunedAbsLimit = this.tuning.absLimit();
+        this.brakeBiasFront = this.tuning.brakeBiasFront();
+        this.frontLatFactor = this.tuning.frontLatFactor();
+        this.rearLatFactor = this.tuning.rearLatFactor();
+        // Ballast: the blocks sit at the chassis ends, LOW (rollHeight x 0.25), so adding weight both
+        // moves the mass centre out and drops it; the total mass drives the mass-scaled accel/brake/
+        // coast and the rollover inertia. Same clamps as the pack parser (PackManager).
+        double ballast = this.tuning.ballastKg();
+        double total = Math.max(50.0, this.baseMass + ballast);
+        this.mass = total;
+        double halfX = 0.05;
+        double halfZ = 0.05;
+        for (int i = 0; i < this.wheelLocators.size(); i++) {
+            Vec3 p = this.wheelLocators.get(i);
+            if (p == null) {
+                continue;
+            }
+            halfX = Math.max(halfX, Math.abs(p.x));
+            halfZ = Math.max(halfZ, Math.abs(p.z));
+        }
+        double mountY = this.rollHeight * VehicleTuning.BALLAST_MOUNT_HEIGHT_RATIO;
+        double frontM = this.tuning.ballastFront * (double) VehicleTuning.BALLAST_KG_PER_NOTCH;
+        double rearM = this.tuning.ballastRear * (double) VehicleTuning.BALLAST_KG_PER_NOTCH;
+        Vec3 base = this.baseRollMassCenter;
+        double cgX = base.x * this.baseMass / total; // the ballast is on the centreline: no x shift
+        double cgY = (base.y * this.baseMass + (frontM + rearM) * mountY) / total;
+        double cgZ = (base.z * this.baseMass + (frontM - rearM) * halfZ) / total;
+        this.rollMassCenter = new Vec3(
+                Mth.clamp(cgX, -halfX * 0.98, halfX * 0.98),
+                Mth.clamp(cgY, 0.05, Math.max(0.06, this.rollHeight - 0.05)),
+                Mth.clamp(cgZ, -halfZ * 0.98, halfZ * 0.98));
+        // Gear ratios x final drive x turbo spool points: rebuild the EFFECTIVE Powertrain from the
+        // resolved base when any of them is tuned; otherwise it IS the base.
+        if (this.basePowertrain != null) {
+            Powertrain pt = this.basePowertrain;
+            int gears = pt.gearCount();
+            boolean gearsTuned = this.tuning.finalDrive != 0;
+            for (int i = 0; i < Math.min(gears, VehicleTuning.MAX_GEARS); i++) {
+                if (this.tuning.gear[i] != 0) {
+                    gearsTuned = true;
+                    break;
+                }
+            }
+            TurboSpec turbo = pt.turbo();
+            boolean turboTuned = turbo != null
+                    && (this.tuning.turboFront != 0 || this.tuning.turboBack != 0);
+            if (gearsTuned || turboTuned) {
+                java.util.List<Double> ratios = new ArrayList<>(gears);
+                for (int g = 1; g <= gears; g++) {
+                    int notch = g - 1 < VehicleTuning.MAX_GEARS ? this.tuning.gear[g - 1] : 0;
+                    ratios.add(Math.max(0.05, pt.gearbox().ratio(g) * (1.0 + notch * 0.05)));
+                }
+                double finalDrive = Math.max(0.05,
+                        pt.gearbox().finalDrive() * (1.0 + this.tuning.finalDrive * 0.05));
+                Gearbox box = new Gearbox(ratios, finalDrive, pt.gearbox().reverseRatio(),
+                        pt.gearbox().shiftTimeTicks(), pt.gearbox().reverseRatios());
+                if (turboTuned) {
+                    // 前段 = where boost starts (spin up), 后段 = where it tops out (full boost);
+                    // spin-up stays strictly below full boost no matter where the notches land.
+                    double spinUp = Mth.clamp(turbo.spinUpRatio() + this.tuning.turboFront * 0.01, 0.0, 0.95);
+                    double full = Mth.clamp(turbo.fullBoostRatio() + this.tuning.turboBack * 0.01,
+                            spinUp + 0.05, 1.0);
+                    turbo = new TurboSpec(turbo.boostGain(), spinUp, full, turbo.lagSeconds(),
+                            turbo.dumpLagSeconds(), turbo.coastSeconds(), turbo.shiftDrop());
+                }
+                this.powertrain = new Powertrain(pt.engine(), box, pt.wheelRadius(), turbo, pt.efficiency());
+            } else {
+                this.powertrain = this.basePowertrain;
+            }
+        }
+        this.updateAttitudeInertia();
+    }
+
+    // Gear for a road speed with the TUNED red/blue lines. Untuned it is exactly the pure speed table
+    // (Powertrain.gearFor). With a red/blue gap the walk becomes hysteresis: up through the RED line,
+    // down through the BLUE line, so the box cannot flutter on one boundary. updateGear's load-aware
+    // scheduling operates on whatever this returns.
+    private int tunedGearFor(double speedMs) {
+        Powertrain pt = this.powertrain;
+        if (pt == null) {
+            return 1;
+        }
+        if (!this.tuning.shiftTuned()) {
+            return pt.gearFor(speedMs);
+        }
+        double redRpm = pt.shiftUpRpm() + this.tuning.shiftRed * VehicleTuning.RED_BLUE_RPM_STEP;
+        double blueRpm = redRpm + this.tuning.shiftBlue * VehicleTuning.RED_BLUE_RPM_STEP;
+        int n = pt.gearCount();
+        double v = Math.abs(speedMs);
+        int g = Mth.clamp(this.gear, 1, n);
+        while (g < n && v >= pt.speedAtRpm(g, redRpm)) {
+            g++;
+        }
+        while (g > 1 && v < pt.speedAtRpm(g - 1, blueRpm)) {
+            g--;
+        }
+        return g;
+    }
+
+    // --- TUNE accessors: the studio console (StudioCmdBlockEntity.tuneInfo / requestTune) and the
+    // VehicleTunePayload handler read/adopt the notch set through these. ---
+    public int[] tuningNotches() {
+        return this.tuning.toArray(this.powertrain != null ? this.powertrain.gearCount() : 0);
+    }
+
+    public void applyTuningNotches(int[] notches) {
+        this.tuning.fromArray(notches);
+        this.tuningPristine = false;
+        this.applyTuning();
+    }
+
+    public boolean hasElectronicsPart() {
+        return !this.electronicStability.isEmpty() || this.baseSteerWithView;
+    }
+
+    public boolean hasTurboPart() {
+        return this.powertrain != null && this.powertrain.hasTurbo();
+    }
+
+    public int tuneGearCount() {
+        return this.powertrain == null ? 0 : Math.min(this.powertrain.gearCount(), VehicleTuning.MAX_GEARS);
+    }
+
+    public double tuneShiftUpRpm() {
+        return this.powertrain == null ? 0.0 : this.powertrain.shiftUpRpm();
+    }
+
+    public double tuneRedlineRpm() {
+        return this.powertrain == null ? 0.0 : this.powertrain.redline();
+    }
+
+    public double tuneBaseMass() {
+        return this.baseMass;
+    }
+
+    // Display bases for the console's slider value texts (percentages so the payload stays compact).
+    public int tuneLockMaxBasePct() {
+        return (int) Math.round(this.baseLockMaxRatio * 100.0);
+    }
+
+    public int tuneTurboSpinPct() {
+        TurboSpec turbo = this.basePowertrain == null ? null : this.basePowertrain.turbo();
+        return turbo == null ? 0 : (int) Math.round(turbo.spinUpRatio() * 100.0);
+    }
+
+    public int tuneTurboFullPct() {
+        TurboSpec turbo = this.basePowertrain == null ? null : this.basePowertrain.turbo();
+        return turbo == null ? 0 : (int) Math.round(turbo.fullBoostRatio() * 100.0);
+    }
+
+    // The drive-bias slider only exists when the wheels actually span a front/rear axle - a tracked
+    // hull or a single-axle layout has no "front drive vs rear drive" to shift (user: "如果驱动轮
+    // 不存在前后说法的话就不显示这个").
+    public boolean tuneDriveBiasCapable() {
+        if (this.trackPhysics) {
+            return false;
+        }
+        double minZ = 0.0;
+        double maxZ = 0.0;
+        for (int i = 0; i < this.wheelLocators.size(); i++) {
+            Vec3 p = this.wheelLocators.get(i);
+            if (p == null) {
+                continue;
+            }
+            if (i == 0) {
+                minZ = maxZ = p.z;
+            } else {
+                minZ = Math.min(minZ, p.z);
+                maxZ = Math.max(maxZ, p.z);
+            }
+        }
+        return maxZ - minZ > 0.1;
     }
 
     // Centre (x/z only; the steering axis is vertical) of the steering-wheel locators. The body yaws
@@ -1318,62 +1657,55 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return this.maxSpeed * 3.6;
     }
 
-    // --- Traction limit (when the tires break loose) ---------------------------------------------
-    //
-    // Until this existed the thrust model had NO friction limit: whatever the engine made went to the
-    // ground. On the flat that is invisible, but on a climb it produces the wrong picture. Standing on a
-    // slope, `driveAccel` asks for up to ~1.6 g while the tires can only ever pass mu*cos(theta) = 0.61 g,
-    // and the model happily applied the 1.6 g - so instead of the wheels spinning and the vehicle staying
-    // put, the vehicle held a speed the tires could not possibly have generated.
-    //
-    // The limit is a FORCE budget, so it is expressed as an acceleration and compared against what the
-    // throttle is demanding. Gravity's own pull down the slope is not a traction cost - it does not come
-    // through the contact patch - so it is left out of the demand; it just acts on the vehicle afterwards,
-    // which is what produces the "spinning wheels, vehicle not climbing" behaviour for free.
-    //
-    // Longitudinal traction available, as a multiple of the tire's `maximum lateral g`.
-    //
-    // 1.0: the authored figure IS the ceiling. It used to be 1.15, on the argument that a tire's
-    // longitudinal friction really is 10-30% above its lateral one, and that value was picked so that
-    // every shipped engine still GRIPPED on level ground - i.e. it existed to stop launches from spinning,
-    // not because the contact patch demanded it. Both halves of that are gone now:
-    //
-    //   - the demand at a launch is no longer the idle-torque figure, because the clutch may slip and hold
-    //     the crank at its torque peak (Powertrain.rpmUnderLoad), so a powerful vehicle asks for far more
-    //     than before and SHOULD break loose - that is the point of the feature (docs/grade.md §6.2);
-    //   - with the demand honest, a bonus multiplier on the ceiling only hid the real rule: tires pass
-    //     `mu * g * cos(theta)` and nothing more. Keeping the bonus would mean a vehicle whose launch
-    //     thrust exceeds its tire's own figure still reporting "gripping".
-    //
-    // The same number is used for the launch and the climb, which is what lets one section of the docs
-    // (docs/grade.md §6) cover both: the demand has two sources (thrust, gravity) and the ceiling has one.
-    //
-    // Tracks keep their own, higher figure below: a steel track's contact is not a pneumatic tire's, and the
-    // m808's 200:1 crawl gearing would otherwise spend its life spinning.
-    private static final double LONGITUDINAL_GRIP_SCALE = 1.0;
-
-    // Grip while the tires are already spinning, as a fraction of the longitudinal ceiling. A sliding tire
-    // grips LESS than a rolling one - that is the whole difference between static and kinetic friction, and
-    // it is what makes losing grip a trap rather than a nuisance: the force that broke the tires loose can
-    // no longer be passed once they have broken loose. Holding a slope therefore takes less throttle than
-    // recovering from a spin on it, which is exactly how a real car on a steep grade behaves.
-    private static final double SLIP_GRIP_FRACTION = 0.75;
-    // How much faster than road speed the wheels are shown turning while they slip. Purely visual: the
-    // wheels are the only readout of this state, so it has to be obvious (see updateWheelSpin).
+    // --- Tyre slip state (friction model, docs/new-physics.md §14) --------------------------------
+    // `wheelSpin` = "driving and the friction budget is saturated" (wheeled friction ellipse; for tracks
+    // also the low-speed throttle pivot). The flag feeds the tachometer free-rev (airborneRpm), the faster
+    // wheel animation via getWheelSpinRate() (engine displayRpm -> gear ratio -> tyre radius) and tyre smoke.
     private static final double SLIP_WHEEL_VISUAL_SCALE = 3.0;
-    // Smoke per wheel while slipping, matching a hard drift's count (which reaches 4 at 45 deg of slide).
     private static final int SLIP_SMOKE_COUNT = 3;
+    // LAUNCH SLIP VISUAL (2026-12-29 user: "轮胎空转的动画效果没做出来…只是没有动画"): on street
+    // tyres the m12's launch demand (~0.53 g) can never reach the ~1 g grip ceiling, so a floored
+    // launch showed FROZEN wheels (wheelSpin only fires at full saturation, e.g. drift tyres). A
+    // real launch slips the clutch: the driven wheels blur toward the ENGINE's rate, scaled by how
+    // CLOSE the demand is to the grip ceiling (launchSlipDemand) and fading out with road speed.
+    // Purely visual - the friction, smoke and damage stay physical.
+    private static final double LAUNCH_SLIP_FADE_SPEED = 6.0;  // m/s road speed where the visual slip is gone
+    private static final double LAUNCH_SLIP_MIN_PEDAL = 0.5;   // throttle below this never shows slip
+    private static final double LAUNCH_SLIP_MIN_DEMAND = 0.5;  // demand/ceiling below this is nowhere near slipping
 
-    private boolean wheelSpin;    // tires are slipping: they spin, the vehicle does not
+    private boolean wheelSpin;    // tyres are slipping: they spin, the vehicle does not
+    // The most-loaded driven patch's |fLonDemand|/capLon of the last friction solve (wheeled,
+    // pre-scale): 1.0 = sitting on the grip ceiling. Feeds the LAUNCH SLIP VISUAL only.
+    private double launchSlipDemand;
+    // Traction control (2026-12-28): vehicles with an electronic-devices stability curve get a SMALL
+    // drive-torque cut while the driven tyres slip (longitudinal tractionSlip) or the hull is drifting.
+    // tractionSlip deliberately excludes the forced `wheelSpin` of a tracked pivot-in-place request.
+    private boolean tractionSlip; // previous friction solve: anyDrive && anyLongSlip
+    private double tractionControlCut; // 0..tunedTcCut, smoothed; drive output is multiplied by 1-cut
+    private static final double TRACTION_CONTROL_ATTACK_RATE = 12.0; // 1/s exponential attack (~63% in 0.083s)
+    private static final double TRACTION_CONTROL_RELEASE_RATE = 4.0; // 1/s exponential release (~63% in 0.25s)
 
-    // Turn rate (rad/s) a spinning-wheel vehicle can still reach while the driver holds steering, i.e. the
-    // donut rate: 1.4 rad/s is about 80 deg/s, a full rotation in ~4.5 s. Deliberately below OMEGA_CAP, and
-    // it is reached through the normal steering ramp (3.0 rad/s^2), so the rotation winds up in ~0.5 s
-    // rather than snapping on.
-    //
-    // Note this is a floor on the TARGET rate, not a bypass of the ramp or of steerSpeedDamp - at the ~zero
-    // speed a wheelspin happens at, steerSpeedDamp is 1.0 anyway.
-    private static final double SPIN_TURN_OMEGA = 1.4;
+    // --- Vehicle TUNE ("载具调教", the studio console's second page; 2026-12-29) -------------------
+    // One notch set per vehicle instance, NBT-persisted ("tuning"); the console edits it, the driver's
+    // client adopts it via VehicleTunePayload so its prediction matches. BASE = what the pack resolved;
+    // applyTuning() folds the notches into the EFFECTIVE fields the physics already reads.
+    private final VehicleTuning tuning = new VehicleTuning();
+    // True until a tuning tag is loaded from NBT or an apply arrives: a pristine vehicle seeds its
+    // lock notch from the authored lockMaxRatio instead of starting at 0 (= 不锁).
+    private boolean tuningPristine = true;
+    private boolean baseSteerWithView;            // part-provided view steering, before the electronics switch
+    private double baseLockMaxRatio = 0.7;
+    private double baseMass = REF_MASS;
+    private Vec3 baseRollMassCenter = BaseVehicleData.DEFAULT_ROLL_MASS_CENTER;
+    private Powertrain basePowertrain;            // resolved, UNTUNED (drivetrain-change detection compares this)
+    private double baseDriveTorqueBias = 0.5;     // chassis driveTorqueBias, before the tune
+    private boolean electronicsActive = true;     // the master switch actually in force
+    private double tunedAbsLimit = 0.9;           // tuning.absLimit() (defaults = the shipped ABS 0.9)
+    private double tunedTcCut = 0.15;              // tuning.tcMaxCut() (defaults = the shipped TC 15%)
+    private double brakeBiasFront = 0.5;          // front share of the brake demand (rear gets the rest)
+    private double frontLatFactor = 1.0;          // oversteer/understeer lateral split (front x rear == 1)
+    private double rearLatFactor = 1.0;
+    private UUID lastDriverId;                    // server: re-send the tune when the driver changes
 
     // Braking deceleration (m/s^2): the reference brake at REF_MASS & grip 1.0 (BRAKE_REF) scaled by
     // the tire grip limit (a high-grip tire brakes harder; the offroad 0.8g reduces it), the weight
@@ -1389,13 +1721,6 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // stops (that coupling was a stop-gap before this field existed); 0 = no coast-down and no brakes.
     private double brakingEfficiencyScaled(double accel) {
         return accel * this.breakingEfficiency;
-    }
-
-    // Handbrake deceleration (m/s^2): the rear axle is locked, so it can only scrub a fraction of what
-    // the four-wheel foot brake can. Same grip/mass scaling as brakeAccel - a locked rear tire on a
-    // low-grip surface slows less, and more mass slows less.
-    private double handbrakeAccel() {
-        return this.brakeAccel() * HANDBRAKE_BRAKE_RATIO;
     }
 
     // Whether the driver is holding the handbrake. The key is the vanilla jump flag (SPACE by
@@ -1447,8 +1772,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     //
     //   pedal* = (drag + grade) / (thrust + drag)      // solved ONCE, at the moment of engage, then frozen
     //
-    // `drag` is the same NATURAL_DECEL the coast branch applies, and it appears on BOTH sides because the
-    // drive branch scales it by (1 - pedal) (see updateLongitudinal): a lifted pedal still winds the
+    // `drag` is the same NATURAL_DECEL the friction solver applies, and it appears on BOTH sides because
+    // the drive branch scales it by (1 - pedal) (see updateFrictionPhysics): a lifted pedal still winds the
     // drivetrain down, so holding a speed takes a small positive pedal rather than a knife edge at 0.
     //
     // Both sides run this from the same synced inputs (the driver's key + W/S axis + the vehicle's own
@@ -1518,7 +1843,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     }
 
     // The pedal that carries the vehicle at exactly its CURRENT speed: the thrust has to pay for the
-    // drivetrain drag (the (1 - pedal) term in updateLongitudinal) and the slope, and nothing else.
+    // drivetrain drag (the (1 - pedal) term in updateFrictionPhysics) and the slope, and nothing else.
     // Solved once, when the hold engages; from then on it is frozen - that is what makes a hill cost speed
     // instead of being corrected.
     private double holdPedal() {
@@ -1527,7 +1852,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         if (thrust <= 0.0) {
             return 0.0;
         }
-        return Mth.clamp((drag + this.gradeResistance()) / (thrust + drag), 0.0, 1.0);
+        // The friction solver's drag is `NATURAL_DECEL * (1 - pedal)` (see updateFrictionPhysics); it is
+        // zero at a standstill because a contact patch that is not moving has no slip to dissipate. Hold
+        // the pedal at zero there so engaging the assist from rest does not creep; the slope piece is the
+        // same `g * tan(theta)` the solver applies (gradeResistance also carries the old rolling term).
+        if (this.speed < 0.05) {
+            return 0.0;
+        }
+        return Mth.clamp((drag + this.slopeAccel()) / (thrust + drag), 0.0, 1.0);
     }
 
     // The thrust ONE UNIT OF PEDAL is worth, WITHOUT the shift torque cut. The hold solves its pedal
@@ -1556,83 +1888,6 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // The pedal the assist is holding, 0..1 (0 when inactive).
     public double getCruisePedal() {
         return this.cruiseActive ? this.cruisePedal : 0.0;
-    }
-
-    // The most tractive acceleration the tires can pass, m/s^2, on the slope the wheels are standing on.
-    //
-    // Newton along the normal: N = m*g*cos(theta), so the friction ceiling is mu*m*g*cos(theta) and the
-    // acceleration it can produce is mu*g*cos(theta) - mass cancels, exactly as it does for the grade
-    // resistance itself. On the flat that is the familiar mu*g (0.8 g for the offroad tire, matching
-    // brakeAccel's own ceiling, which is why braking and traction agree about what the tires can do).
-    //
-    // Uses the RAW terrain pitch, the same value the grade resistance uses, so the two cannot disagree
-    // about which slope they are talking about.
-    private double tractionLimitAccel() {
-        double gripScale = this.trackPhysics ? TRACK_LONGITUDINAL_GRIP_SCALE : LONGITUDINAL_GRIP_SCALE;
-        if (!this.terrainPitchValid) {
-            return this.gripLimit() * GRAVITY * gripScale; // no slope measured yet: assume flat
-        }
-        double clamped = Math.max(-GradePhysics.MAX_GRADE_DEG,
-                Math.min(GradePhysics.MAX_GRADE_DEG, this.terrainPitch));
-        double cos = Math.cos(Math.toRadians(clamped));
-        return this.gripLimit() * GRAVITY * gripScale * cos;
-    }
-
-    // Whether the tires can pass what is being asked of them, and the drive force they actually deliver.
-    //
-    // `driveAccel` is what the drivetrain makes available; `gradeAccel` is gravity's pull ALONG the slope
-    // (+ = uphill). Both are accelerations, and the contact patch has to supply BOTH: one to hold the
-    // vehicle against the slope, one to actually push it.
-    //
-    // THAT SUM IS THE WHOLE POINT, and leaving the grade out was the bug. On a climb the drivetrain's own
-    // demand can be small while the slope is enormous - a vehicle stuck on a 35 degree grade in 1st at
-    // walking pace asks for only ~5 m/s^2 of thrust while the grade needs ~6.9 to be held at all. Compared
-    // against the tires alone that reads "not slipping", which is exactly wrong: the tires are being asked
-    // for ~12 m/s^2 and can pass 7.4, so they break loose and the vehicle does not move. Counting the grade
-    // makes the reported symptom (stuck on a slope, wheels spinning) come out of the model instead of being
-    // special-cased.
-    //
-    // The delivered force is capped at the slip ceiling and then the grade is subtracted by the caller
-    // (applyGrade), so a break-loose on a steep enough slope yields a net of zero/negative and the vehicle
-    // stays put - while `wheelSpin` is true, which is what drives the wheel rotation, the free-revving
-    // engine and the smoke.
-    //
-    // Sets `wheelSpin`, which the wheel animation, the engine speed and the tire smoke all read.
-    //
-    // Called from the two places that apply drive thrust (forward and reverse). Both sides evaluate it on
-    // the same tick from the same inputs - `terrainPitch`, `mass` and `maxLateralG` are derived identically
-    // on the client and the server, so it cannot make the driver's prediction diverge.
-    private double applyTractionLimit(double driveAccel, double gradeAccel) {
-        double pedal = this.pedal();
-        if (driveAccel <= 0.0 || pedal <= 0.0) {
-            this.wheelSpin = false;
-            return driveAccel * pedal;
-        }
-        double limit = this.tractionLimitAccel();
-        if (limit <= 0.0) {
-            this.wheelSpin = true;
-            return 0.0;
-        }
-        // Friction must carry the thrust AND hold the vehicle on the slope. The grade term is signed:
-        // downhill it is negative, i.e. the slope helps and costs the tires nothing.
-        //
-        // The thrust is scaled by the pedal. `driveAccel` is what the drivetrain can make; what the tires
-        // are ASKED for is what the engine is actually delivering at the driver's throttle. Leaving the
-        // pedal out judged a gentle part-throttle climb against the full-throttle demand and spun the wheels
-        // on any slope at all. The grade is NOT scaled - the slope has to be held whatever the pedal does,
-        // which is why easing off does not lose grip.
-        //
-        // The DELIVERED force is scaled too, not just the demand: the pedal is a real 0..1 axis now that the
-        // Shift stabiliser drives it, so half a pedal has to be half the thrust. With a keyboard pedal (only
-        // ever 0 or 1) this is the same number it always was.
-        double demanded = driveAccel * pedal + Math.max(0.0, gradeAccel);
-        if (demanded <= limit) {
-            this.wheelSpin = false;
-            return driveAccel * pedal;
-        }
-        this.wheelSpin = true;
-        // A sliding tire grips less than a rolling one. Never hand back more than was asked for.
-        return Math.min(driveAccel * pedal, limit * SLIP_GRIP_FRACTION);
     }
 
     // Reverse gear's top speed: the drivetrain's reverse ratio at redline when one is fitted, otherwise
@@ -1683,7 +1938,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 this.gearCooldownDir = 0; // served: both directions allowed again
             }
         }
-        int next = this.powertrain.gearFor(this.speed);
+        int next = this.tunedGearFor(this.speed);
         if (next == this.gear) {
             this.gearDownHoldTicks = 0; // the demand is gone, so any accumulated hold is void
             return;
@@ -1771,14 +2026,15 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             return 0.0; // transmission / electronics failure: the engine may rev, nothing reaches the wheels
         }
         if (this.powertrain == null) {
-            return massScaled(this.getAcceleration(this.speed)) * this.trackDriveEfficiency() * this.driveThrustFactor();
+            return massScaled(this.getAcceleration(this.speed)) * this.trackDriveEfficiency() * this.driveThrustFactor()
+                    * (1.0 - this.tractionControlCut);
         }
         double cut = this.shiftTimer > 0 ? Powertrain.SHIFT_TORQUE_SCALE : 1.0;
         // driveAccelLaunching, not driveAccel: in 1st the clutch may still be slipping and holding the crank
         // at its torque peak, which is what lets a powerful vehicle break the tires loose from a standstill
         // (docs/grade.md §6.2). Above the slip speed the two are identical.
         return this.powertrain.driveAccelLaunching(this.speed, this.gear, this.mass, this.boost)
-                * cut * this.trackDriveEfficiency() * this.driveThrustFactor();
+                * cut * this.trackDriveEfficiency() * this.driveThrustFactor() * (1.0 - this.tractionControlCut);
     }
 
     // Advance the IGNITION and the crank. Run once per tick, on BOTH sides.
@@ -1860,7 +2116,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // throttle-based: the number then depends only on how fast the vehicle is actually travelling, which is what
     // the data author writes down (and it keeps the tank honest while coasting).
     //
-    // Refuelling is the studio's job: a gas station bolted to the same studio_base floor fills any vehicle
+    // Refuelling is the studio's job: a gas station inside the same studio footprint fills any vehicle
     // parked on it (see GasStationBlockEntity.serverTick). Creative drivers never burn fuel.
 
     // True when this vehicle actually burns fuel: a real tank, an engine that consumes, and a fuel type.
@@ -1964,12 +2220,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             return 0.0; // transmission / electronics failure: reverse is gone too, not just forward
         }
         if (this.powertrain == null) {
-            return massScaled(REVERSE_ACCEL);
+            return massScaled(REVERSE_ACCEL) * (1.0 - this.tractionControlCut);
         }
         double cut = this.shiftTimer > 0 ? Powertrain.SHIFT_TORQUE_SCALE : 1.0;
         // Reverse launches through the clutch exactly like 1st does (see forwardDriveAccel).
         return this.powertrain.driveAccelReverseLaunching(this.speed, this.mass, this.boost, this.reverseGear)
-                * cut * this.trackDriveEfficiency() * this.driveThrustFactor();
+                * cut * this.trackDriveEfficiency() * this.driveThrustFactor() * (1.0 - this.tractionControlCut);
     }
 
     // Advance the engine speed the tacho and the turbo see, and step the boost towards its target.
@@ -2005,8 +2261,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             return;
         }
         double target;
-        if (handbrake) {
+        if (handbrake && pedal <= 1.0e-9) {
             target = this.powertrain.idleRpm();
+        } else if (handbrake) {
+            // HANDBRAKE THROTTLE REV (2026-12-29): wheels locked, foot on the gas - the clutch
+            // slips and the crank free-revs toward the throttle like a burnout line. The wheels
+            // themselves stay FROZEN (locked tyres do not spin); this is the readout half of the
+            // "hold the handbrake and floor it" animation. Off the throttle it still reads idle.
+            target = this.powertrain.airborneRpm(pedal, this.displayRpm, DT);
         } else if (grounded) {
             target = this.wheelSpin
                     // Tires slipping: the crank is no longer tied to road speed either, so it free-revs
@@ -2122,6 +2384,31 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // True when the resolved chassis drives with the TRACK physics ("vehicle_track"). Read by the
     // renderer/model to switch the wheel animation to per-side track spin. Resolving here keeps it
     // correct even before the instance's first physics tick.
+    // True when the driver's steering follows the LOOK direction instead of A/D ("steer with view",
+    // halo_electronic_devices). Client camera follow and rider steering animations read this.
+    public boolean isSteerWithView() {
+        return this.steerWithView;
+    }
+
+    // Steering direction for the RIDER's animation: +1 = steering left, -1 = steering right, 0 = straight.
+    // Keyboard: A (xxa > 0) is left. Look steering: the side the hull is turning toward the view - the
+    // heading error (view yaw - hull yaw, wrapped) decides, falling back to the current yaw rate sign.
+    public float riderSteerDirection(Player player) {
+        if (this.steerWithView && player != null && player.getVehicle() == this) {
+            float err = Mth.wrapDegrees(player.getYRot() - this.getYRot());
+            if (Math.abs(err) > VIEW_STEER_DEADBAND_DEG) {
+                return err > 0.0f ? -1.0f : 1.0f; // view to the right (larger yaw) = steering right
+            }
+            if (Math.abs(this.yawRate) > 0.02) {
+                return this.yawRate > 0.0 ? -1.0f : 1.0f;
+            }
+            return 0.0f;
+        }
+        boolean left = player != null && player.xxa > 0.05f;
+        boolean right = player != null && player.xxa < -0.05f;
+        return left ? 1.0f : right ? -1.0f : 0.0f;
+    }
+
     public boolean isTrackPhysics() {
         this.resolveVehicle();
         return this.trackPhysics;
@@ -3024,7 +3311,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // rolling vehicle carries the camera eye with the body (otherwise the view slides through it).
         Vec3 tilted = this.tiltRigLocal(new Vec3(local.x, local.y, local.z), 1.0f);
         Vec3 rotated = tilted.yRot(-this.getYRot() * (float) (Math.PI / 180.0));
-        return new Vec3(this.getX() + rotated.x, this.getY() + rotated.y, this.getZ() + rotated.z);
+        return new Vec3(this.getX() + rotated.x, this.getY() + rotated.y + this.suspensionOffsetYAt(1.0f),
+                this.getZ() + rotated.z);
     }
 
     // Same anchor with the render partial tick interpolated into the vehicle pose (see
@@ -3041,7 +3329,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             return null;
         }
         double px = Mth.lerp(partialTick, this.xo, this.getX());
-        double py = Mth.lerp(partialTick, this.yo, this.getY());
+        double py = Mth.lerp(partialTick, this.yo, this.getY()) + this.suspensionOffsetYAt(partialTick);
         double pz = Mth.lerp(partialTick, this.zo, this.getZ());
         float yaw = Mth.rotLerp(partialTick, this.yRotO, this.getYRot());
         Vec3 rotated = this.tiltRigLocal(new Vec3(local.x, local.y, local.z), partialTick)
@@ -3065,7 +3353,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             return null;
         }
         double px = Mth.lerp(partialTick, this.xo, this.getX());
-        double py = Mth.lerp(partialTick, this.yo, this.getY());
+        double py = Mth.lerp(partialTick, this.yo, this.getY()) + this.suspensionOffsetYAt(partialTick);
         double pz = Mth.lerp(partialTick, this.zo, this.getZ());
         float yaw = Mth.rotLerp(partialTick, this.yRotO, this.getYRot());
         Vec3 rotated = this.tiltRigLocal(new Vec3(local.x, local.y, local.z), partialTick)
@@ -3792,7 +4080,6 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // the way it does in reality.
     private Vec3 lastTickDisplacement = Vec3.ZERO;
 
-
     // --- Armour / part damage (see ArmorMath) -----------------------------------------------------
     // Per-part structural state, keyed by the part key in the parts map (a chassis slot name). Created
     // lazily from the part's `health` the first time the part is hit; `damaged` means the part already
@@ -3817,10 +4104,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private double trackLeftFactor = 1.0;
     private double trackRightFactor = 1.0;
 
-    // The grip the tires can actually put down: the authored `maximum lateral g` scaled by how many of them
-    // are still turning. Everything that asks "can the contact patch hold this?" goes through here.
+    // Grip reference (the larger friction semi-axis) scaled by remaining tyres; used for brake DEMAND
+    // scaling only. For stock wheels lateralFriction is the larger (offroad .8/.65 etc), for tracks
+    // longitudinalFriction is (track_std 1.0/.6), matching the old `maximum lateral g` value.
+    // Actual contact caps are the friction ellipse capLat/capLon in updateFrictionPhysics.
     private double gripLimit() {
-        return this.maxLateralG * this.gripMultiplier;
+        return Math.max(this.lateralFriction, this.longitudinalFriction) * this.gripMultiplier;
     }
 
     // Fraction of the drive thrust that still reaches the ground. A tracked chassis splits it between
@@ -5457,6 +5746,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // Server: a fresh vehicle gets its full tank before the engine looks for fuel.
         this.ensureFuel();
         this.updateEngineStart();
+        // Damage-derived grip / steering / track-side factors for THIS tick, on both sides before the
+        // client/server split. Without this call the four fields stay at their initial 1.0 forever and a
+        // shot-out wheel or one dead track has no effect on the physics (docs/devlog.md 2026-10-28).
+        this.updateDriveIntegrity();
         if (this.level().isClientSide) {
             // The driver's client predicts the vehicle (isControlledByLocalInstance is true when the
             // controlling passenger is the local player), so it renders smoothly with zero input lag;
@@ -5494,6 +5787,18 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // off, so an in-game repro can be READ out of the log instead of guessed at. Delete once the rollover
         // work is signed off (search for HULL_DEBUG).
         this.debugHullState();
+        // Server: a NEW driver's client must know this vehicle's TUNE before it predicts a single
+        // tick (mass / gearing / assists can all differ from the pack defaults, and the prediction
+        // runs on the client). Sent once per driver change; the console also broadcasts to every
+        // tracking client on each apply.
+        if (this.getControllingPassenger() instanceof ServerPlayer driver) {
+            if (!driver.getUUID().equals(this.lastDriverId)) {
+                this.lastDriverId = driver.getUUID();
+                PacketDistributor.sendToPlayer(driver, VehicleTunePayload.of(this));
+            }
+        } else {
+            this.lastDriverId = null;
+        }
         // Server: reject a client position packet that jumped farther than the vehicle could have driven.
         this.validateServerMovement();
         // Server: keep the SEATS map aligned with the passenger list - bind any rider missing a seat
@@ -5613,6 +5918,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.yawRate = 0.0;
         this.drifting = false;
         this.handbrake = false; // a fresh prediction starts unbraked; the first tick re-reads the key
+        this.brakeLockActive = false; // recomputed by the first grounded friction tick
         this.braking = false;
         this.remoteBraking = false;
         this.lastSentBraking = false;
@@ -5772,7 +6078,16 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         float diff = Mth.wrapDegrees(wantYaw - this.velocityYaw);
         float k = (float) (1.0 - Math.exp(-DT / ROLL_DOWNHILL_TURN_SECONDS));
         this.velocityYaw = Mth.wrapDegrees(this.velocityYaw + diff * k);
-        this.speed += GRAVITY * Math.sin(Math.toRadians(this.rollSlopeDeg)) * ROLL_ROLL_ACCEL_FACTOR * DT;
+        // 2026-12-29 (user: "载具翻车之后不应该能滚上坡"): the pull must follow the travel's SIGN,
+        // not add unconditionally. The old += boosted a wreck that was still moving UPHILL too - on
+        // a gentle slope it exactly cancelled the scrape friction (mu*g*cos ~ g*sin*0.6 at ~20 deg),
+        // so a wreck that tumbled pointing up the hill climbed at full speed forever. Now gravity
+        // acts along the SIGNED downhill component of the travel: uphill decelerates the wreck to a
+        // stop, the downhill steer above then turns its yaw around (pause at the top of the run,
+        // ~1-2 s), and only travel with a downhill component accelerates again.
+        double along = Math.cos(Math.toRadians(diff));
+        this.speed = Math.max(0.0, this.speed
+                + GRAVITY * Math.sin(Math.toRadians(this.rollSlopeDeg)) * ROLL_ROLL_ACCEL_FACTOR * along * DT);
     }
 
     // TEMPORARY: see the call site. One line per second while the state machine / ground contact / engine is
@@ -5806,28 +6121,46 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         boolean grounded = this.onGround();
         if (this.rollMode != ROLL_NORMAL) {
             // ROLLED OVER: no traction, no steering, no power - the drive is cut exactly like the old
-            // tip-over state. What the hull KEEPS is its momentum: it scrapes along the ground at
-            // ROLL_SLIDE_FRICTION until it stops (and can be shoved by a collision), rather than stopping
-            // dead the instant it goes over.
+            // tip-over state. What the hull KEEPS is its momentum: on a non-wheel face it slides with
+            // ROLL_OTHER_FACE_MU=0.2 until it stops (and can be shoved by a collision), rather than stopping
+            // dead the instant it goes over; on its wheels/base face the quick ROLL_SLIDE_FRICTION applies.
             this.drifting = false;
             this.wheelSpin = false;
+            this.tractionSlip = false;
+            this.tractionControlCut = 0.0;
             this.slip = 0.0;
             this.braking = false;
             this.handbrake = false;
-            // Scraping friction while it is flat, much lower ROLLING resistance while it is on a slope: a hull
-            // that tumbles is rolling over its edges, not dragging its whole flank, and the scrape value alone
-            // (6 m/s^2) is larger than gravity can ever pull along a slope - it would have kept the wreck
-            // frozen on the hillside no matter what the slope said.
+            this.brakeLockActive = false;
+            // OTHER-FACE SLIDE (2026-12-27): a rolled hull resting on any non-wheel face (side/roof/front/
+            // rear) now slides with Coulomb friction mu = 0.2: a = mu*g*cos(slope). On the flat that is
+            // 1.962 m/s^2, so residual momentum keeps gliding ("溜车") instead of the old 6 m/s^2 scrape
+            // stopping it almost dead. On a slope the same law applies together with updateRollGravity's
+            // downhill pull (the 0.6 rolling factor is unchanged).
             //
             // A hull back ON ITS WHEELS is the exception (2026-11-24, "翻到一半停在半山腰并且抖动"): there it
-            // is NOT rolling anywhere, the base quad is on the ground and the whole flank is scrubbing - so it
-            // gets the scrape friction, which brings it under ROLL_TUMBLE_MIN_SPEED in about a third of a
-            // second and lets the recovery rule below hand the vehicle back. That pairing is what stops the
-            // state machine from oscillating between "rolling down the hill" and "recovered" on the slope.
+            // is NOT rolling anywhere, the base quad is on the ground and gets the high scrape friction,
+            // which brings it under ROLL_TUMBLE_MIN_SPEED in about a third of a second and lets the recovery
+            // rule below hand the vehicle back. That pairing stops the state machine oscillating between
+            // "rolling down the hill" and "recovered" on the slope.
             boolean onWheels = this.rollFace == FACE_BOTTOM;
-            double friction = !onWheels && this.rollSlopeValid && this.rollSlopeDeg >= ROLL_SLOPE_STOP_DEG
-                    ? ROLL_ROLL_FRICTION : ROLL_SLIDE_FRICTION;
+            double slopeCos = this.rollSlopeValid ? Math.cos(Math.toRadians(this.rollSlopeDeg)) : 1.0;
+            double friction = onWheels ? ROLL_SLIDE_FRICTION : ROLL_OTHER_FACE_MU * GRAVITY * slopeCos;
             this.speed = Math.max(0.0, this.speed - friction * DT);
+            if (!onWheels && this.speed > 0.0) {
+                // Extra rolling resistance only while this motion direction really rolls. A long edge
+                // with strength 0 slides on the mu=.2 scrape friction alone, without this term.
+                double rollStrength = this.tumbleRollingStrength();
+                this.speed = Math.max(0.0, this.speed - ROLL_TUMBLE_ROLLING_RESISTANCE * rollStrength * DT);
+            }
+            // SCRAPE SPARKS (2026-12-29 user: "载具翻滚时如果不是轮胎面触地的话应该在地上磨出火花，
+            // 和撞车一样"): a hull sliding on a NON-wheel face grinds lava sparks out of the contact,
+            // like the collision burst but continuous while the scrape lasts. Server-only, every
+            // other tick (10 Hz, the smoke packet rate); the count scales with the slide speed.
+            if (!onWheels && !this.airborne && !this.level().isClientSide
+                    && this.speed > ROLL_SCRAPE_SPARK_MIN_SPEED && this.tickCount % 2 == 0) {
+                this.spawnScrapeSparks();
+            }
             if (this.rollMode == ROLL_OVER && !this.airborne && this.rollFace != FACE_BOTTOM) {
                 // Only a hull whose detection face is a SIDE/TOP face is a wreck on a hillside. One that is
                 // back on its base quad has its wheels under it: the downhill pull must not keep it sliding
@@ -5850,8 +6183,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.updatePhysics();
         } else {
             // Airborne: the travel DIRECTION (velocityYaw) is frozen - the vehicle flies on its take-off
-            // heading - but the SPEED decays, at the ground coast rate (NATURAL_DECEL, the coast branch of
-            // updateLongitudinal) MULTIPLIED BY THE CHASSIS'S `air resistance` field (2026-11-26: "应用 air
+            // heading - but the SPEED decays, at the old coast rate (NATURAL_DECEL, mass/brake-scaled as in
+            // updateFrictionPhysics) MULTIPLIED BY THE CHASSIS'S `air resistance` field (2026-11-26: "应用 air
             // resistance 字段作为载具腾空时速度减少的乘率"). That field sat in every vehicle's data unread
             // until now; 1 = the plain natural coast rate, 2 = twice as fast, 0.5 = half, 0 = no loss at all.
             this.speed = Math.max(0.0, this.speed
@@ -5860,6 +6193,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             // turns the facing (setYRot), never the velocity direction. No traction -> no drift/smoke.
             this.drifting = false; // no tire contact: drop the drift state so it can't trail smoke mid-air
             this.wheelSpin = false; // ...and the same for wheel slip: nothing is touching the ground
+            this.tractionSlip = false;
+            this.tractionControlCut = 0.0;
+            this.brakeLockActive = false; // no tyre contact: nothing to lock
             // The pedal still counts: revving in mid-air is exactly when the loaded/coasting character should
             // follow the driver's foot, since the engine is free-revving on throttle alone (docs §1.4).
             // The handbrake still cuts the pedal, and the engine falls to idle even with no wheels loaded.
@@ -5878,8 +6214,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.throttleLevel = airPedal;
             this.slip = 0.0;
             this.shiftTimer = 0; // no shift survives a jump: land in gear rather than mid-shift
-            boolean a = airDriver != null && airDriver.xxa > 0.0f;
-            boolean d = airDriver != null && airDriver.xxa < 0.0f;
+            boolean viewSteer = this.steerWithView && airDriver != null;
+            boolean a = !viewSteer && airDriver != null && airDriver.xxa > 0.0f;
+            boolean d = !viewSteer && airDriver != null && airDriver.xxa < 0.0f;
             boolean steering = a != d;
             // A tracked hull steers relative to itself (A = left) in both directions; a wheeled one
             // mirrors the turn in reverse.
@@ -5888,13 +6225,13 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             if (this.trackPhysics) {
                 // No ground contact, so no track thrust reaches the hull - but the tracks can still be
                 // counter-rotated against their own inertia, which yaws the hull slowly.
-                omega = steering ? this.trackSteerOmega() * 0.5 : 0.0;
+                omega = (steering || viewSteer) ? this.trackSteerOmega() * 0.5 : 0.0;
             } else {
-                omega = steering
+                omega = (steering || viewSteer)
                         ? Math.min(this.speed / this.turnRadius, OMEGA_CAP * this.steerSpeedDamp())
                         : 0.0;
             }
-            this.updateSteering(steering, turn, omega, 0.0, airDriver);
+            this.updateSteering(steering, turn, omega, airDriver);
             // No wheel contact in the air: keep the ballistic origin. The chassis may still yaw (existing
             // in-air rotation), but it rotates around the origin rather than dragging the car around the
             // ground steering axis.
@@ -6083,14 +6420,17 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private void updatePhysics() {
         Player driver = this.getControllingPassenger() instanceof Player p ? p : null;
         // Handbrake: the driver holding SPACE, or forced on while the ignition is off (see handbrakeApplied).
-        // Set before the pedal so the engine sees "off throttle" in the same tick, and before updateLongitudinal
+        // Set before the pedal so the engine sees "off throttle" in the same tick, and before the friction solve
         // so it cannot drive through the handbrake.
         boolean handbrake = this.handbrakeApplied(driver);
         this.handbrake = handbrake;
         boolean w = driver != null && driver.zza > 0.0f;
         boolean s = driver != null && driver.zza < 0.0f;
-        boolean a = driver != null && driver.xxa > 0.0f;
-        boolean d = driver != null && driver.xxa < 0.0f;
+        // Halo-style look steering ("steer with view"): while equipped, A/D are dead - the heading follows
+        // the driver's LOOK yaw instead. W/S (zza) keep driving throttle/brake/reverse unchanged.
+        boolean viewSteer = this.steerWithView && driver != null;
+        boolean a = !viewSteer && driver != null && driver.xxa > 0.0f;
+        boolean d = !viewSteer && driver != null && driver.xxa < 0.0f;
         // The Shift stabiliser: decides whether it is driving the pedal this tick, and which pedal. Run
         // before the brake-light state and the branches below, so everything downstream - the light, the
         // engine load, the traction demand and the thrust - sees the same pedal in the same tick.
@@ -6121,124 +6461,510 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 ? this.cruisePedal
                 : acceleratorPedal(driver, this.reversing, handbrake);
 
-        // A tracked chassis runs a different driving model: two track speeds instead of four steering
-        // wheels, no drift state, neutral steer. It shares the drivetrain, grade, traction, lateral and
-        // collision layers, so it is a branch here rather than a second entity class.
-        if (this.trackPhysics) {
-            this.updateTrackPhysics(driver, w, s, a, d, handbrake);
-            return;
-        }
-
-        boolean steering = a != d;
-        // A = left = decreasing yaw (sign verified in-game); mirrored while reversing.
-        int turn = this.reversing ? (a ? 1 : -1) : (a ? -1 : 1);
-        // Gripped target turn rate, speed-damped (steerSpeedDamp): a fast car reaches a smaller max lock.
-        double omega = steering
-                ? Math.min(this.speed / this.turnRadius, OMEGA_CAP * this.steerSpeedDamp()) * this.steerMultiplier
-                : 0.0;
-        // WHILE THE TIRES ARE SPINNING the vehicle can still pivot, and it must: a real car doing donuts
-        // steers with the wheels turning far faster than the vehicle is travelling, using the lateral grip
-        // the spinning tire still has. The kinematic rate above is `speed / turnRadius`, so at the ~zero
-        // speed a wheelspin happens at it is ~zero - which made the vehicle unable to turn at all exactly
-        // when a donut is what the driver is asking for. This floor is independent of road speed and is
-        // reached through the same steering ramp, so the rotation spins up rather than snapping.
-        if (steering && this.wheelSpin) {
-            // The spin floor is steering AUTHORITY too, so it scales with the surviving steering tires.
-            omega = Math.max(omega, SPIN_TURN_OMEGA * this.steerMultiplier);
-        }
-        // Drift target may exceed the kinematic rate; floored so a low-speed drift rotates instead of
-        // pushing wide, ramped in with speed (full by drift-entry speed, phases out above speed/8 > 1.5).
-        double floorRamp = Mth.clamp((this.speed - DRIFT_FLOOR_START) / (DRIFT_FLOOR_FULL - DRIFT_FLOOR_START), 0.0, 1.0);
-        double driftOmega = steering
-                ? Math.min(Math.max(this.speed / this.turnRadius, DRIFT_MIN_OMEGA * floorRamp), OMEGA_CAP * this.steerSpeedDamp()) * this.steerMultiplier
-                : 0.0;
-
-        this.updateSteering(steering, turn, omega, driftOmega, driver);
-        double intendedLatG = steering ? this.speed * omega / GRAVITY : 0.0;
-        this.updateSlipAndDrift(steering, intendedLatG);
-
-        // Decompose the velocity into forward (along heading) and lateral (perpendicular) components.
-        double slideRad = Math.toRadians(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
-        double forward = this.speed * Math.cos(slideRad);
-        double lateral = this.speed * Math.sin(slideRad);
-
-        forward = this.updateLongitudinal(w, s, forward);
-        forward = this.updateTurnDrag(forward);
-        lateral = this.updateLateral(lateral);
-
-        this.rebuildVelocity(forward, lateral);
-        this.updateRecovery();
-        this.updateWallClamp();
-        // Engine speed + boost for this tick. Grounded, the crank is locked to the wheels through the
-        // gearing, so this is a pure read of the speed the vehicle just reached (docs/powertrain.md §1.3) -
-        // EXCEPT while a shift is in progress, when the clutch is out and the crank free-revs off the
-        // throttle instead (§2.4) and while the tires are spinning. `throttleLevel` (not the raw axis) is
-        // the accelerator demand: S is the brake while driving forward, so it must not ask for revs.
-        this.updateEngineSpeed(true, this.throttleLevel, handbrake);
-        this.updateGForces(prevSpeed);
+        // §14 friction motion model: tyres and tracks share the same rigid-body / contact-patch solver
+        // (see updateFrictionPhysics); wheeled tyres use a friction ellipse, tracks keep separate caps.
+        // It replaces the old speed-state steering / lateral / turning / drift state machine entirely.
+        this.updateFrictionPhysics(driver, w, s, a, d, handbrake, viewSteer, prevSpeed);
     }
 
-    // --- Tracked-chassis physics (docs/new-physics.md §11) -------------------------------------------
-    // A track vehicle steers by DRIVING the two tracks at different speeds. The body's speed is the
-    // mean of the track speeds, its yaw rate their difference over the track gauge, and the steering
-    // therefore costs longitudinal thrust (the engine feeds the steering unit too). One code path
-    // covers both transmissions: a dual-flow unit keeps full authority down to a standstill (neutral
-    // steer, tracks counter-rotating), while a clutch-and-brake unit needs speed and loses it while
-    // turning.
-    private void updateTrackPhysics(@Nullable Player driver, boolean w, boolean s, boolean a, boolean d,
-            boolean handbrake) {
-        double prevSpeed = this.speed;
-        // Tracks resist sideways motion and a skid-steer turn is a DRIVEN manoeuvre, not a slide, so a
-        // tracked chassis never enters the tyre drift model. Clearing the state also keeps the
-        // wheel-only recovery / lateral branches out of the way.
+    // --- §14 Friction motion model ------------------------------------------------------------------
+    // A planar rigid body (velocity v at the entity origin + yaw rate) driven by the ground friction of
+    // every contact patch. Each patch has its own heading - a steering wheel turns with the steering
+    // angle (rear steering wheels counter-steer), a track patch always faces straight ahead. Turning is
+    // NOT a yaw-rate command any more: it comes out of friction forces/moments (or track differential).
+    //
+    // WHEELED tyres: FRICTION ELLIPSE - (fLon/capLon)^2 + (fLat/capLat)^2 <= 1, where capLat =
+    // lateralFriction*gripMultiplier*N and capLon = longitudinalFriction*gripMultiplier*N. The data has
+    // capLat slightly larger than capLon (offroad .8/.65, street 1.0/.8, ...): lateral grip > forward
+    // grip. Lateral demand (cancel vLat) and longitudinal demand (engine, brake, drivetrain drag) are
+    // scaled together when the ellipse boundary is crossed; forward friction earned by spinning wheels
+    // still consumes budget and shrinks what is left in other directions.
+    // TRACKS: separate longitudinal/lateral caps (longitudinalFriction / lateralFriction * N) - their
+    // lateral cap is deliberately lower so the drive differential can still pivot (§11); no ellipse.
+    //
+    // Both: handbrake-locked patches are ONE sliding vector; a locked WHEELED patch uses the same
+    // anisotropic ellipse along the slip direction (pure forward slide -> capLon, pure side slide ->
+    // capLat). Gravity is folded into v BEFORE the solve (semi-implicit) so static friction can hold a slope; wheeled-only low-speed static stick removes
+    // the 20 Hz yaw limit cycle the explicit projection leaves after stopping. Wheel rotational speed is
+    // engine-derived via getWheelSpinRate() (displayRpm -> gear ratio -> tyre radius), not a free state.
+    private void updateFrictionPhysics(@Nullable Player driver, boolean w, boolean s, boolean a, boolean d,
+            boolean handbrake, boolean viewSteer, double prevSpeed) {
+        // ---- body frame ----
+        double yawRad = Math.toRadians(this.getYRot());
+        double fx = -Math.sin(yawRad);
+        double fz = Math.cos(yawRad);           // heading forward, world (x,z)
+        double lx = Math.cos(yawRad);
+        double lz = Math.sin(yawRad);           // vehicle-local +x axis in world (x,z)
+        double velYawRad = Math.toRadians(this.velocityYaw);
+        double vx = -this.speed * Math.sin(velYawRad);
+        double vz = this.speed * Math.cos(velYawRad);
+        double omega = this.yawRate;
+        boolean driftingLastTick = this.drifting; // electronic stability reads the previous tick's state
+        this.steeringPivotDisplacement = Vec3.ZERO;
         this.drifting = false;
-        this.recovering = false;
+        this.wheelSpin = false;
+        this.tractionSlip = false; // keep cut for this tick's drive read; recomputed at the friction solve
         this.slip = 0.0;
+        this.recovering = false;
+        this.driftTimer = 0.0;
 
-        boolean steering = a != d;
-        // Hull-relative: A always yaws the hull left, forward or reverse. (The wheel model mirrors the
-        // turn while reversing because a car's front wheels point the other way relative to travel; a
-        // differential has no such reversal.)
-        int turn = a ? -1 : 1;
-        double omega = steering ? this.trackSteerOmega() : 0.0;
-        // The shared yaw integrator ramps the rate, writes the visual steer angle (forced to 0 for
-        // tracks) and computes the steering-axis pivot shift - the centroid of the contact patches, so
-        // the hull rotates about its middle.
-        this.updateSteering(steering, turn, omega, 0.0, driver);
-        // ASYMMETRIC DRIVE: a side whose treads are gone makes no thrust, so whatever the other side
-        // still makes pivots the hull toward the dead side. With one side fully gone that reads as
-        // "throttle spins the tank" - which is exactly what a broken final drive does.
-        double asym = this.trackDriveAsymmetry();
-        if (asym != 0.0) {
-            this.yawRate += asym * DT;
+        // ---- steering: visual steerAngle (deg, negative = left, the historical render sign) ----
+        this.prevSteerAngle = this.steerAngle;
+        double maxSteerDeg = this.steerMaxDeg() * this.steerMultiplier * this.steerSpeedDamp();
+        float smooth = Mth.clamp((float) (STEER_SMOOTH_RATE * DT), 0.0f, 1.0f);
+        float targetSteer;
+        if (this.trackPhysics) {
+            targetSteer = 0.0f;
+        } else if (viewSteer && driver != null) {
+            float errDeg = Mth.wrapDegrees(driver.getYRot() - this.getYRot());
+            float lock = Mth.clamp(errDeg / VIEW_STEER_FULL_DEG, -1.0f, 1.0f);
+            // Backing up, a given wheel angle yaws the nose the opposite way; invert the lock so the nose
+            // still tracks the view while reversing (the historical look-steering behaviour).
+            if (this.reversing) {
+                lock = -lock;
+            }
+            targetSteer = (float) (lock * maxSteerDeg);
+        } else {
+            float input = (a ? 1.0f : 0.0f) - (d ? 1.0f : 0.0f);
+            targetSteer = (float) (-input * maxSteerDeg);
+        }
+        // Electronic stability (docs/new-physics.md §8): while the hull is already sliding, a steering
+        // target that turns FURTHER into the slide (same sign as the yaw rate) is scaled by the
+        // stability curve. Counter-steer (opposite sign) and neutral steer are untouched. The old
+        // speed-state model scaled the yaw-rate target; the friction model's equivalent target is the
+        // physical wheel angle itself.
+        if (!this.trackPhysics && this.electronicsActive && driftingLastTick && targetSteer * this.yawRate > 0.0) {
+            double slideDeg = Math.abs(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
+            targetSteer *= (float) this.stabilitySensitivity(slideDeg);
+        }
+        this.steerAngle += (targetSteer - this.steerAngle) * smooth;
+        // Physics steer angle: positive = steering to the left (wheel forward turns toward local +x).
+        double steerPhi = -Math.toRadians(this.steerAngle);
+
+        // ---- gearbox, drive / brake demand ----
+        this.updateGear();
+        double pedal = this.pedal();
+        boolean driving = false;
+        double driveAccelSigned = 0.0;   // along heading: + forward, - reverse
+        double brakeDecel = 0.0;
+        if (!handbrake) {
+            if (this.reversing) {
+                if (s) {
+                    driving = true;
+                    driveAccelSigned = -this.reverseDriveAccel() * pedal;
+                } else if (w) {
+                    brakeDecel = this.brakingEfficiencyScaled(massScaled(REVERSE_BRAKE));
+                }
+            } else {
+                if (w) {
+                    driving = true;
+                    driveAccelSigned = this.forwardDriveAccel() * pedal;
+                } else if (s) {
+                    brakeDecel = this.brakeAccel();
+                }
+            }
         }
 
-        double slideRad = Math.toRadians(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
-        double forward = this.speed * Math.cos(slideRad);
-        double lateral = this.speed * Math.sin(slideRad);
+        // ---- contacts, normal load, friction ceilings, inertia ----
+        List<Vec3> locs = this.wheelLocators;
+        int n = Math.max(1, locs.size());
+        double minX = 0.0, maxX = 0.0, minZ = 0.0, maxZ = 0.0;
+        for (int i = 0; i < locs.size(); i++) {
+            Vec3 p = locs.get(i);
+            if (p == null) {
+                continue;
+            }
+            if (i == 0) { minX = maxX = p.x; minZ = maxZ = p.z; }
+            else { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minZ = Math.min(minZ, p.z); maxZ = Math.max(maxZ, p.z); }
+        }
+        double halfGauge = Math.max(0.1, (maxX - minX) * 0.5);
+        double inertia = this.mass * ((maxX - minX) * (maxX - minX) + (maxZ - minZ) * (maxZ - minZ)) / 12.0;
+        if (!(inertia > 0.01)) {
+            inertia = this.mass;
+        }
+        double slopeDeg = this.terrainPitchValid
+                ? Mth.clamp(this.terrainPitch, -GradePhysics.MAX_GRADE_DEG, GradePhysics.MAX_GRADE_DEG)
+                : 0.0;
+        double theta = Math.toRadians(slopeDeg);
+        double normalTotal = this.mass * GRAVITY * Math.cos(theta);
+        double nLoad = normalTotal / n;
+        // WHEELED tyres use a friction ELLIPSE: capLat = lateralFriction*N is the lateral semi-axis,
+        // capLon = longitudinalFriction*N the longitudinal semi-axis. Existing tyre data has lateral
+        // slightly larger than longitudinal (offroad .8/.65, street 1.0/.8, ...). Forward friction
+        // earned by wheel spin still consumes budget and shrinks what is left for other directions.
+        // TRACKS keep the separate longitudinal / lateral ceilings: their lateral friction is
+        // deliberately lower so the left/right differential can still pivot in place (§11).
+        double capLat = this.lateralFriction * this.gripMultiplier * nLoad;
+        double capLon = this.longitudinalFriction * this.gripMultiplier * nLoad;
+        // FOOT BRAKE = TYRE LOCK (2026-12-29): on a WHEELED chassis without electronic devices, a
+        // foot brake whose torque exceeds the patches' grip (mass*brakeDecel/n > capLon) switches
+        // every patch to the handbrake's locked sliding model. The demand stays the tuned
+        // brakeAccel(), so heavier / weaker-braked chassis whose demand remains under capLon never
+        // lock - their brakes simply are not strong enough to (breaking efficiency keeps its
+        // meaning). Electronic devices (ABS) never lock: the clamp in the wheeled branch below holds
+        // the demand under the threshold instead.
+        boolean absEquipped = this.electronicsActive && !this.electronicStability.isEmpty();
+        boolean brakeLockActive = !this.trackPhysics && !absEquipped
+                && brakeDecel > 0.0
+                && this.mass * brakeDecel / n > capLon;
+        this.brakeLockActive = brakeLockActive;
+        // TUNE ("载具调教"): brake BIAS (front share of the demand - the total never changes) and the
+        // oversteer/understeer LATERAL grip split. Both are wheeled-only; a "front" patch is one whose
+        // locator z is above the contact band's centre.
+        double centreZ = (minZ + maxZ) * 0.5;
+        int frontCount = 0;
+        for (int i = 0; i < locs.size(); i++) {
+            Vec3 p = locs.get(i);
+            if (p != null && p.z > centreZ) {
+                frontCount++;
+            }
+        }
+        int rearCount = Math.max(1, n - frontCount);
+        if (frontCount == 0) {
+            frontCount = 1;
+        }
+        double brakeWeightFront = this.trackPhysics ? 1.0 : n * this.brakeBiasFront / frontCount;
+        double brakeWeightRear = this.trackPhysics ? 1.0 : n * (1.0 - this.brakeBiasFront) / rearCount;
+        // Semi-implicit order: fold gravity's slope acceleration into the velocity BEFORE solving the
+        // contact-patch friction, so the static-friction check can actually see the pull it has to hold.
+        // With gravity added after the solve, a parked vehicle on a slope "zeroes then gets a gravity
+        // step" every tick and creeps downhill at g*tan(theta)*DT (measured: 0.043 m/s on a 5 degree
+        // slope under the handbrake, 0.131 m/s at 15 degrees). Included here, the locked patches cancel
+        // that increment within their cap and a held handbrake is genuinely stationary.
+        double gAccel = Math.abs(theta) > 1.0e-4 ? -GRAVITY * Math.tan(theta) : 0.0;
+        vx += gAccel * fx * DT;
+        vz += gAccel * fz * DT;
+        // Drivetrain drag: the historical NATURAL_DECEL (mass- and breaking-efficiency-scaled). It is
+        // applied per contact patch as a longitudinal friction demand opposing the rolling direction and
+        // fades out as the pedal opens (full throttle = none), exactly like the old drive branch's
+        // `NATURAL_DECEL * (1 - pedal)`. Keeping this term is what makes coasting slow the car as before
+        // and keeps `holdPedal()` (Shift throttle hold) solvable against the same physics.
+        double dragAccel = this.brakingEfficiencyScaled(massScaled(NATURAL_DECEL));
 
-        forward = this.updateLongitudinal(w, s, forward);
-        forward = this.updateTurnDrag(forward);
-        forward = this.updateTrackScrub(forward);
-        lateral = this.updateLateral(lateral);
+        // ---- tracks: left/right drive differential from the steering target ----
+        double diffForce = 0.0;
+        if (this.trackPhysics && !handbrake) {
+            double auth = this.trackSteerOmega();
+            double omegaTarget = 0.0;
+            if (viewSteer && driver != null) {
+                float errDeg = Mth.wrapDegrees(driver.getYRot() - this.getYRot());
+                if (Math.abs(errDeg) > VIEW_STEER_DEADBAND_DEG) {
+                    double errRad = Math.toRadians(errDeg);
+                    omegaTarget = Mth.clamp(VIEW_STEER_GAIN * errRad - VIEW_STEER_DAMP * omega, -auth, auth);
+                }
+            } else if (a != d) {
+                int turn = a ? -1 : 1;
+                omegaTarget = turn * auth;
+            }
+            double torqueReq = inertia * (omegaTarget - omega) * 8.0;
+            diffForce = torqueReq / Math.max(0.05, halfGauge * n);
+        }
 
-        this.rebuildVelocity(forward, lateral);
-        this.updateRecovery();
-        this.updateWallClamp();
+        // ---- per-patch friction forces + moments ----
+        double totalFx = 0.0, totalFz = 0.0, totalTorque = 0.0;
+        boolean anyLongSlip = false;
+        boolean anyLatSlip = false;
+        boolean anyDrive = false;
+        double maxLaunchDemand = 0.0;
+        double share = this.mass / n;
+        // AWD torque distribution along the driven wheel positions (wheeled only; docs §14):
+        // t=0 at the frontmost driven wheel, 1 at the rearmost; weight = 1-|t-bias|, normalized.
+        // With two axles this is front=1-bias, rear=bias (bias 0.5 -> equal; 0.7 -> 30/70).
+        double driveBias = Mth.clamp(this.driveTorqueBias, 0.0, 1.0);
+        double zSpan = maxZ - minZ;
+        double[] driveWeights = new double[n];
+        double driveWeightSum = 0.0;
+        for (int i = 0; i < n; i++) {
+            Vec3 p = locs.get(i);
+            double pz = p == null ? 0.0 : p.z;
+            double t = zSpan > 1.0e-9 ? (maxZ - pz) / zSpan : 0.5;
+            double weight = Math.max(0.0, 1.0 - Math.abs(t - driveBias));
+            driveWeights[i] = weight;
+            driveWeightSum += weight;
+        }
+        if (driveWeightSum <= 1.0e-12) {
+            java.util.Arrays.fill(driveWeights, 1.0);
+            driveWeightSum = n;
+        }
+        for (int i = 0; i < n; i++) {
+            Vec3 p = locs.get(i);
+            double px = p == null ? 0.0 : p.x;
+            double pz = p == null ? 0.0 : p.z;
+            double phi = 0.0;
+            if (!this.trackPhysics && this.isSteeringLocator(px, pz)) {
+                if (pz > 0.0) {
+                    phi = steerPhi;
+                } else if (this.steersBothAxles()) {
+                    // Rear steering wheels counter-steer at 30% of the front tan angle (m12 full lock:
+                    // front 24.0 deg, rear 7.6 deg). Same signed helper the renderer uses.
+                    phi = this.rearSteerRadFromFrontRad((float) Math.toRadians(this.steerAngle));
+                } else {
+                    phi = -steerPhi;
+                }
+            }
+            double c = Math.cos(phi), sd = Math.sin(phi);
+            // contact-point velocity: p = px*L + pz*f, v_p = v + omega*(px*f - pz*L)
+            double vpx = vx + omega * (px * fx - pz * lx);
+            double vpz = vz + omega * (px * fz - pz * lz);
+            double wfx = c * fx + sd * lx, wfz = c * fz + sd * lz;   // wheel forward
+            double wlx = c * lx - sd * fx, wlz = c * lz - sd * fz;   // wheel lateral (to its left)
+            double vLon = vpx * wfx + vpz * wfz;
+            double vLat = vpx * wlx + vpz * wlz;
+            double fLon = 0.0;
+            double fLat = 0.0;
+            // TUNE: per-patch lateral ceiling (oversteer/understeer split) and brake weight (bias).
+            boolean frontPatch = !this.trackPhysics && pz > centreZ;
+            double capLatPatch = this.trackPhysics ? capLat
+                    : capLat * (frontPatch ? this.frontLatFactor : this.rearLatFactor);
+            double brakeWeight = this.trackPhysics ? 1.0
+                    : (frontPatch ? brakeWeightFront : brakeWeightRear);
+            // Handbrake = ALL tyres locked - and the no-ABS foot brake locks them the same way (see
+            // brakeLockActive above). A locked contact's friction is a single vector opposite its
+            // contact-point velocity (rotation/translation), independent of the wheel's steering angle:
+            // locked tyres cannot generate the rolling lateral force a steering input relies on.
+            boolean locked = handbrake || brakeLockActive;
+            if (locked) {
+                // A locked wheel/track is a SLIDING friction patch: one force, opposite the contact
+                // point's whole slip velocity, capped by lockCap. In the wheel frame fLon/fLat are
+                // components of that same vector, so rotating them back to world gives -v_contact/|v|
+                // * |F| regardless of the steering angle. That is why a locked car cannot be steered
+                // normally; front+rear sliding together also removes the old front-rolling grip.
+                double slip = Math.hypot(vLon, vLat);
+                double lockCap;
+                if (this.trackPhysics) {
+                    lockCap = capLon; // tracks keep their independent longitudinal sliding ceiling
+                } else {
+                    // Wheeled locked tyre: anisotropic sliding on the same ellipse, along the direction
+                    // opposite the slip. eNorm=|v/cap|; slip/eNorm is the ellipse boundary force. Pure
+                    // forward slide -> capLon, pure side slide -> capLat, diagonal lies on the ellipse.
+                    double eNorm = Math.hypot(vLon / capLon, vLat / capLatPatch);
+                    lockCap = eNorm > 1.0e-12 ? slip / eNorm : 0.0;
+                }
+                double fmag = slip > 1.0e-9 ? Math.min(lockCap, share * slip / DT) : 0.0;
+                if (slip > 1.0e-9) {
+                    fLon = -vLon / slip * fmag;
+                    fLat = -vLat / slip * fmag;
+                }
+                if (Math.abs(vLat) > 0.35 && slip > 1.0e-9 && share * slip / DT > lockCap) {
+                    anyLatSlip = true;
+                }
+            } else if (this.trackPhysics) {
+                // TRACKS: independent longitudinal/lateral ceilings (kept from the pre-circle model so
+                // the differential torque can still pivot against the lower lateral resistance).
+                double fLatMag = Math.min(capLat, share * Math.abs(vLat) / DT);
+                fLat = vLat > 0.0 ? -fLatMag : (vLat < 0.0 ? fLatMag : 0.0);
+                if (Math.abs(vLat) > 0.35 && share * Math.abs(vLat) / DT > capLat) {
+                    anyLatSlip = true;
+                }
+                double fd = 0.0;
+                if (driving) {
+                    double engineForce = this.mass * driveAccelSigned / n;
+                    // A damaged side puts down less thrust: split the (already average-scaled) engine
+                    // force back out to the two sides by their remaining drive factors. Full health is
+                    // a no-op; a dead track leaves only the other side pushing, which yaws the hull
+                    // toward the dead side (the old `trackDriveAsymmetry` behaviour).
+                    double average = Math.max(0.0, (this.trackLeftFactor + this.trackRightFactor) * 0.5);
+                    if (average > 0.0) {
+                        double side = px >= 0.0 ? this.trackLeftFactor : this.trackRightFactor;
+                        engineForce *= side / average;
+                    } else {
+                        engineForce = 0.0;
+                    }
+                    fd += engineForce;
+                    anyDrive = true;
+                }
+                fd += px >= 0.0 ? diffForce : -diffForce;
+                if (fd != 0.0) {
+                    if (Math.abs(fd) > capLon) {
+                        fLon += Math.signum(fd) * capLon;
+                        anyLongSlip = true;
+                    } else {
+                        fLon += fd;
+                    }
+                } else if (brakeDecel > 0.0) {
+                    double brakeForce = this.mass * brakeDecel / n;
+                    double stop = share * Math.abs(vLon) / DT;
+                    double mag = Math.min(brakeForce, Math.min(capLon, stop));
+                    fLon += vLon > 0.0 ? -mag : (vLon < 0.0 ? mag : 0.0);
+                    if (brakeForce > capLon && Math.abs(vLon) > 0.35) {
+                        anyLongSlip = true;
+                    }
+                }
+                // Drivetrain drag (see dragAccel above): NOT applied while braking - the brake branch
+                // already owns the longitudinal demand there.
+                if (brakeDecel <= 0.0) {
+                    double frr = this.mass * dragAccel * (1.0 - pedal) / n;
+                    frr = Math.min(frr, share * Math.abs(vLon) / DT);
+                    fLon += vLon > 0.0 ? -frr : (vLon < 0.0 ? frr : 0.0);
+                }
+                if (Math.abs(fLon) > capLon) {
+                    fLon = Math.signum(fLon) * capLon;
+                }
+            } else {
+                // WHEELED: FRICTION ELLIPSE (§14): (fLon/capLon)^2 + (fLat/capLat)^2 <= 1, with
+                // capLat=lateralFriction*N and capLon=longitudinalFriction*N (data: lateral slightly
+                // larger). Lateral = demand that cancels this patch's sideways slip; longitudinal =
+                // engine drive, brake, or drivetrain drag. If the normalized resultant exceeds 1,
+                // BOTH demands are scaled by 1/eNorm - forward friction from wheel spin therefore
+                // shrinks the maximum still usable in other directions. At zero demand each axis has
+                // its own full semi-axis (lateral a little bigger than longitudinal).
+                double fLatDemand = -vLat * share / DT * LAT_SOLVE_RELAX;
+                double fd = 0.0;
+                if (driving) {
+                    fd = this.mass * driveAccelSigned * driveWeights[i] / driveWeightSum;
+                    anyDrive = true;
+                    double ratio = Math.abs(fd) / capLon;
+                    if (ratio > maxLaunchDemand) {
+                        maxLaunchDemand = ratio;
+                    }
+                }
+                double fLonDemand = 0.0;
+                if (fd != 0.0) {
+                    fLonDemand = fd;
+                } else if (brakeDecel > 0.0) {
+                    // TUNE bias: the per-patch brake demand (the total across patches is unchanged).
+                    double brakeForce = this.mass * brakeDecel / n * brakeWeight;
+                    double stop = share * Math.abs(vLon) / DT;
+                    double mag = Math.min(brakeForce, stop);
+                    if (absEquipped) {
+                        // Simulated ABS (electronic devices): keep the demand under the lock
+                        // threshold (tuning.absLimit() x capLon) so the tyres never leave rolling
+                        // friction - the car remains steerable under braking and leaves no skid.
+                        mag = Math.min(mag, this.tunedAbsLimit * capLon);
+                    }
+                    fLonDemand = vLon > 0.0 ? -mag : (vLon < 0.0 ? mag : 0.0);
+                }
+                if (brakeDecel <= 0.0) {
+                    double frr = this.mass * dragAccel * (1.0 - pedal) / n;
+                    frr = Math.min(frr, share * Math.abs(vLon) / DT);
+                    fLonDemand += vLon > 0.0 ? -frr : (vLon < 0.0 ? frr : 0.0);
+                }
+                double eNorm = Math.hypot(fLonDemand / capLon, fLatDemand / capLatPatch);
+                if (eNorm > 1.0 && eNorm > 1.0e-12) {
+                    double scale = 1.0 / eNorm;
+                    fLon = fLonDemand * scale;
+                    fLat = fLatDemand * scale;
+                    // The circle is saturated. If the contact was sliding sideways -> drifting; if the
+                    // driver is on the throttle -> the driven tyre is slipping too -> wheelSpin, which
+                    // makes updateEngineSpeed free-rev the crank (displayRpm) and updateVisualState spin
+                    // the wheel from that engine RPM (getWheelSpinRate()).
+                    if (Math.abs(vLat) > 0.35) {
+                        anyLatSlip = true;
+                    }
+                    if (driving && Math.abs(fd) > 1.0e-9) {
+                        anyLongSlip = true;
+                    }
+                } else {
+                    fLon = fLonDemand;
+                    fLat = fLatDemand;
+                }
+            }
+            // force in heading frame (Ff along f, FL along local +x) and world
+            double fF = fLon * c - fLat * sd;
+            double fL = fLon * sd + fLat * c;
+            totalFx += fF * fx + fL * lx;
+            totalFz += fF * fz + fL * lz;
+            totalTorque += px * fF - pz * fL;
+        }
 
-        // Neutral steer: the tracks counter-rotate while the hull is (nearly) stopped. The engine is
-        // under load rather than idling, so let the crank free-rev towards the pedal exactly like a
-        // wheelspin - and let the tracks smoke, which is the only feedback that says "the engine is
-        // working, the ground is not letting go".
-        if (steering && Math.abs(forward) < TRACK_PIVOT_SPEED && this.isEngineRunning()
-                && this.throttleLevel > 0.0) {
+        // ---- integrate the friction forces / yaw moment (gravity was folded in before the solve) ----
+        vx += (totalFx / this.mass) * DT;
+        vz += (totalFz / this.mass) * DT;
+        omega += (totalTorque / inertia) * DT;
+
+        double vmag = Math.hypot(vx, vz);
+        double cap = this.reversing ? Math.min(this.getMaxSpeed(), this.reverseMaxSpeed()) : this.getMaxSpeed();
+        if (vmag > cap) {
+            vx *= cap / vmag;
+            vz *= cap / vmag;
+            vmag = cap;
+        }
+        // LOW-SPEED STATIC STICK (wheeled): explicit Coulomb projection over the four patches overshoots
+        // at very low speed and left a 20 Hz limit cycle after stopping (measured in tools/FrictionProbe
+        // before this: v~0.17 m/s with omega flipping +-0.23 rad/s every tick; handbrake+steer: v~0.06,
+        // omega +-0.18). No drive / no foot brake / a slope the coast drag can hold / both v and omega
+        // below the stick thresholds -> rest for this tick. The yaw is applied AFTER this check, so a
+        // stuck tick does not rotate. Steep slopes (g*tan(theta) > dragAccel) are NOT stuck and still
+        // roll; handbrake/steer are allowed (drive and foot brake are what must stay responsive).
+        if (!this.trackPhysics && !driving && brakeDecel <= 0.0
+                && Math.abs(gAccel) <= dragAccel + 1.0e-9
+                && vmag < STICK_SPEED && Math.abs(omega) < STICK_OMEGA) {
+            vx = 0.0;
+            vz = 0.0;
+            omega = 0.0;
+            vmag = 0.0;
+            anyLatSlip = false;
+        }
+        // Integrate the heading: the yaw rate the friction moments produced this tick IS the turn.
+        this.setYRot(this.getYRot() + (float) Math.toDegrees(omega * DT));
+        double vForward = vx * fx + vz * fz;
+
+        this.yawRate = omega;
+        if (vmag < 1.0e-3) {
+            this.speed = 0.0;
+            this.velocityYaw = this.getYRot();
+        } else {
+            this.speed = vmag;
+            this.velocityYaw = (float) Math.toDegrees(Math.atan2(-vx, vz));
+        }
+        this.wheelSpin = anyDrive && anyLongSlip;
+        this.launchSlipDemand = driving ? maxLaunchDemand : 0.0;
+        this.tractionSlip = this.wheelSpin; // true driven-wheel longitudinal slip only; excludes track pivot below
+        // A held handbrake at speed is a slide request in its own right (docs/new-physics.md §9): all
+        // tyres have lost their rolling grip, so keep the drift flag on even before a
+        // measurable slip angle has built up - that is what drives the tyre smoke / skid-squeal feedback.
+        // Tracked chassis never entered the tyre drift state.
+        // Tracked chassis never enter the tyre drift state (and its skid-squeal/smoke bound): they only
+        // report wheelSpin below. Their lateral friction still saturates physically via anyLatSlip.
+        this.drifting = !this.trackPhysics && (anyLatSlip
+                || (handbrake && !this.reversing && vmag > STOP_DRIFT_SPEED)
+                // A foot-brake lock-up slides in BOTH directions (S forward / W braking the reverse).
+                || (brakeLockActive && vmag > STOP_DRIFT_SPEED));
+
+        // ---- reverse-gear state machine (same rules as before) ----
+        if (this.reversing) {
+            if (vForward >= -1.0e-4) {
+                this.reversing = false;
+            }
+        } else if (!handbrake && s && !w) {
+            if (vmag < REVERSE_ENTER_SPEED && vForward <= 0.3) {
+                this.reversing = true;
+            }
+        }
+        // Tracked neutral steer under throttle while (nearly) stopped is the engine working against the
+        // tracks, not a free roll: let the crank free-rev and the tracks smoke as the old model did.
+        if (this.trackPhysics && !handbrake && this.isEngineRunning() && this.throttleLevel > 0.0
+                && (a || d || viewSteer) && vmag < TRACK_PIVOT_SPEED) {
             this.wheelSpin = true;
         }
 
+        // TRACTION CONTROL (2026-12-28, electronic devices): a small, smoothed drive-output cut when
+        // the driven tyres actually slip (tractionSlip) or the hull is sliding sideways (drifting).
+        // Gate = an installed electronic-devices stability curve (all four shipped devices have one;
+        // empty = no electronics -> target 0). Track pivot wheelSpin is excluded by tractionSlip.
+        boolean tractionControlSlip = this.electronicsActive && !this.electronicStability.isEmpty()
+                && (this.tractionSlip || this.drifting);
+        double tcTarget = tractionControlSlip ? this.tunedTcCut : 0.0;
+        double tcRate = tcTarget > this.tractionControlCut
+                ? TRACTION_CONTROL_ATTACK_RATE : TRACTION_CONTROL_RELEASE_RATE;
+        this.tractionControlCut += (tcTarget - this.tractionControlCut) * (1.0 - Math.exp(-tcRate * DT));
+
+        this.updateWallClamp();
         this.updateEngineSpeed(true, this.throttleLevel, handbrake);
         this.updateGForces(prevSpeed);
     }
 
+    // Whether a contact locator is one of the steering wheels ("turning wheel locators").
+    private boolean isSteeringLocator(double x, double z) {
+        for (Vec3 t : this.turningWheelLocators) {
+            if (t != null && Math.abs(t.x - x) < 0.05 && Math.abs(t.z - z) < 0.05) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // --- Tracked-chassis steering helpers (docs/new-physics.md §11, §14) ------------------------------
     // Steering authority (rad/s) for this tick. Dual flow is a separate hydraulic circuit: it works at
     // a standstill, and its rate follows the engine's pedal (the steering pump is driven by the crank),
     // with a low idle floor so the hull can still be trimmed without revving. Clutch-and-brake has no
@@ -6259,41 +6985,6 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 OMEGA_CAP * this.steerSpeedDamp());
     }
 
-    // Extra yaw (rad/s) from a LEFT/RIGHT thrust imbalance, in the sign the hull integrator uses (positive
-    // = turning left, see updateSteering): more thrust on the right side turns the hull left. Zero while the
-    // engine is off or the handbrake is set (neither side drives), and for a wheeled chassis.
-    private double trackDriveAsymmetry() {
-        if (!this.trackPhysics || !this.isEngineRunning() || this.handbrake) {
-            return 0.0;
-        }
-        if (this.drivetrainFrozen()) {
-            return 0.0;
-        }
-        double throttle = Mth.clamp(this.throttleLevel, 0.0, 1.0);
-        if (throttle <= 0.0) {
-            return 0.0;
-        }
-        return (this.trackLeftFactor - this.trackRightFactor) * TRACK_ASYM_OMEGA * throttle;
-    }
-    // Speed the treads scrub off in a turn. A tracked vehicle drags its whole contact patch sideways to
-    // rotate, so turning always costs speed; brake-steering adds the braked track's own drag on top.
-    private double updateTrackScrub(double forward) {
-        if (this.yawRate == 0.0) {
-            return forward;
-        }
-        double scrub = TRACK_SCRUB * Math.abs(this.yawRate) * DT;
-        if (!this.dualFlowTransmission) {
-            scrub += TRACK_BRAKE_STEER_DECEL * DT;
-        }
-        if (forward > 0.0) {
-            return Math.max(0.0, forward - scrub);
-        }
-        if (forward < 0.0) {
-            return Math.min(0.0, forward + scrub);
-        }
-        return forward;
-    }
-
     // Fraction of the engine's thrust that reaches the ground while steering: the dual-flow unit takes
     // its power from the same crank, so a hard turn is also a slower one. 1.0 for a wheeled chassis.
     private double trackDriveEfficiency() {
@@ -6304,11 +6995,50 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return 1.0 - TRACK_STEER_POWER_SPLIT * rel;
     }
 
-    // Steering: the heading's yaw rate - gripped steering ramps linearly toward the target; during a
-    // drift the small-angle gripped feel blends into the drift model (exponential approach to the
-    // higher driftOmega with inertia, releases hold momentum). Also tracks the visual steerAngle.
-    private void updateSteering(boolean steering, int turn, double omega, double driftOmega, Player driver) {
+    // AIRBORNE steering only: the grounded path is updateFrictionPhysics, where the yaw comes from tyre
+    // friction. With no contact the old yaw-rate controller still turns the chassis in mid-air: look
+    // steering drives a P-D target rate, keyboard steering ramps yawRate towards +/-omega. Also tracks
+    // the visual steerAngle. (No ground drift branch here - that state machine was replaced by §14.)
+    private void updateSteering(boolean steering, int turn, double omega, Player driver) {
         this.prevSteerAngle = this.steerAngle;
+        // --- Halo-style LOOK STEERING ("steer with view") -------------------------------------------
+        // The heading target is the driver's LOOK yaw (player yRot, synced to the server while riding):
+        // the P-D controller asks for a yaw rate that closes the heading error (yaw increasing = turning
+        // right = toward a larger view yaw; the same sign convention as keyboard steering where `turn` is
+        // -1 for left / +1 for right). The request is clamped to the speed-limited authority `omega`, so
+        // at a standstill nothing turns, and in reverse the nose still tracks the view (S drives the hull
+        // backwards via velocityYaw 180 degrees off the nose). Ramping reuses the normal steer ramp.
+        if (this.steerWithView && driver != null) {
+            float viewYaw = driver.getYRot();
+            float errDeg = Mth.wrapDegrees(viewYaw - this.getYRot());
+            double maxRate = Math.abs(omega);
+            double desired = 0.0;
+            if (Math.abs(errDeg) > VIEW_STEER_DEADBAND_DEG) {
+                double errRad = Math.toRadians(errDeg);
+                desired = Mth.clamp(VIEW_STEER_GAIN * errRad - VIEW_STEER_DAMP * this.yawRate,
+                        -maxRate, maxRate);
+            }
+            this.viewSteerRate = desired;
+            if (!this.trackPhysics) {
+                // Front wheels visually lock in proportion to the heading error (full lock at 45 deg).
+                float lock = Mth.clamp(errDeg / VIEW_STEER_FULL_DEG, -1.0f, 1.0f);
+                float targetSteer = (float) (lock * this.steerMaxDeg() * this.steerMultiplier);
+                this.steerAngle += (targetSteer - this.steerAngle) * Mth.clamp(STEER_SMOOTH_RATE * DT, 0.0f, 1.0f);
+            } else {
+                this.steerAngle += (0.0f - this.steerAngle) * Mth.clamp(STEER_SMOOTH_RATE * DT, 0.0f, 1.0f);
+            }
+            double rampRate = Math.abs(desired) < 1.0e-4 && Math.abs(this.yawRate) < 1.0e-4
+                    ? STEER_RAMP_RATE
+                    : this.speedScaledSteerRamp(desired * this.yawRate < 0.0 ? STEER_COUNTER_RAMP_RATE : STEER_RAMP_RATE);
+            if (this.yawRate < desired) {
+                this.yawRate = Math.min(desired, this.yawRate + rampRate * DT);
+            } else if (this.yawRate > desired) {
+                this.yawRate = Math.max(desired, this.yawRate - rampRate * DT);
+            }
+            this.applyYawRotation();
+            return;
+        }
+        this.viewSteerRate = this.yawRate;
         // Tracks have no steering wheels: their yaw comes from the track speed difference, so the
         // visual steer angle stays at neutral (otherwise a track binding that used the steering slots
         // would turn its wheels like a car's).
@@ -6318,53 +7048,27 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
                 ? (float) (-driver.xxa * this.steerMaxDeg() * this.steerMultiplier) : 0.0f;
         this.steerAngle += (targetSteer - this.steerAngle) * Mth.clamp(STEER_SMOOTH_RATE * DT, 0.0f, 1.0f);
 
-        if (this.drifting) {
-            double slide = Math.abs(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
-            double angleFactor = Mth.clamp(slide / DRIFT_COUNTER_FULL_ANGLE, 0.0, 1.0);
-
-            boolean counterSteer = steering && (turn * this.yawRate) < 0.0;
-            // Electronic stability ("balanced electronic devices"): during a drift the slide angle
-            // (deg between the velocity and the heading) LOCKS with-turn steering (正打) - the
-            // steering TARGET (omega/driftOmega) is scaled by the sensitivity curve, so the yaw rate
-            // can't rotate further into the slide than the lock allows. The response rate is unchanged
-            // (this is a lock, not a sensitivity change). Counter-steering (反打) / release unaffected.
-            double stabSens = steering && !counterSteer ? this.stabilitySensitivity(slide) : 1.0;
-
-            double grippedTarget = steering ? turn * omega * stabSens : 0.0;
-            double grippedRamp = !steering
-                    ? STEER_RAMP_RATE
-                    : this.speedScaledSteerRamp((turn * this.yawRate) < 0.0 ? DRIFT_SMALL_COUNTER_RAMP : DRIFT_SMALL_RAMP_RATE);
-            double grippedYaw = this.yawRate < grippedTarget
-                    ? Math.min(grippedTarget, this.yawRate + grippedRamp * DT)
-                    : Math.max(grippedTarget, this.yawRate - grippedRamp * DT);
-
-            double driftTarget = steering ? turn * driftOmega * stabSens : this.yawRate;
-            double base = counterSteer
-                    ? Mth.lerp(angleFactor, massScaled(DRIFT_LOW_INERTIA_RESPONSE), massScaled(DRIFT_COUNTER_RESISTANCE))
-                    : Mth.lerp(angleFactor, massScaled(DRIFT_LOW_INERTIA_RESPONSE), massScaled(DRIFT_STEER_INERTIA));
-            double response = base / (1.0 + this.speed * INERTIA_SPEED_SCALE);
-            double driftYaw = this.yawRate + (driftTarget - this.yawRate) * Math.min(response * DT, 1.0);
-
-            this.yawRate = Mth.lerp(angleFactor, grippedYaw, driftYaw);
+        double targetYawRate = steering ? turn * omega : 0.0;
+        double rampRate;
+        if (steering) {
+            double base = (turn * this.yawRate) < 0.0 ? STEER_COUNTER_RAMP_RATE : STEER_RAMP_RATE;
+            rampRate = this.speedScaledSteerRamp(base);
         } else {
-            double targetYawRate = steering ? turn * omega : 0.0;
-            double rampRate;
-            if (steering) {
-                double base = (turn * this.yawRate) < 0.0 ? STEER_COUNTER_RAMP_RATE : STEER_RAMP_RATE;
-                rampRate = this.speedScaledSteerRamp(base);
-            } else {
-                rampRate = STEER_RAMP_RATE;
-            }
-            if (this.yawRate < targetYawRate) {
-                this.yawRate = Math.min(targetYawRate, this.yawRate + rampRate * DT);
-            } else if (this.yawRate > targetYawRate) {
-                this.yawRate = Math.max(targetYawRate, this.yawRate - rampRate * DT);
-            }
+            rampRate = STEER_RAMP_RATE;
         }
-        // Rotate the body around the STEERING AXIS (centroid of the steering-wheel locators), not around
-        // the entity origin. If the pivot is at local P, keeping it fixed in the world while the yaw goes
-        // old -> new needs the origin to move by R(old)*P - R(new)*P. That shift is added to this tick's
-        // horizontal displacement in runPhysicsAndMove(), so it still goes through normal collision/move.
+        if (this.yawRate < targetYawRate) {
+            this.yawRate = Math.min(targetYawRate, this.yawRate + rampRate * DT);
+        } else if (this.yawRate > targetYawRate) {
+            this.yawRate = Math.max(targetYawRate, this.yawRate - rampRate * DT);
+        }
+        this.applyYawRotation();
+    }
+
+    // Rotate the body around the STEERING AXIS (centroid of the steering-wheel locators), not around
+    // the entity origin. If the pivot is at local P, keeping it fixed in the world while the yaw goes
+    // old -> new needs the origin to move by R(old)*P - R(new)*P. That shift is added to this tick's
+    // horizontal displacement in runPhysicsAndMove(), so it still goes through normal collision/move.
+    private void applyYawRotation() {
         float oldYaw = this.getYRot();
         float newYaw = oldYaw + (float) (this.yawRate * DT * 180.0 / Math.PI);
         Vec3 pivot = this.steeringAxisLocal;
@@ -6378,151 +7082,6 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.setYRot(newYaw);
     }
 
-    // Slip accumulation + drift state machine. Grip breaks when the accumulated INTENDED lateral G
-    // exceeds the tire's grip limit (maxLateralG); recovery when the slide-G drops below maxLateralG*0.5.
-    // The handbrake is a second entry path that skips the load build-up entirely (see handbrakeHolding).
-    private void updateSlipAndDrift(boolean steering, double intendedLatG) {
-        if (steering) {
-            this.slip = Math.min(this.slip + intendedLatG * DT, SLIP_CAP);
-        } else {
-            this.slip = Math.max(0.0, this.slip - SLIP_DECAY_RATE * DT);
-        }
-
-        // Current slide (deg between travel direction and heading) expressed on the grip-G scale.
-        float slide = Math.abs(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
-        double slideG = slide / DRIFT_SLIDE_FULL_G_DEG;
-
-        // Holding the handbrake at speed keeps the rear locked and the tires in the slip state: enter
-        // unconditionally (no accumulated slip needed) and refuse the normal "released and recovered"
-        // exit while it is held. At walking pace there is no slide to hold, so it behaves as a brake.
-        boolean handbrakeHolding = this.handbrake && !this.reversing && this.speed > STOP_DRIFT_SPEED;
-
-        if (this.drifting) {
-            this.driftTimer += DT;
-            // Ends once released and the slide drops below the grip-recovery threshold, or when the
-            // vehicle effectively stops. Gated on DRIFT_MIN_TIME so rapid taps don't kill a fresh drift.
-            if (!handbrakeHolding
-                    && ((this.driftTimer > DRIFT_MIN_TIME && !steering && slideG < this.gripLimit() * 0.5)
-                            || this.speed < STOP_DRIFT_SPEED)) {
-                this.drifting = false;
-                this.recovering = true;
-                this.driftTimer = 0.0;
-                this.slip = 0.0; // grip re-engages: clear the spent load so a re-drift has to re-accumulate it
-            }
-        } else if (handbrakeHolding) {
-            this.drifting = true;
-            this.recovering = false;
-            this.slip = 0.0;
-            this.driftTimer = 0.0;
-        } else if (!this.reversing) {
-            // Steering-driven entry: sustained steering overloads the grip (needs built-up slip so a
-            // casual tap doesn't re-slip). Slide-driven entry: a large EXISTING slide - e.g. the driver
-            // rotated the chassis in mid-air and just landed - means the tires can't supply the cornering
-            // force needed to follow the new heading, so lose grip and SLIDE OUT instead of snapping the
-            // velocity to the heading. Entry is NOT blocked while recovering (rapid re-taps re-slip).
-            boolean steeringSlip = intendedLatG > this.gripLimit() && this.slip > this.gripLimit();
-            boolean slideSlip = this.speed > STOP_DRIFT_SPEED && slideG > this.gripLimit() * 1.5;
-            if (steeringSlip || slideSlip) {
-                this.drifting = true;
-                this.recovering = false;
-                this.slip = 0.0;
-                this.driftTimer = 0.0; // start the minimum-duration window (slide needs time to kick out)
-            }
-        }
-    }
-
-    // Forward/brake/reverse: W accelerates via the engine curve (or the drivetrain's gearing), S brakes
-    // then reverses once stopped. Uphill, the slope's own resistance is taken off the result (see below).
-    private double updateLongitudinal(boolean w, boolean s, double forward) {
-        this.updateGear();
-        // Gravity's component along the slope, m/s^2, for the ground the wheels are standing on:
-        // POSITIVE when that ground rises towards the front (it costs speed), NEGATIVE downhill (it
-        // adds speed), zero on the flat. Signature, derivation and the traction limit: GradePhysics.
-        double gradeAccel = this.gradeResistance();
-        // Handbrake: the clutch is out, so the engine cannot drive either way (no W, no reverse). The
-        // locked rear axle scrubs speed at handbrakeAccel(), and because the wheels are not being
-        // driven, wheelSpin is cleared. No reverse is engaged while the handbrake is held; the slope
-        // still acts afterwards, so gravity can beat the handbrake on a steep enough hill.
-        if (this.handbrake) {
-            double decel = this.handbrakeAccel() * DT;
-            if (forward > 0.0) {
-                forward = Math.max(0.0, forward - decel);
-            } else if (forward < 0.0) {
-                forward = Math.min(0.0, forward + decel);
-            }
-            if (forward == 0.0) {
-                this.reversing = false;
-            }
-            forward = this.applyGrade(forward, gradeAccel);
-            this.wheelSpin = false;
-            return forward;
-        }
-        if (this.reversing) {
-            if (s) {
-                // Reverse drive: the same torque curve and turbo, geared through `reverse ratio`
-                // (docs/powertrain.md §2.6). Without a drivetrain this keeps the old constant.
-                forward -= this.applyTractionLimit(this.reverseDriveAccel(), gradeAccel) * DT;
-                // The un-driven share of the drivetrain still drags towards a stop (see the W branch).
-                forward += this.brakingEfficiencyScaled(massScaled(NATURAL_DECEL)) * (1.0 - this.pedal()) * DT;
-                forward = this.applyGrade(forward, gradeAccel);
-            } else if (w) {
-                forward += this.brakingEfficiencyScaled(massScaled(REVERSE_BRAKE)) * DT;
-                forward = this.applyGrade(forward, gradeAccel);
-            } else {
-                forward += this.brakingEfficiencyScaled(massScaled(NATURAL_DECEL)) * DT;
-                forward = this.applyGrade(forward, gradeAccel);
-            }
-            forward = Math.max(forward, -this.reverseMaxSpeed()); // cap reverse at its own redline speed
-            if (forward >= 0.0) {
-                forward = 0.0;
-                this.reversing = false; // braked/coasted to a stop: exit reverse
-            }
-        } else if (w) {
-            // Driven: engine thrust first, then the slope. The order matters - the two are separate
-            // forces and the grade must be able to cancel the thrust COMPLETELY on a hill the engine
-            // cannot hold, which a clamp after each term would hide.
-            //
-            // The TRACTION LIMIT is applied to the thrust, not to the total: it is a ceiling on what the
-            // contact patch can pass, so it belongs before gravity's slope pull is added. That ordering is
-            // what makes a slope too steep for the tires read as "wheels spinning, vehicle not climbing"
-            // instead of "vehicle climbing anyway" - see applyTractionLimit.
-            forward += this.applyTractionLimit(this.forwardDriveAccel(), gradeAccel) * DT;
-            // PART THROTTLE exists now that the Shift stabiliser drives this pedal (docs/new-physics.md
-            // §12), so the un-driven share of the drivetrain has to drag: at full pedal this term is 0
-            // (today's behaviour), at a lifted pedal it is exactly the coast branch's NATURAL_DECEL, and in
-            // between the vehicle engine-brakes proportionally. With a keyboard pedal (0 or 1) it never
-            // contributes, so nothing that existed before this feature changes.
-            forward -= this.brakingEfficiencyScaled(massScaled(NATURAL_DECEL)) * (1.0 - this.pedal()) * DT;
-            forward = this.applyGrade(forward, gradeAccel);
-        } else if (s) {
-            forward -= this.brakeAccel() * DT;
-            if (forward < 0.0) {
-                forward = 0.0; // brake to a stop
-            }
-            forward = this.applyGrade(forward, gradeAccel);
-            // Stopped (or nearly) while still holding S -> engage reverse (drift/recover cleared).
-            if (this.speed < REVERSE_ENTER_SPEED) {
-                this.reversing = true;
-                this.drifting = false;
-                this.recovering = false;
-                this.slip = 0.0;
-            }
-        } else {
-            forward -= this.brakingEfficiencyScaled(massScaled(NATURAL_DECEL)) * DT;
-            if (forward < 0.0) {
-                forward = 0.0;
-            }
-            forward = this.applyGrade(forward, gradeAccel);
-        }
-        // Nothing is driving the wheels this tick, so they cannot be spinning against a demand. Cleared
-        // here rather than inside applyTractionLimit (which is only reached on the two drive branches) so
-        // that lifting off the throttle always ends the effect immediately.
-        if (!w && !(this.reversing && s)) {
-            this.wheelSpin = false;
-        }
-        return forward;
-    }
-
     // Slope resistance for the ground under the wheels, m/s^2. The sign is on the GRADE: positive
     // means the ground rises in the forward direction, i.e. gravity has a component towards the
     // vehicle's REAR. Zero until the first tilt measurement and on the flat - see GradePhysics.
@@ -6530,116 +7089,23 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         if (!this.terrainPitchValid) {
             return 0.0;
         }
-        return GradePhysics.resistance(this.terrainPitch, this.gripLimit(), this.mass);
+        // A straight climb is limited by the longitudinal tyre cap (0.8x lateral by default), not by the
+        // old lateral reference; use the same friction coefficient the solver uses for forward grip.
+        return GradePhysics.resistance(this.terrainPitch, this.longitudinalFriction * this.gripMultiplier, this.mass);
     }
 
-    // Apply gravity's slope component to the forward component.
-    //
-    // `gradeAccel` is positive when the ground RISES towards the front, so gravity pulls the vehicle
-    // backwards. That is a LOSS when moving forward and a GAIN when moving backwards (rolling down a
-    // hill in reverse), so it is added with the sign of the slope and independently of `forward`.
-    // Treating it as "always oppose the motion" would be wrong: on a downhill the slope is helping
-    // and must be able to accelerate the vehicle, which is also why GradePhysics returns a SIGNED
-    // value rather than a magnitude.
-    //
-    // The slope may cancel the forward component but never REVERSE it. `speed` is rebuilt as
-    // sqrt(forward^2 + lateral^2), i.e. it is UNSIGNED, with the direction carried separately by
-    // velocityYaw - so letting this go negative would give a vehicle pointed UP the hill a positive
-    // speed and send it driving BACKWARDS down it. That is both wrong and a trap: the slope would
-    // silently reverse the controls at the crest. Instead the result is held at a standstill.
-    //
-    // Consequence, deliberately accepted: a vehicle left unattended on a slope does not roll down it.
-    // Modelling that properly needs the roll direction to become a first-class part of the motion
-    // model - the heading would have to be allowed to flip, or a separate rolling state tracked -
-    // which is a change to the whole longitudinal model rather than to this feature.
-    private double applyGrade(double forward, double gradeAccel) {
-        if (gradeAccel == 0.0 || forward == 0.0) {
-            // Standing still: the slope alone may not start the vehicle moving. See the note above -
-            // this is what keeps the "no rolling backwards" rule true even where the caller has just
-            // clamped the forward component to zero (coasting to a stop, or braking to a stop).
-            return forward;
-        }
-        double applied = forward - gradeAccel * DT;
-        // Sign flip = gravity overwhelmed whatever was driving the vehicle. Hold it there.
-        if (forward > 0.0 ? applied < 0.0 : applied > 0.0) {
+    // Gravity's along-slope component used by the friction model (m/s^2): positive when the ground
+    // rises toward the chassis front (it costs forward speed), negative downhill. `GradePhysics`
+    // expresses resistance per unit of HORIZONTAL travel as g*tan(theta); the friction solver keeps
+    // that convention and adds its own per-patch normal load (m*g*cos(theta)), so this is the pure
+    // slope piece with no rolling-resistance term.
+    private double slopeAccel() {
+        if (!this.terrainPitchValid) {
             return 0.0;
         }
-        return applied;
-    }
-
-    // Turning bleeds speed: cornering drag proportional to the actual turn rate.
-    private double updateTurnDrag(double forward) {
-        if (this.yawRate != 0.0) {
-            double turnDrag = TURN_DRAG_COEFF * this.speed * Math.abs(this.yawRate) * DT;
-            if (forward > 0.0) {
-                forward = Math.max(0.0, forward - turnDrag);
-            } else if (forward < 0.0) {
-                forward = Math.min(0.0, forward + turnDrag);
-            }
-        }
-        return forward;
-    }
-
-    // Lateral: during a drift it bleeds at the braking rate; gripped (not recovering / wall-sliding)
-    // it locks the velocity to the heading.
-    private double updateLateral(double lateral) {
-        if (this.drifting) {
-            // The handbrake keeps the rear sliding: it can only scrub a fraction of the lateral grip a
-            // rolling tire would, so the slide is carried instead of being wiped out at braking rate.
-            double latDecay = this.brakeAccel()
-                    * (this.handbrake ? HANDBRAKE_LATERAL_GRIP : 1.0) * DT;
-            if (Math.abs(lateral) <= latDecay) {
-                lateral = 0.0;
-            } else {
-                lateral -= Math.copySign(latDecay, lateral);
-            }
-        } else if (!this.recovering && !this.wallSliding) {
-            // Gripped, but the tires can still only supply `maxLateralG` of cornering force: bleed the
-            // lateral velocity off at that limit instead of snapping it to zero. Without this, a vehicle
-            // that rotated its chassis mid-air lands with a large slide and the velocity would SNAP to
-            // the new facing in one tick - it must slide out (limited lateral G) instead.
-            double maxDelta = Math.max(0.0, this.gripLimit() * GRAVITY * DT);
-            if (Math.abs(lateral) <= maxDelta) {
-                lateral = 0.0;
-            } else {
-                lateral -= Math.copySign(maxDelta, lateral);
-            }
-        }
-        return lateral;
-    }
-
-    // Rebuild speed + velocity direction from the forward/lateral components.
-    private void rebuildVelocity(double forward, double lateral) {
-        this.speed = Math.sqrt(forward * forward + lateral * lateral);
-        // The clamp is per DIRECTION. In reverse the cap must be the reverse gear's redline speed, not
-        // the forward top speed - otherwise the ratio-derived reverse limit (30 km/h by default) would
-        // be overridden by the forward one and the vehicle could reverse all the way to its top speed
-        // (docs/powertrain.md §2.6).
-        double cap = this.reversing ? Math.min(this.getMaxSpeed(), this.reverseMaxSpeed()) : this.getMaxSpeed();
-        if (this.speed > cap) {
-            this.speed = cap;
-        }
-        if (this.speed < 1.0e-3) {
-            this.speed = 0.0;
-            this.velocityYaw = this.getYRot();
-        } else {
-            this.velocityYaw = this.getYRot() + (float) Math.toDegrees(Math.atan2(lateral, forward));
-        }
-    }
-
-    // Recovering: realign the velocity toward the heading (exponential ease-out, continuous with the
-    // drift tail and no dead stop at the end - see docs/new-physics.md).
-    private void updateRecovery() {
-        if (this.recovering) {
-            float diff = Mth.wrapDegrees(this.velocityYaw - this.getYRot());
-            double remaining = diff * (1.0 - Mth.clamp(GRIP_RECOVERY * DT, 0.0, 1.0));
-            if (Math.abs(remaining) < 0.5) { // within ~0.5 deg: grip is fully re-established
-                this.velocityYaw = this.getYRot();
-                this.recovering = false;
-            } else {
-                this.velocityYaw = this.getYRot() + (float) remaining;
-            }
-        }
+        double clamped = Math.max(-GradePhysics.MAX_GRADE_DEG,
+                Math.min(GradePhysics.MAX_GRADE_DEG, this.terrainPitch));
+        return GRAVITY * Math.tan(Math.toRadians(clamped));
     }
 
     // While sliding along a wall, keep the velocity on the wall plane (see docs/new-physics.md).
@@ -7015,6 +7481,25 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             // slope it is the whole point: the wheel turns, the vehicle does not.
             this.wheelAngle = (float) (this.wheelAngle
                     + this.getWheelSpinRate() * SLIP_WHEEL_VISUAL_SCALE * DT / this.visualWheelRadius);
+        } else if (this.isEngineRunning() && !this.handbrake && !this.brakeLockActive
+                && this.throttleLevel > LAUNCH_SLIP_MIN_PEDAL
+                && animSpeed < LAUNCH_SLIP_FADE_SPEED
+                && this.launchSlipDemand > LAUNCH_SLIP_MIN_DEMAND) {
+            // LAUNCH SLIP VISUAL: a hard launch from low speed. The wheels keep their rolling rate
+            // and gain a fraction of the ENGINE's rate (getWheelSpinRate, from the launch-flare
+            // displayRpm) - the closer the demand sits to the grip ceiling, the more they blur.
+            // Fades to pure rolling by LAUNCH_SLIP_FADE_SPEED. Local readout only, like wheelSpin.
+            double fade = 1.0 - animSpeed / LAUNCH_SLIP_FADE_SPEED;
+            double slip = Math.min(this.launchSlipDemand, 1.0) * fade
+                    * Mth.clamp((this.throttleLevel - LAUNCH_SLIP_MIN_PEDAL) / (1.0 - LAUNCH_SLIP_MIN_PEDAL), 0.0, 1.0);
+            this.wheelAngle = (float) (this.wheelAngle + (spinSign
+                    * (animSpeed / this.visualWheelRadius
+                    + slip * this.getWheelSpinRate() / this.visualWheelRadius) * DT));
+        } else if (this.handbrake || this.brakeLockActive) {
+            // ALL tyres are LOCKED (the handbrake, or the foot brake on a no-ABS chassis): the wheel
+            // is skidding, not rolling - hold the accumulated angle while the hull slides on. Local
+            // readout only (same limitation as wheelSpin): a remote observer's wheels keep rolling;
+            // the server-spawned smoke and the synced drifting flag are what carry the lock-up out.
         } else if (animSpeed > 1.0e-3) {
             // No modulo: keep the accumulated angle unbounded so reverse is smooth; getWheelAngle
             // unwraps the per-frame interpolation.
@@ -7065,9 +7550,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private void spawnTireSmoke() {
         double slide = Math.abs(Mth.wrapDegrees(this.velocityYaw - this.getYRot()));
         int count = (int) Math.round(Mth.clamp(slide / 45.0 * 4.0, 0.0, 4.0));
-        // A straight-line handbrake lock-up has ~0 slide angle but the rear tires are still scrubbing,
-        // so it keeps a minimum plume instead of falling through the slide-scaled count.
-        if (this.handbrake) {
+        // A straight-line lock-up (handbrake, or the no-ABS foot brake) has ~0 slide angle but all
+        // tires are still scrubbing, so it keeps a minimum plume instead of falling through the
+        // slide-scaled count.
+        if (this.handbrake || this.brakeLockActive) {
             count = Math.max(count, HANDBRAKE_SMOKE_COUNT);
         }
         if (count <= 0) {
@@ -7094,9 +7580,76 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // edge against the wall side. Called from runPhysicsAndMove on the collision rising edge.
     private void spawnCollisionSparks(double impactSpeed) {
         int count = (int) Math.min(2 + impactSpeed * 0.5, 10);
-        double px = this.getX() + this.wallSideX * (this.boxWidth / 2.0);
-        double pz = this.getZ() + this.wallSideZ * (this.boxWidth / 2.0);
-        ((ServerLevel) this.level()).sendParticles(ParticleTypes.LAVA, px, this.getY() + 0.4, pz, count, 0.3, 0.3, 0.3, 0.12);
+        // DENSE AT THE CONTACT (2026-12-29 user: "撞击…的火花应该在接触位置密集产生，而不是在实体
+        // 位置产生"): the burst belongs at the hull corners furthest along the wall normal - the
+        // leading face's vertical edge pair, whose top and bottom corners span where the hull
+        // actually hit - not at the entity centre offset by half a box.
+        Vec3[] w = this.hullCornersWorld();
+        double best = Double.NEGATIVE_INFINITY;
+        for (Vec3 c : w) {
+            best = Math.max(best, this.wallSideX * c.x + this.wallSideZ * c.z);
+        }
+        List<Vec3> contact = new ArrayList<>();
+        for (Vec3 c : w) {
+            if (this.wallSideX * c.x + this.wallSideZ * c.z >= best - 0.15) {
+                contact.add(c);
+            }
+        }
+        if (contact.isEmpty()) {
+            return;
+        }
+        int per = Math.max(1, count / contact.size());
+        int rest = count - per * contact.size();
+        for (Vec3 c : contact) {
+            int n = per + (rest-- > 0 ? 1 : 0);
+            ((ServerLevel) this.level()).sendParticles(ParticleTypes.LAVA, c.x, c.y, c.z, n, 0.12, 0.15, 0.12, 0.12);
+        }
+    }
+
+    // Server-side only: the rolled-over hull's CONTINUOUS scrape sparks (the twin of the collision
+    // burst above - same lava particles). Emitted at the hull's leading edge along its slide
+    // direction, near the ground, while a non-wheel face slides at speed.
+    private void spawnScrapeSparks() {
+        int count = (int) Mth.clamp(1 + this.speed * 0.4, 1.0, 4.0);
+        // DENSE AT THE CONTACT: the grinding happens where the CURRENT detection face meets the
+        // ground, freshest along its LEADING edge - so the sparks go to the face ring's lowest
+        // corners biased to the slide direction, not to the entity centre.
+        Vec3[] w = this.hullCornersWorld();
+        int[] ring = ROLL_FACES[Math.max(0, Math.min(ROLL_FACES.length - 1, this.rollFace))];
+        double vRad = Math.toRadians(this.velocityYaw);
+        double dirX = -Math.sin(vRad);
+        double dirZ = Math.cos(vRad);
+        double minY = Double.MAX_VALUE;
+        for (int idx : ring) {
+            minY = Math.min(minY, w[idx].y);
+        }
+        List<Vec3> contact = new ArrayList<>();
+        for (int idx : ring) {
+            if (w[idx].y <= minY + 0.25) {
+                contact.add(w[idx]);
+            }
+        }
+        if (contact.isEmpty()) {
+            return;
+        }
+        // The leading edge pair: the two contact corners furthest along the slide.
+        Vec3 leadA = null;
+        Vec3 leadB = null;
+        for (Vec3 c : contact) {
+            if (leadA == null || dirX * c.x + dirZ * c.z > dirX * leadA.x + dirZ * leadA.z) {
+                leadB = leadA;
+                leadA = c;
+            } else if (leadB == null || dirX * c.x + dirZ * c.z > dirX * leadB.x + dirZ * leadB.z) {
+                leadB = c;
+            }
+        }
+        Vec3 b = leadB != null ? leadB : leadA;
+        int per = Math.max(1, count / 2);
+        int rest = count - per * 2;
+        for (Vec3 c : new Vec3[]{leadA, b}) {
+            int n = per + (rest-- > 0 ? 1 : 0);
+            ((ServerLevel) this.level()).sendParticles(ParticleTypes.LAVA, c.x, c.y + 0.1, c.z, n, 0.15, 0.1, 0.15, 0.10);
+        }
     }
 
     // --- Crash repair (falls + wall hits heal back, battle damage does not) ------------------------
@@ -7193,6 +7746,16 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
 
     private void onLanded(double impactSpeed) {
         this.lastLandingSpeed = impactSpeed;
+        // Landing suspension inertia (2026-12-28): only the real airborne->ground rising edge from
+        // runPhysicsAndMove calls this. Small bumps (impact <1 m/s) leave the car's attitude untouched.
+        if (this.rollMode == ROLL_NORMAL && impactSpeed >= LANDING_SUSPENSION_MIN_IMPACT) {
+            this.landingSuspensionTicks = Math.max(this.landingSuspensionTicks, LANDING_SUSPENSION_TICKS);
+            // compress the suspension downwards first (negative visual Y); the spring rebounds up and rings.
+            double kick = Mth.clamp(impactSpeed * LANDING_BOUNCE_VEL_PER_IMPACT,
+                    LANDING_BOUNCE_MIN_VEL, LANDING_BOUNCE_MAX_VEL);
+            this.suspensionOffsetY = 0.0;
+            this.suspensionVelY = -kick;
+        }
         // Whether this landing costs HP. This is the ONLY gate: a drop that is too short or too slow does not
         // hurt, and therefore does not speak either (the `fall` one-shot reads this flag).
         boolean hurts = impactSpeed >= FALL_DAMAGE_THRESHOLD
@@ -7207,6 +7770,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // sides (it depends only on the fall), which is what lets the client sound follow the damage without
         // being able to read it.
         if (!this.level().isClientSide) {
+            // LANDING SPARKS (2026-12-29 user: "载具受到摔落伤害也应该在落地点生成火花"): a fall that
+            // costs HP throws the same lava burst a wall hit does - at the landing point, count
+            // scaling with the impact speed exactly like spawnCollisionSparks.
+            this.spawnLandingSparks(impactSpeed);
             double damage = FALL_DAMAGE_COEFF * (impactSpeed - FALL_DAMAGE_THRESHOLD)
                     * (impactSpeed - FALL_DAMAGE_THRESHOLD);
             // Landing damage is REPAIRABLE too (see updateRepair).
@@ -7214,6 +7781,48 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             PacketDistributor.sendToPlayersTrackingEntity(this, new VehicleImpactEventPayload(
                     this.getId(), true, true, impactSpeed));
         }
+    }
+
+    // Server-side only: lava-burst sparks at the landing point of a HP-costing fall (the twin of
+    // spawnCollisionSparks - same particles, same count curve, but centred on the hull's landing
+    // spot instead of a wall edge).
+    private void spawnLandingSparks(double impactSpeed) {
+        int count = (int) Math.min(2 + impactSpeed * 0.5, 10);
+        // DENSE AT THE CONTACT (2026-12-29 user: "落地产生的火花应该在接触位置密集产生"): the whole
+        // underside lands together, so the burst is split across every corner in the lowest
+        // contact band - the spots that actually slapped the ground - not the entity centre.
+        Vec3[] w = this.hullCornersWorld();
+        double minY = Double.MAX_VALUE;
+        for (Vec3 c : w) {
+            minY = Math.min(minY, c.y);
+        }
+        List<Vec3> contact = new ArrayList<>();
+        for (Vec3 c : w) {
+            if (c.y <= minY + 0.25) {
+                contact.add(c);
+            }
+        }
+        if (contact.isEmpty()) {
+            return;
+        }
+        int per = Math.max(1, count / contact.size());
+        int rest = count - per * contact.size();
+        for (Vec3 c : contact) {
+            int n = per + (rest-- > 0 ? 1 : 0);
+            ((ServerLevel) this.level()).sendParticles(ParticleTypes.LAVA, c.x, c.y + 0.1, c.z, n, 0.15, 0.1, 0.15, 0.12);
+        }
+    }
+
+    // The hull prism's 8 corners in world space (roll locators + roll.height, the same geometry the
+    // F3+B overlay draws) - the contact-point positions the three spark spawns above split their
+    // bursts across.
+    private Vec3[] hullCornersWorld() {
+        Vec3[] local = this.rollCornersLocal();
+        Vec3[] w = new Vec3[local.length];
+        for (int i = 0; i < local.length; i++) {
+            w[i] = this.bodyToWorld(local[i], this.getYRot(), this.visualPitch, this.visualRoll);
+        }
+        return w;
     }
 
     // Consumes the landing event. The sound system is the only consumer, so a plain take-and-clear keeps it
@@ -7244,7 +7853,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     }
 
     // Whether the tires have lost grip and are sliding. Read by the client's vehicle sound system for the
-    // skid squeal; the flag is derived per tick on both sides (see updateSlipAndDrift).
+    // skid squeal; the flag is derived per tick on both sides in updateFrictionPhysics (§14).
     public boolean isDrifting() {
         return this.drifting;
     }
@@ -7327,13 +7936,53 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // Friction tumble: a hull that is over and still sliding rolls in the direction it is travelling - the
     // contact edge catches and the box topples that way, like a barrel skidding on its side. Rolling without
     // slipping is w = v / r, with r the distance from the contact edge to the centre of mass.
-    private static final double ROLL_TUMBLE_MIN_SPEED = 1.0;  // m/s, below this the friction tumble stops
+    private static final double ROLL_TUMBLE_MIN_SPEED = 1.0;  // m/s, blend reference (see integrate rolled dynamics)
     // 2026-11-14: halved on request (rate x0.5, cap 120 -> 60) - the wreck tumbled too fast.
     private static final double ROLL_TUMBLE_GAIN = 0.5;       // fraction of the geometric w = v / r
     private static final double ROLL_TUMBLE_MAX_RATE = 60.0;  // deg/s cap
+    // 2026-12-28 user: one law for moving and stopped hulls, with rolling resistance and an edge-length
+    // cutoff. Wreck rolling always has the contact viscous damping (rest damping 5/s, rising continuously to
+    // the existing 20/s tumble grip by speed=1 m/s) and the fit spring fades out as the tumble becomes
+    // driven: speed>=1 -> old pure rolling servos (spring weight 0); speed=0 -> old wn8 fitting spring +
+    // 5/s viscous damping (no g-fall in ROLL_OVER). No discontinuity at speed=1.
+    private static final double ROLL_TUMBLE_REST_DAMPING = 5.0; // 1/s, angular velocity damping at rest
+    private static final double ROLL_TUMBLE_ROLLING_RESISTANCE = 1.2; // m/s^2 extra while actually rolling
+    // Scrape sparks (2026-12-29): minimum slide speed (m/s) before a non-wheel-face grind throws
+    // sparks - below this the hull is settling, not grinding.
+    private static final double ROLL_SCRAPE_SPARK_MIN_SPEED = 1.0;
+    // BOX TUMBLE (2026-12-29 user: "滚起来像个球，而不是一个长方体"): the old unified law drives omega
+    // toward the pure-rolling rate v/r - wheel/ball physics. A real BOX differs in two ways, both
+    // added here as incrementally-tunable terms on top of the tuned law:
+    //   1. PIVOT GRAVITY TORQUE: while a face holds, gravity's moment about the pivot edge is
+    //      RESTORING (m g lever, lever = CG-to-pivot-edge horizontal distance): the roll sags as it
+    //      climbs its own CG toward the apex, the lever shrinking to 0 as the plumb line nears the
+    //      edge - the per-face "tip, hesitate" cadence. Weight 0 = off.
+    //   2. FACE-SLAP LOSS: each face landing costs a chunk of angular + translational momentum -
+    //      the "chunk, chunk" a ball never has.
+    private static final double ROLL_PIVOT_TORQUE = 1.0;           // weight of the pivot-edge gravity moment
+    private static final double ROLL_PIVOT_TORQUE_MIN_ARM = 0.25;  // CG-to-pivot distance floor (m), keeps alpha finite
+    private static final double ROLL_FACE_SLAP_KEEP = 0.60;        // angular rate kept when a face lands
+    private static final double ROLL_FACE_SLAP_SPEED_KEEP = 0.85;  // translational speed kept (the slap scrubs)
+    private static final double ROLL_FACE_SLAP_MIN_RATE = 15.0;   // deg/s: below this the face change is settling, not a slap
+    // Tumble strength is no longer an arbitrary aspect power. For the face currently on the ground:
+    //   hCG   = perpendicular distance from rollMassCenter to that face (CG height above contact)
+    //   lever = horizontal distance from CG's projection to the nearest pivot edge of that face
+    //   friction overturning torque = mu * N * hCG (N~mg); gravity restoring torque = mg * lever
+    // strength = clamp(mu*hCG/lever, 0, 1) with mu=ROLL_OTHER_FACE_MU. Only axes that actually roll to
+    // a neighbouring face are enabled for the current face (a side face spins about its normal, not roll).
     private static final int ROLL_RIGHT_TICKS = 30;     // 1.5 s to swing it back upright
+    // (2026-12-23) The autonomous righting torque was removed. (2026-12-27) Throttle righting returns as
+    // a driver-commanded angular TARGET: holding the accelerator while rolled onto a SIDE face (2..5; not
+    // the roof) makes the same critically damped attitude spring command 0 deg. It is integrated through
+    // the inertia state, not a direct step; releasing the throttle removes the command immediately.
     private static final int ROLL_MODE_HYST = 3;        // ticks a face must persist before the state flips
-    private static final double ROLL_SLIDE_FRICTION = 6.0; // m/s^2, bare hull scraping along the ground
+    private static final double ROLL_SLIDE_FRICTION = 6.0; // m/s^2, wheels/base face resting: quick recovery stop
+    private static final double ROLL_OTHER_FACE_MU = 0.2;  // Coulomb mu for side/roof/other faces on the ground
+    // Friction coefficient used only in the TUMBLE torque balance (2026-12-28 user: rolling over faces was
+    // still a bit too hard; set the friction used to COMPUTE face tipping to 0.8). Sliding/deceleration
+    // still uses ROLL_OTHER_FACE_MU=0.2; this is the ground-contact friction moment mu*N*hCG in
+    // tumbleStrengths only.
+    private static final double ROLL_TUMBLE_TIP_MU = 0.8;
     // A WRECK ON A HILL KEEPS GOING (2026-11-24). The tumble is driven by speed (w = v / r), so a hull that
     // lost its speed on a slope froze halfway down. The surface the DETECTION FACE rests on is now fitted
     // every tick (updateRollSlope) and gravity pulls the wreck along it: the wreck accelerates downhill, the
@@ -7341,7 +7990,6 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // (v <-> w through the rolling constraint), not two separate feedback loops.
     private static final double ROLL_SLOPE_STOP_DEG = 6.0;      // below this a wreck does not roll on its own
     private static final double ROLL_ROLL_ACCEL_FACTOR = 0.6;    // share of g*sin(slope) a rolling box gets
-    private static final double ROLL_ROLL_FRICTION = 0.5;        // m/s^2, rolling resistance on a slope
     private static final double ROLL_DOWNHILL_TURN_SECONDS = 1.2; // how fast its travel turns downhill
     private static final double ROLL_SLIDE_STOP_SPEED = 0.25;    // m/s, below this a wreck on the flat parks
     private static final float ROLL_HANG_PUSH_DEG = 3.5f;        // extra press on a side with no ground under it
@@ -7354,103 +8002,35 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private static final float ROLL_ADOPT_SNAP = 8.0f;  // deg a remote copy tolerates before snapping to the wire
     private static final float ROLL_PUBLISH_STEP = 4.0f; // deg a mirrored pose may drift before the tag is re-sent
     private static final double ROLL_PIN_BAND = 0.06;   // blocks: corners this close to the lowest are all "contact"
-    // RIGHTING TORQUE ("翻滚时那股把检测面往底面推的力"): it exists ONLY while the hull is actually rolling -
-    // it is added inside the friction-tumble branch, so once the wreck stops (speed < ROLL_TUMBLE_MIN_SPEED)
-    // there is no force at all and it stays exactly where it lies. Each tumble AXIS gets its own torque,
-    // proportional to THAT axis's angular rate (so a pure somersault only gets a pitch torque, a pure side
-    // roll only a roll torque), and the torque is always applied in the direction that rotates the hull
-    // back towards bottom-down ("add" when it comes at it from the 360 side, "subtract" from the 0 side).
-    //
-    // The two regimes are per the request:
-    //   - A SUMERSAULT (rotating about the left-right axis = the pitch state) gets the torque ALL the time;
-    //   - A SIDE ROLL (about the fore-aft axis = the roll state) only gets the FULL strength once it is
-    //     about to come back onto its wheels; for the rest of the revolution it only gets a weak one, so a
-    //     roll usually keeps going and settles where it stopped, and only a slow one gets caught.
-    // Keeping every gain below 1 is what makes it "felt but not guaranteed": both the tumble and the push
-    // scale with the same angular rate, so the ratio alone decides - at 1.0 they cancel and the hull freezes
-    // mid-roll (measured), above 1 it is dragged upright every single time.
-    //
-    // Raised 2026-11-22 ("力度再大点"): 0.5/0.5/0.15 -> 0.75/0.75/0.30. Raised again 2026-11-24
-    // ("力度再大点"): 0.75/0.75/0.30 -> 0.90/0.90/0.40. Probe (TumbleProbe2, 17 starts per axis, v=15):
-    //
-    //     gains        roll caught   pitch caught   residual @60 deg roll / pitch
-    //     0.75/0.75/0.30   11/17        10/17           16.7 / 15.8 deg
-    //     0.85/0.85/0.35   11/17         9/17           11.2 / 10.2 deg   (one somersault pushed over)
-    //     0.90/0.90/0.40   11/17        10/17            7.9 /  7.5 deg   <-- here
-    //     1.00/1.00/0.50   10/17        10/17            1.9 /  1.9 deg   (hulls pushed over instead)
-    //
-    // So 0.90 is the largest value that keeps every case the old gain caught AND leaves the hull about twice
-    // as close to level when it settles. Above 1.0 the push overruns the tumble and drags hulls over.
-    private static final double ROLL_RIGHTING_GAIN_PITCH = 0.90;   // somersault: always this share of the rate
-    private static final double ROLL_RIGHTING_GAIN_ROLL_NEAR = 0.90; // side roll, about to land on its wheels
-    private static final double ROLL_RIGHTING_GAIN_ROLL_FAR = 0.40; // side roll, still far from bottom-down
-    private static final float ROLL_RIGHTING_NEAR_DEG = 45.0f;    // "about to be bottom-down" window, deg
-    private static final float ROLL_RIGHTING_DONE = 1.0f;         // deg of tilt left: nothing to push any more
-    // WHAT DRIVES THE RIGHTING TORQUE: the hull's SPEED, not its tumble rate (2026-11-24, "回正的力还是太小，
-    // 我推测是车子没有滚动起来").
-    //
-    // The push used to be `GAIN * |axis| * rate`, with `rate` the friction tumble's angular rate. That rate is
-    // `speed / radius * gain`, and it SATURATES at ROLL_TUMBLE_MAX_RATE (60 deg/s) from about 3 m/s up - so
-    // every rollover faster than walking pace got exactly the same, small push, and a wreck that was sliding
-    // without actually rotating (the ground fit holding it, a flat pose, the contact edge not catching) got
-    // very little because the same rate scaled the push. Speed is what the hull really carries into the crash,
-    // so the push now follows speed directly:
-    //
-    //     rightRate = min(ROLL_RIGHT_MAX_RATE, speed * ROLL_RIGHT_RATE_PER_MPS)
-    //
-    // 20 deg/s per m/s reproduces the OLD push below ~3 m/s (there the tumble rate was proportional to speed
-    // too), and keeps GROWING above it instead of hitting the ceiling: at 12 m/s and over the push is 240/60 =
-    // 4x the old one (about 10.8 deg/tick for a somersault instead of 2.7). The tumble itself is unchanged -
-    // it still uses its own rate, so the wreck still rolls with its travel.
-    private static final double ROLL_RIGHT_RATE_PER_MPS = 20.0;  // deg/s of push per m/s of speed
-    private static final double ROLL_RIGHT_MAX_RATE = 240.0;     // deg/s cap, reached at 12 m/s (43 km/h)
-    // ...and a hard cap on ONE TICK of that expectation, i.e. on how fast the hull is expected to come back
-    // up (it is no longer ADDED to the tumble, see expectedTumbleStep, so this is a plain rate ceiling).
-    // 5 deg/tick (2026-11-24, "调回 5"): the expectation semantics make this a pure recovery RATE, so 5 no
-    // longer doubles a somersault the way the old additive push did - it is what brings the hull back up
-    // smartly, and the probe recovers 17/17 somersaults and 14/17 side rolls at this value.
-    private static final float ROLL_RIGHT_MAX_STEP_DEG = 5.0f;   // deg/tick
-    // Above this axis factor (|along| for pitch, |side| for roll) the hull is really tumbling on that axis, so
-    // a hull past a quarter turn is pushed the way it is rolling. Below it the hull is merely SLIDING - a hull
-    // on its side sliding straight ahead has |side| ~ 0 - and there is no direction to continue, so the push
-    // takes the shortest way back instead. (The push MAGNITUDE never uses these factors: a side-lying hull
-    // sliding forward must still be righted, which is exactly what it was not doing.)
-    private static final double ROLL_RIGHT_TIE_MIN_FACTOR = 0.3;
-    // Takeoff tumble: leaving the ground converts the hull's ATTITUDE into angular velocity, so a ramp launch
-    // carries a flip instead of flying flat. The magnitude comes from the angle between the world vertical and
-    // the DETECTION FACE's outward normal at the moment the hull leaves the ground, times this gain
-    // (deg/s per degree), capped. The direction is the hull's own tilt: a nose-up launch keeps pitching up
-    // (a backflip), a side-down launch keeps rolling (a barrel roll).
-    // 2026-11-14: halved on request (4 -> 2, cap 180 -> 90) - the tumble was too violent in game.
-    private static final double TAKEOFF_SPIN_GAIN = 2.0;
-    private static final double TAKEOFF_SPIN_MAX = 90.0;
-    private static final double TAKEOFF_SPIN_MIN_TILT = 1.0; // below this the hull is level: no tumble
+    // THREE-POINT SUPPORT (2026-12-23). A rolled hull that has lost its momentum (speed below ROLL_TUMBLE_MIN_SPEED)
+    // can come to rest on uneven ground with THREE of the detection face's four probes touching the terrain and
+    // the fourth hanging over a dip / edge. The normal hang rule ("a probe with nothing under it is pulled down
+    // to ROLL_DEEP_DROP") then makes that corner chase the void every tick, rocking the hull about the three
+    // contact corners - a visible 20 Hz jitter. Once at least three probes TOUCH (their corner is within
+    // ROLL_CONTACT_GAP of its ground), the hanging fourth is no longer pulled down: its `want` is frozen at its
+    // CURRENT height (zero residual -> it contributes nothing to the fit) and the hanging-side push is skipped
+    // for it. The hold is re-evaluated every tick: the moment a second probe lifts, or the fourth touches, the
+    // normal hang logic resumes.
+    private static final double ROLL_CONTACT_GAP = 0.06; // blocks: corner at most this far above its ground = touching
+    // LOW-CONTACT REST LATCH (2026-12-27). The three-point hold above needs >=3 touching corners. A hull
+    // that stops leaning on a block edge / one corner can instead have only 1-2 touching corners: the
+    // least-squares fit then alternates between two support solutions every tick (pitch/roll flip by
+    // ~4 deg and restHullOnGround lifts it ~0.5 blocks each way) - the same visible 20 Hz shake. A single
+    // hanging corner must still be allowed to tip the hull over a ledge, so we do NOT simply freeze from
+    // the first contact. Only when the applied fit step reverses direction at low contact and low speed
+    // do we latch the current face + contact mask and hold the attitude; the latch releases after the
+    // face/contact mask has been different for ROLL_LOW_CONTACT_RELEASE_TICKS consecutive ticks (a real
+    // change of support, not the every-other-tick oscillation).
+    private static final int ROLL_LOW_CONTACT_LIMIT = 2;
+    private static final int ROLL_LOW_CONTACT_RELEASE_TICKS = 3;
+    private static final float ROLL_REST_REVERSE_STEP = 0.25f; // deg: smaller steps are fit noise
+    // With no throttle (or on the roof face 1) the hull still rotates only by its friction tumble / ground
+    // spring and stays where it stopped; right-click winch (ROLL_RIGHTING, 1.5 s, same spring to 0) remains
+    // the manual recovery for every face including upside down.
     private boolean airborne;                           // the last tilt update was in the air
     // All four ACTIVE probes had ground within reach on the last grounded tick. Read by the tilt follow: a
     // hull hanging part of itself over a drop tips toward the void SLOWLY (see ROLL_HANG_STEP).
     private boolean allProbesSupported;
-    private boolean justLanded;                         // this tick is the first one back on the ground
-    // Landing recovery: a LANDING_TICKS (0.2 s) smoothstep from the attitude the hull landed with onto the
-    // ground fit, instead of the fit's own slow follow.
-    private static final int LANDING_TICKS = 4;
-    private int landingTicks;                           // ticks of the fast landing recovery left (0 = none)
-    private float landingFromPitch;                     // attitude the hull touched down with
-    private float landingFromRoll;
-    // Landing recoil ("回弹"): the landing SNAP is instant, so on its own it would read as a teleport. The
-    // correction it skipped becomes a damped wobble added on top of the rendered attitude for BOUNCE_TICKS -
-    // the hull overshoots the ground pose, swings back and settles. Amplitude is a fraction of the skipped
-    // correction, capped, so a big flip does not fling the model around.
-    private static final int BOUNCE_TICKS = 10;         // 0.5 s
-    private static final float BOUNCE_GAIN = 0.35f;     // fraction of the skipped correction used as recoil
-    private static final float BOUNCE_MAX = 8.0f;       // deg, cap on the recoil amplitude
-    private static final float BOUNCE_MIN = 1.5f;       // deg of skipped correction below which nothing wobbles
-    private float bounceAmpPitch;                       // recoil amplitude for the current landing
-    private float bounceAmpRoll;
-    private int bounceTicks;                            // ticks of recoil left (0 = none)
-    private float bouncePitch;                          // current recoil offset, added to the rendered attitude
-    private float bounceRoll;
-    private float prevBouncePitch;                      // previous tick's offset, for partial-tick interpolation
-    private float prevBounceRoll;
     private static final int FACE_BOTTOM = 0;           // the base quad = the four "tyre" probes
     // Corner rings of the six faces. 0..3 are the base quad (front-left, front-right, rear-left,
     // rear-right) and 4..7 the same points raised by `roll.height`. A face whose ring contains a raised
@@ -7459,10 +8039,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             {0, 1, 3, 2}, {4, 5, 7, 6}, {0, 1, 5, 4}, {1, 3, 7, 5}, {3, 2, 6, 7}, {2, 0, 4, 6}};
     private int rollMode = ROLL_NORMAL;
     private int rollRightTicks;        // progress of the winch-back animation
-    private float rollRightPitch0;     // attitude when the winch-back started
-    private float rollRightRoll0;
     private float pitchRate;           // deg/s angular velocity - preserved in mid-air (no torque there)
     private float rollRate;
+    private int landingSuspensionTicks; // >0: NORMAL landing spring is under-damped, instant snap held off
+    private double suspensionOffsetY;   // blocks, visual vertical suspension displacement (+up)
+    private double prevSuspensionOffsetY;
+    private double suspensionVelY;      // blocks/s, vertical oscillator velocity
     private boolean hullGrounded;      // the hull prism has terrain under it (not falling)
     // The surface the CURRENT detection face rests on (any face, not just the base): downhill direction in
     // world space and the angle, fitted from the probes that have ground under them. Consumed by the
@@ -7472,7 +8054,17 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private double rollDownhillZ;
     private boolean rollSlopeValid;
     private int rollFace = FACE_BOTTOM; // detection face last tick (state flip + debugging)
+    // The detection face the last FACE-SLAP saw (2026-12-29): the flip edge is where a tumbling box
+    // lands its next face and loses a chunk of momentum. Tracked on both simulating sides.
+    private int lastSlapFace = FACE_BOTTOM;
     private int rollFaceTicks;         // consecutive ticks on the far side of the flip (hysteresis)
+    // Low-contact rest latch (see the constants above). -1 = not latched; otherwise the detection-face
+    // probe mask (bits 0..3) and face it was latched on. The previous applied fit step detects reversal.
+    private int lowContactLatchMask = -1;
+    private int lowContactLatchFace = -1;
+    private int lowContactLatchReleaseTicks;
+    private float restPrevStepP;
+    private float restPrevStepR;
     // Server side: ticks left of "the driving client owns the hull pose" (see acceptDriverHullState). While it
     // is positive the ground fit does not run here at all - the pose is whatever the client last reported.
     private int hullMirrorTicks;
@@ -7504,6 +8096,127 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return c;
     }
 
+    // Moment of inertia for the two attitude axes from the roll prism's extents (wheel/track locators raised
+    // by roll.height) and the resolved mass. A box: I_pitch = m/12 (height^2 + length^2), I_roll =
+    // m/12 (width^2 + height^2). The spring/damper coefficients below are derived from this I, so a
+    // heavier/longer chassis stores more angular momentum at the same rate.
+    private void updateAttitudeInertia() {
+        Vec3[] c = this.rollCornersLocal();
+        double halfX = 0.05, halfZ = 0.05, minY = 0.0, maxY = 0.0;
+        for (Vec3 p : c) {
+            halfX = Math.max(halfX, Math.abs(p.x));
+            halfZ = Math.max(halfZ, Math.abs(p.z));
+            minY = Math.min(minY, p.y);
+            maxY = Math.max(maxY, p.y);
+        }
+        double width = 2.0 * halfX;
+        double length = 2.0 * halfZ;
+        double height = Math.max(0.05, maxY - minY);
+        double mass = Math.max(0.1, this.mass);
+        this.attitudeInertiaPitch = Math.max(1.0e-3, mass * (height * height + length * length) / 12.0);
+        this.attitudeInertiaRoll = Math.max(1.0e-3, mass * (width * width + height * height) / 12.0);
+    }
+
+    // Critically damped angular spring toward the equilibrium pitch/roll. The torque is
+    //   K*(target-angle) - C*omega + I*extraAlpha,  K = I*omegaN^2, C = 2*zeta*I*omegaN
+    // then alpha = torque/I is integrated semi-implicitly and the angle uses the NEW omega. Using the
+    // inertia means any torque impulse (e.g. a future collision or an asymmetric righting command) gives
+    // a heavy chassis a smaller angular acceleration. `extraAlpha` is an angular acceleration in deg/s^2.
+    private void integrateAttitudeSpring(float targetPitch, float targetRoll,
+                                         double extraAlphaPitch, double extraAlphaRoll) {
+        this.integrateAttitudeSpring(targetPitch, targetRoll, extraAlphaPitch, extraAlphaRoll, 1.0);
+    }
+
+    private void integrateAttitudeSpring(float targetPitch, float targetRoll,
+                                         double extraAlphaPitch, double extraAlphaRoll,
+                                         double springScale) {
+        double rad2deg = 180.0 / Math.PI;
+        double wn = ATTITUDE_SPRING_OMEGA;
+        double kP = this.attitudeInertiaPitch * wn * wn;
+        double zeta = this.rollMode == ROLL_NORMAL && this.landingSuspensionTicks > 0
+                ? LANDING_SUSPENSION_DAMPING_RATIO : ATTITUDE_DAMPING_RATIO;
+        double cP = 2.0 * zeta * this.attitudeInertiaPitch * wn;
+        double scale = Mth.clamp(springScale, 0.0, 4.0);
+        double torqueP = scale * (kP * Math.toRadians(targetPitch - this.visualPitch)
+                - cP * Math.toRadians(this.pitchRate))
+                + this.attitudeInertiaPitch * Math.toRadians(extraAlphaPitch);
+        double kR = this.attitudeInertiaRoll * wn * wn;
+        double cR = 2.0 * zeta * this.attitudeInertiaRoll * wn;
+        double torqueR = scale * (kR * Math.toRadians(targetRoll - this.visualRoll)
+                - cR * Math.toRadians(this.rollRate))
+                + this.attitudeInertiaRoll * Math.toRadians(extraAlphaRoll);
+        this.pitchRate = this.clampAttitudeRate(this.pitchRate
+                + (float) (torqueP / this.attitudeInertiaPitch * rad2deg * DT));
+        this.rollRate = this.clampAttitudeRate(this.rollRate
+                + (float) (torqueR / this.attitudeInertiaRoll * rad2deg * DT));
+        this.visualPitch += this.pitchRate * (float) DT;
+        this.visualRoll += this.rollRate * (float) DT;
+    }
+
+    private float clampAttitudeRate(float rate) {
+        return Mth.clamp(rate, -ATTITUDE_MAX_RATE, ATTITUDE_MAX_RATE);
+    }
+
+    // Falling-probe free fall (2026-12-27; extended 2026-12-28 to low ground): every active probe that
+    // is NOT touching (ground=NaN, or its current corner is more than TILT_SUPPORT_DROP above its own
+    // ground) accelerates downward uniformly at g=ROLL_PROBE_FALL_G blocks/s^2. Its Jacobian:
+    //   jp = dy/dpitch, jr = dy/droll (blocks per degree) averaged over the falling probes,
+    //   direction u = -normalize(avgJp, avgJr) (steepest descent of those points),
+    //   coeff = |(avgJp,avgJr)|, alphaDeg = g / max(coeff, ROLL_PROBE_FALL_MIN_LEVER).
+    // Then omega += alpha*DT and angle += omega*DT with NO spring, damping or rate cap (uniform
+    // acceleration). Non-NaN `want` stays up-only; this is gravity, not the terrain spring pulling down.
+    // The angular acceleration (deg/s^2) of the falling-probe gravity, as {pitch, roll}; null if no
+    // probe is falling or the lever degenerates. Shared by the NORMAL g-fall and the unified ROLL_OVER
+    // branch (which now also keeps the probes' normal falling/raising physics).
+    private double[] probeFallAcceleration(float pitch0, float roll0, float yaw, Vec3[] local, int[] active,
+                                           double[] ground) {
+        double sumJp = 0.0;
+        double sumJr = 0.0;
+        int n = 0;
+        for (int k = 0; k < 4; k++) {
+            int ci = active[k];
+            Vec3 b = local[ci];
+            double h = this.bodyToWorld(b, yaw, pitch0, roll0).y;
+            double gg = ground[ci];
+            if (!Double.isNaN(gg) && h - gg <= TILT_SUPPORT_DROP) {
+                continue; // not falling / touching for this branch
+            }
+            double hp = this.bodyToWorld(b, yaw, pitch0 + 0.05f, roll0).y;
+            double hr = this.bodyToWorld(b, yaw, pitch0, roll0 + 0.05f).y;
+            sumJp += (hp - h) / 0.05;
+            sumJr += (hr - h) / 0.05;
+            n++;
+        }
+        if (n == 0) {
+            return null;
+        }
+        double avgJp = sumJp / n;
+        double avgJr = sumJr / n;
+        double len = Math.hypot(avgJp, avgJr);
+        if (len <= 1.0e-9) {
+            return null;
+        }
+        double uP = -avgJp / len;
+        double uR = -avgJr / len;
+        // Singularity guard: the vertical part of the Jacobian goes to zero at a vertical pitch/roll;
+        // floor the effective lever -> alpha capped at g/0.02 = 500 deg/s^2 (g=10).
+        double coeffEff = Math.max(len, ROLL_PROBE_FALL_MIN_LEVER);
+        double alphaDeg = ROLL_PROBE_FALL_G / coeffEff; // degrees/s^2
+        return new double[]{uP * alphaDeg, uR * alphaDeg};
+    }
+
+    private void integrateProbeFall(float pitch0, float roll0, float yaw, Vec3[] local, int[] active,
+                                    double[] ground) {
+        double[] alpha = this.probeFallAcceleration(pitch0, roll0, yaw, local, active, ground);
+        if (alpha == null) {
+            return;
+        }
+        this.pitchRate += (float) (alpha[0] * DT);
+        this.rollRate += (float) (alpha[1] * DT);
+        this.visualPitch += this.pitchRate * (float) DT;
+        this.visualRoll += this.rollRate * (float) DT;
+    }
+
     // Vehicle-local (data frame) point -> world, for a body tilted by (pitch, roll). Same composition as
     // tiltVehicleLocal / the renderer (yaw * X(-pitch) * Z(-roll)), so the probes sit exactly where the
     // drawn hull is - which is what makes the detection face and the drawn body agree.
@@ -7514,6 +8227,51 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         double sin = Math.sin(rad);
         return new Vec3(this.getX() + p.x * cos - p.z * sin, this.getY() + p.y,
                 this.getZ() + p.x * sin + p.z * cos);
+    }
+
+    // --- Debug overlay accessors (F3+B, HaloOmniMotiveClient.onRenderLevelStage, 2026-12-29) ---
+    // The rollover solver's OWN geometry, interpolated to the pose the model is drawn with, so the
+    // overlay tracks the hull instead of ticking at 20 Hz: the 8 probe corners, the mass centre, the
+    // detection face the CG's plumb line currently leaves through, and that face's corner ring.
+    public Vec3[] debugRollCornersWorld(float partialTick) {
+        float yaw = Mth.rotLerp(partialTick, this.yRotO, this.getYRot());
+        float pitch = this.getPitch(partialTick);
+        float roll = this.getRoll(partialTick);
+        double ox = Mth.lerp(partialTick, this.xOld, this.getX());
+        double oy = Mth.lerp(partialTick, this.yOld, this.getY());
+        double oz = Mth.lerp(partialTick, this.zOld, this.getZ());
+        double rad = Math.toRadians(yaw);
+        double cos = Math.cos(rad);
+        double sin = Math.sin(rad);
+        Vec3[] local = this.rollCornersLocal();
+        Vec3[] out = new Vec3[8];
+        for (int i = 0; i < 8; i++) {
+            Vec3 p = rotX(rotZ(local[i], -roll), -pitch);
+            out[i] = new Vec3(ox + p.x * cos - p.z * sin, oy + p.y, oz + p.x * sin + p.z * cos);
+        }
+        return out;
+    }
+
+    public Vec3 debugRollMassCenterWorld(float partialTick) {
+        float yaw = Mth.rotLerp(partialTick, this.yRotO, this.getYRot());
+        float pitch = this.getPitch(partialTick);
+        float roll = this.getRoll(partialTick);
+        double ox = Mth.lerp(partialTick, this.xOld, this.getX());
+        double oy = Mth.lerp(partialTick, this.yOld, this.getY());
+        double oz = Mth.lerp(partialTick, this.zOld, this.getZ());
+        double rad = Math.toRadians(yaw);
+        double cos = Math.cos(rad);
+        double sin = Math.sin(rad);
+        Vec3 p = rotX(rotZ(this.rollMassCenter, -roll), -pitch);
+        return new Vec3(ox + p.x * cos - p.z * sin, oy + p.y, oz + p.x * sin + p.z * cos);
+    }
+
+    public int debugRollFace() {
+        return this.rollFace;
+    }
+
+    public static int[] debugRollFaceRing(int face) {
+        return ROLL_FACES[Math.max(0, Math.min(ROLL_FACES.length - 1, face))];
     }
 
     // Outward unit normal of one face of the (world-space) prism.
@@ -7605,10 +8363,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // calls normal (right-click tests the live detection face - see hullFlipped), and a copy that is one
         // hysteresis behind must still snapshot its pose instead of animating 0 -> 0.
         if (wire == ROLL_RIGHTING && this.rollMode != ROLL_RIGHTING) {
-            this.rollRightPitch0 = this.visualPitch;
-            this.rollRightRoll0 = this.visualRoll;
             this.rollRightTicks = 0;
             this.rollMode = ROLL_RIGHTING;
+            this.pitchRate = 0.0f; // the winch stops the hull before pulling; both sides start the same spring
+            this.rollRate = 0.0f;
+            this.lowContactLatchMask = -1;
+            this.lowContactLatchReleaseTicks = 0;
+            this.restPrevStepP = 0.0f;
+            this.restPrevStepR = 0.0f;
             this.speed = 0.0; // the winch rights the hull where it lies (matches the server)
             return;
         }
@@ -7694,13 +8456,126 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // ground under the probes), but the probes are the four corners of the DETECTION FACE of the prism,
     // the fit is a real least squares over the two angles, the angle is unlimited, and the hull is pinned
     // to the corner it stands on so it rolls instead of spinning.
+    // 2026-12-28 (latest): general torque-based rolling strength for the face on the ground.
+    // Returns {pitchPos, pitchNeg, rollPos, rollNeg}, where + means increasing visualPitch/Roll rate.
+    //   hCG   = vertical height of rollMassCenter above this face plane (ground is y~0)
+    //   for each Euler rotation axis a (world): omega(+rate) = -a; n = up x a_horizontal.
+    //   lever(+rate) = max_{support corners}(n.r) - n.cg   (that side is driven down => pivot edge)
+    //   lever(-rate) = n.cg - min_{support corners}(n.r)
+    //   strength = clamp(mu*hCG/lever, 0, 1), mu=ROLL_TUMBLE_TIP_MU(0.8) for face tipping.
+    // The axis geometry uses the actual yaw/pitch/roll, so it is correct for hulls lying on any face:
+    // e.g. on the right side (+x down), increasing pitch rotates about the horizontal yawed X axis and
+    // tips over the front/rear edge (lever ~ halfLength), while roll tips toward roof or wheels.
+    // If a rotation axis is (nearly) vertical, that DOF is a spin, not a tip -> strength 0.
+    private double[] tumbleStrengths(int face) {
+        double[] geo = this.tumblingLevers(face);
+        if (geo == null) {
+            return new double[]{0.0, 0.0, 0.0, 0.0}; // face not pointing down
+        }
+        double mu = ROLL_TUMBLE_TIP_MU;
+        double hCG = geo[4];
+        return new double[]{
+                Mth.clamp(mu * hCG / Math.max(1.0e-3, geo[0]), 0.0, 1.0),
+                Mth.clamp(mu * hCG / Math.max(1.0e-3, geo[1]), 0.0, 1.0),
+                Mth.clamp(mu * hCG / Math.max(1.0e-3, geo[2]), 0.0, 1.0),
+                Mth.clamp(mu * hCG / Math.max(1.0e-3, geo[3]), 0.0, 1.0)};
+    }
+
+    // Raw pivot-edge geometry for the current face, UNCLAMPED (tumbleStrengths clamps its ratio;
+    // the BOX PIVOT GRAVITY TORQUE needs the raw lever): {leverPitch(+), leverPitch(-),
+    // leverRoll(+), leverRoll(-), hCG}, or null when the face is not pointing down.
+    private double[] tumblingLevers(int face) {
+        float pitch = this.visualPitch;
+        float roll = this.visualRoll;
+        float yaw = this.getYRot();
+        Vec3[] local = this.rollCornersLocal();
+        Vec3[] w = new Vec3[8];
+        Vec3 sum = Vec3.ZERO;
+        for (int i = 0; i < 8; i++) {
+            w[i] = this.bodyToWorld(local[i], yaw, pitch, roll);
+            sum = sum.add(w[i]);
+        }
+        Vec3 centre = sum.scale(0.125);
+        Vec3 nFace = rollFaceNormal(w, face, centre);
+        if (nFace.y >= -1.0e-4) {
+            return null;
+        }
+        Vec3 cg = this.bodyToWorld(this.rollMassCenter, yaw, pitch, roll);
+        double hCG = Math.max(0.0, nFace.dot(cg.subtract(w[ROLL_FACES[face][0]])) / nFace.y);
+        double py = Math.toRadians(yaw);
+        double pp = Math.toRadians(pitch);
+        double sy = Math.sin(py), cy = Math.cos(py), sp = Math.sin(pp), cp = Math.cos(pp);
+        // pitch axis (world): d/d(+pitch) of Ry(yaw) Rx(-pitch) ... is rotation by -1 about Ry(yaw) e_x
+        double axP = cy, azP = sy;
+        // roll axis (world): Ry(yaw) Rx(-pitch) e_z = (-sy*cp, sp, cy*cp)
+        double axR = -sy * cp, ayR = sp, azR = cy * cp;
+        double[] levP = this.tippingLevers(w, face, cg, axP, 0.0, azP);
+        double[] levR = this.tippingLevers(w, face, cg, axR, ayR, azR);
+        return new double[]{
+                levP == null ? 0.0 : levP[0], levP == null ? 0.0 : levP[1],
+                levR == null ? 0.0 : levR[0], levR == null ? 0.0 : levR[1],
+                hCG};
+    }
+
+    // For a rotation axis a about the body origin (omega = -rate*a), returns the gravity lever from
+    // the CG to the pivot edge for +rate and -rate. Geometry is the projected support face polygon.
+    // n = up x a_horizontal. For +rate, points with larger n.r move down -> pivot edge at max n.r.
+    private double[] tippingLevers(Vec3[] w, int face, Vec3 cg, double ax, double ay, double az) {
+        double hy = Math.hypot(ax, az);
+        if (hy < 0.15) {
+            return null; // vertical axis: spinning on the face, no tipping pivot
+        }
+        double ux = ax / hy, uz = az / hy;
+        double nx = uz, nz = -ux; // up x a_horizontal
+        double min = Double.POSITIVE_INFINITY, max = Double.NEGATIVE_INFINITY;
+        for (int idx : ROLL_FACES[face]) {
+            double d = nx * w[idx].x + nz * w[idx].z;
+            min = Math.min(min, d);
+            max = Math.max(max, d);
+        }
+        double cd = nx * cg.x + nz * cg.z;
+        return new double[]{max - cd, cd - min};
+    }
+
+    // Direction of pure rolling for velocity v: omega = up x v / r (horizontal axis perpendicular to
+    // travel). The state convention is R = Ry(yaw) Rx(-pitch) Rz(-roll), so +pitchRate rotates about
+    // aP=Ry(yaw)e_x and +rollRate about aR=Ry(yaw)Rx(-pitch)e_z; omega(+rate) = -axis*rate.
+    // Returns { -dot(omegaDirXZ, aP), -dot(omegaDirXZ, aR) } = desired rate signs.
+    private double[] tumbleRateProjection(float pitch, float roll, float yaw) {
+        double vRad = Math.toRadians(this.velocityYaw);
+        double vx = -Math.sin(vRad);
+        double vz = Math.cos(vRad);
+        double ox = vz;  // up x v = (vz, 0, -vx)
+        double oz = -vx;
+        double py = Math.toRadians(yaw);
+        double pp = Math.toRadians(pitch);
+        double sy = Math.sin(py), cy = Math.cos(py);
+        double cp = Math.cos(pp);
+        double axP = cy, azP = sy;                       // Ry(yaw) e_x
+        double axR = -sy * cp, azR = cy * cp;           // Rx(-pitch) e_z horizontal part
+        double projPitch = -(ox * axP + oz * azP);
+        double projRoll = -(ox * axR + oz * azR);
+        return new double[]{projPitch, projRoll};
+    }
+
+    // How much of this hull's motion is in a rolling direction for the current face/sign (0 = sliding
+    // or spinning on the face, 1 = friction torque is enough to tip it). Used for the extra rolling
+    // resistance on the speed and for the spring/contact blend weight.
+    private double tumbleRollingStrength() {
+        double[] s = this.tumbleStrengths(this.rollFace);
+        double[] proj = this.tumbleRateProjection(this.visualPitch, this.visualRoll, this.getYRot());
+        double projPitch = proj[0];
+        double projRoll = proj[1];
+        double sPitch = projPitch > 0.0 ? s[0] : s[1];
+        double sRoll = projRoll > 0.0 ? s[2] : s[3];
+        return Math.min(1.0, Math.hypot(projPitch * sPitch, projRoll * sRoll));
+    }
+
     private void updateVisualTilt() {
         this.prevVisualPitch = this.visualPitch;
         this.prevVisualRoll = this.visualRoll;
-        this.prevBouncePitch = this.bouncePitch;
-        this.prevBounceRoll = this.bounceRoll;
+        this.prevSuspensionOffsetY = this.suspensionOffsetY;
         this.stepCameraRolledBlend();
-        this.stepLandingBounce();
         this.syncRollState();
         if (this.rollMode == ROLL_RIGHTING) {
             this.stepRighting();
@@ -7713,7 +8588,6 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             // All that is left for this side is the hull's PLACEMENT on the terrain, and the state machine is
             // skipped too: the client reports the state along with the pose, so the two cannot fold apart.
             this.hullMirrorTicks--;
-            this.justLanded = false;
             Vec3[] mirrored = new Vec3[8];
             double[] mirroredGround = new double[8];
             this.hullCorners(this.visualPitch, this.visualRoll, mirrored, mirroredGround);
@@ -7744,23 +8618,44 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             }
         }
         if (!this.onGround() && !supported) {
-            // AIRBORNE. The hull has no ground to fit to, so it keeps rotating with the angular velocity it
-            // had - and the FIRST airborne tick derives that velocity from how the hull was leaning when it
-            // left the ground (`applyTakeoffSpin`): launching nose-up keeps pitching up, i.e. a backflip, and
-            // a side-down launch keeps rolling, i.e. a barrel roll. A hull that is already OVER keeps the
-            // tumble rate the fit gave it.
+            // AIRBORNE: no ground spring. The angular velocity built up while the hull was following the
+            // terrain / G lean is preserved (true angular inertia); there is no "rotate by takeoff angle"
+            // kick any more. Landing will feed this same omega into the ground spring.
             if (!this.airborne) {
                 this.airborne = true;
-                if (this.rollMode == ROLL_NORMAL) {
-                    this.applyTakeoffSpin();
-                }
+                this.landingSuspensionTicks = 0;
+                this.suspensionOffsetY = 0.0;
+                this.suspensionVelY = 0.0;
             }
             this.visualPitch += this.pitchRate * (float) DT;
             this.visualRoll += this.rollRate * (float) DT;
             return;
         }
-        this.justLanded = this.airborne;
         this.airborne = false;
+        if (this.rollMode == ROLL_NORMAL) {
+            if (this.landingSuspensionTicks > 0) {
+                // vertical suspension oscillator (visual, semi-implicit with 4 substeps for stability)
+                double k = LANDING_BOUNCE_OMEGA * LANDING_BOUNCE_OMEGA;
+                double c = 2.0 * LANDING_BOUNCE_ZETA * LANDING_BOUNCE_OMEGA;
+                double h = DT / 4.0;
+                for (int sub = 0; sub < 4; sub++) {
+                    double acc = -k * this.suspensionOffsetY - c * this.suspensionVelY;
+                    this.suspensionVelY += acc * h;
+                    this.suspensionOffsetY += this.suspensionVelY * h;
+                }
+                if (--this.landingSuspensionTicks <= 0) {
+                    this.suspensionOffsetY = 0.0;
+                    this.suspensionVelY = 0.0;
+                }
+            } else if (this.suspensionOffsetY != 0.0 || this.suspensionVelY != 0.0) {
+                this.suspensionOffsetY = 0.0;
+                this.suspensionVelY = 0.0;
+            }
+        } else {
+            this.landingSuspensionTicks = 0;
+            this.suspensionOffsetY = 0.0;
+            this.suspensionVelY = 0.0;
+        }
         Vec3 sum = Vec3.ZERO;
         for (Vec3 w : world) {
             sum = sum.add(w);
@@ -7780,7 +8675,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         //   - nothing under it      -> it hangs, pulling that side of the hull down (tips it over)
         //   - ground well below it   -> it dips toward that ground (a slope, a ledge)
         //   - ground at/just below   -> it rests on it (never pulled into a dip the hull is spanning)
-        //   - ground above it        -> it is lifted onto it (the hull climbs onto what it hits)
+        //   - ground above it        -> it is lifted onto it ONLY while the VANILLA collision box is on the
+        //                               ground (onGround). If the box is airborne a probe ray can still see
+        //                               ground within one block; that must not lift the hull (raise gate
+        //                               below), it may only follow ground DOWN (see 2026-12-27 user rule).
         //
         // "Ground above it" only makes sense up to what the TYRES could ride up (`maxUpStep`). The probe ray
         // starts ROLL_RAY_UP (2.5) above the probe, so anything the hull is driving UNDER - a low ceiling, an
@@ -7790,29 +8688,94 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         // ground the hull can be standing on, so it is ignored and the probe simply rests at the datum.
         double base = this.getY();
         double highestGround = base + Math.max(0.0, this.maxUpStep()) + 0.1;
+        boolean allowProbeRaise = this.onGround(); // vanilla collision box touches the ground this tick
         double[] want = new double[4];
         double[] raw = new double[4];
         int liveProbes = 0;
+        boolean anyRaiseTarget = false; // any probe wants to lift the hull this tick (instant-raise snap)
         for (int k = 0; k < 4; k++) {
             Vec3 w = world[active[k]];
             double g = ground[active[k]];
             if (Double.isNaN(g)) {
-                want[k] = w.y - ROLL_DEEP_DROP;
+                // 2026-12-29 (user: "现在我有g-fall了还需要 NaN 拟合需求 −24 格吗，不需要就删了"):
+                // in NORMAL driving, a probe with nothing under it (an ice hole open to the water)
+                // no longer demands a 24-block dive in the FIT - that poisoned target was exactly
+                // what the instant-raise branch could apply in ONE tick (the "sudden weird
+                // rotation"). The probe now FREEZES at its current height in the fit - the same
+                // zero-residual rule as the three-point hold - so the fitted target stays sane and
+                // the unsupported corner dives physically through g-fall alone. ROLL_OVER KEEPS the
+                // deep demand: a wreck's fit-spring uses it to tip over cliff edges, a tuned
+                // behaviour (see the cliff rounds); the instant branch is NORMAL-only anyway.
+                want[k] = this.rollMode == ROLL_NORMAL ? w.y : w.y - ROLL_DEEP_DROP;
                 raw[k] = base - TILT_RAY_RANGE;
                 continue;
             }
             if (g > highestGround) {
                 g = base; // a ceiling / overhang, not ground: rest on the datum instead of climbing onto it
             }
-            want[k] = g < base - TILT_SUPPORT_DROP ? g : Math.max(g, base);
+            double wantK = g < base - TILT_SUPPORT_DROP ? g : Math.max(g, base);
+            // NO ACTIVE DOWNWARD PULL (2026-12-27 user): terrain-adaptation probes only LIFT. A lower
+            // ground (well below, or a shallow dip) must not set a target below the corner's current
+            // height - that was the terrain spring sucking the probe/car nose downward when the front
+            // wheels left a cliff while their rays still saw lower ground. Clamp every non-NaN target
+            // up to CURRENT corner height; with onGround false the raise gate below then pins it to
+            // exactly w.y. Missing/NaN probes are NOT clamped here: they still fall under g=10 via
+            // integrateProbeFall.
+            wantK = Math.max(wantK, w.y);
+            if (!allowProbeRaise) {
+                // RAISE GATE (2026-12-27 user): terrain-adaptation probe targets may lift a corner only
+                // when the vanilla collision box is on the ground. While the box is airborne (onGround
+                // false), clamp every non-NaN target to the corner's CURRENT height: the fit cannot
+                // raise the hull onto a ledge (nor pull it down, see above). G lean (added to
+                // targetPitch/Roll after the fit), missing-probe g=ROLL_PROBE_FALL_G, threePointHold and
+                // the low-contact latch are separate and unchanged.
+                wantK = Math.min(wantK, w.y);
+            } else if (wantK > w.y + 1.0e-3) {
+                // Terrain adaptation raising (uphill/kerb) must stay on the fast terrain spring. Do NOT
+                // let a different hanging probe's slow g-fall branch pre-empt it (2026-12-28 user bug:
+                // terrain raise had become as slow as g=0.7 because g-fall took over whenever ANY probe
+                // had a gap). g-fall is used only when no probe is asking to raise.
+                anyRaiseTarget = true;
+            }
+            want[k] = wantK;
             raw[k] = g;
             if (g >= base - ROLL_LAUNCH_DROP) {
                 liveProbes++;
             }
         }
-        // Remembered for the takeoff tumble: all four probes had a surface under them, i.e. the hull launched
-        // off something it was riding (a ramp, a crest, a kerb) rather than dropping off an EDGE. A probe that
-        // finds nothing, or only ground well below, is the canyon case - see applyTakeoffSpin.
+        // THREE-POINT SUPPORT (2026-12-23): when at least three probes are TOUCHING the ground (corner within
+        // ROLL_CONTACT_GAP of its ground surface), the remaining probe - hanging over a drop, or hovering over
+        // lower ground - must not be pulled down any more; it is held where it is until the situation changes.
+        // Checked against the raw ground height: a probe whose ray found no ground is never touching.
+        int touching = 0;
+        int contactMask = 0;
+        boolean anyFallingProbe = false;
+        for (int k = 0; k < 4; k++) {
+            int ci = active[k];
+            double g = ground[ci];
+            if (!Double.isNaN(g) && world[ci].y - g <= ROLL_CONTACT_GAP) {
+                touching++;
+                contactMask |= 1 << k;
+            } else if (Double.isNaN(g) || world[ci].y - g > TILT_SUPPORT_DROP) {
+                // 2026-12-28 user: low ground also free-falls under g=10, not only NaN. Use the real
+                // drop threshold TILT_SUPPORT_DROP=0.45 (NOT ROLL_CONTACT_GAP=0.06): ordinary driving
+                // gaps of a few cm must not trigger g-fall / pre-empt the terrain spring.
+                anyFallingProbe = true;
+            }
+        }
+        boolean threePointHold = touching >= 3;
+        if (threePointHold) {
+            for (int k = 0; k < 4; k++) {
+                int ci = active[k];
+                double g = ground[ci];
+                boolean contact = !Double.isNaN(g) && world[ci].y - g <= ROLL_CONTACT_GAP;
+                if (!contact) {
+                    want[k] = world[ci].y; // freeze the hanging probe at its current height: zero residual
+                }
+            }
+        }
+        // Remembered for the upright hang-follow rate: all four probes had a surface under them, i.e. the hull
+        // is riding over something (a ramp, a crest, a kerb) rather than dropping off an EDGE.
         this.allProbesSupported = liveProbes == 4;
         // RAW slope for the PHYSICS (grade resistance). The probe ring is front-left, front-right,
         // rear-right, rear-left, so the front/rear/left/right pairs are 01 / 23 / 03 / 12.
@@ -7835,8 +8798,10 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         boolean rearHang = !this.probeHasGround(active[2], ground) && !this.probeHasGround(active[3], ground);
         boolean leftHang = !this.probeHasGround(active[3], ground) && !this.probeHasGround(active[0], ground);
         boolean rightHang = !this.probeHasGround(active[1], ground) && !this.probeHasGround(active[2], ground);
-        // Only while the hull is not being winched back: that path owns the attitude for its 1.5 s.
-        boolean hangRelevant = this.rollMode != ROLL_RIGHTING;
+        // Only while the hull is not being winched back: that path owns the attitude for its 1.5 s. And not
+        // while three-point support holds the hull: there the hanging probe is deliberately NOT pressed down
+        // (it is resting on three corners; pushing the fourth down is exactly what made it rock).
+        boolean hangRelevant = this.rollMode != ROLL_RIGHTING && !threePointHold;
         boolean hangFront = hangRelevant && frontHang != rearHang;
         boolean hangLeft = hangRelevant && leftHang != rightHang;
         float targetPitch = pitch0;
@@ -7898,118 +8863,252 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             targetPitch += (float) (gDegPerG * lonG);
             targetRoll += (float) (gDegPerG * latG * (this.motorcycleCenterOfGravity ? -1.0 : 1.0));
         }
-        // LANDING: back on the ground the hull is pulled onto the fit FAST - a fixed LANDING_TICKS blend from
-        // the attitude it landed with, instead of the fit's own ~6 deg/tick follow (which needs 1.5 s for a
-        // hull that lands 150 degrees out after a flip). The correction that is skipped becomes a decaying
-        // recoil wobble (BOUNCE_*), so the recovery still reads as an impact. Only while upright: a hull lying
-        // on its side has to settle through the tumble logic instead.
-        boolean landing = this.justLanded && this.rollMode == ROLL_NORMAL;
-        if (landing) {
-            float skippedPitch = pitch0 - targetPitch;
-            float skippedRoll = roll0 - targetRoll;
-            this.landingFromPitch = pitch0;
-            this.landingFromRoll = roll0;
-            this.landingTicks = LANDING_TICKS;
-            if (Math.hypot(skippedPitch, skippedRoll) > BOUNCE_MIN) {
-                // A kerb hop corrects by a degree or two: recovering that is invisible and should not wobble.
-                this.startLandingBounce(skippedPitch, skippedRoll);
-            }
-        }
-        // Follow the target, rate-limited. The ANGLE IS NEVER CLAMPED - a target beyond the balance angle
-        // just keeps turning, which is exactly how a hung probe tips the hull over.
-        //
-        // A hull that is hanging part of itself over a DROP (a probe with nothing under it, or only ground far
-        // below) tips SLOWLY toward the void. Its target there is ROLL_DEEP_DROP blocks down, so at the full
-        // 6 deg/tick it dived about 24 degrees in the handful of ticks before it went airborne - and that dive
-        // then fed the takeoff kick and turned every canyon jump into a frontflip that landed on the roof. The
-        // slow rate is only for an UPRIGHT hull: a hull that is already over needs the full rate to tumble.
+        // GROUND ATTITUDE SPRING (2026-12-27): the fit + G lean above is the EQUILIBRIUM angle, not a direct
+        // pose command. The hull has angular inertia; a critically damped spring pulls toward it. The
+        // old first-order `stepP/stepR` is computed only as the "wanted step" the low-contact latch
+        // detector watches; the ACTUAL motion is integrated with the angular velocity below.
         float maxStep = this.rollMode == ROLL_NORMAL && !this.allProbesSupported ? ROLL_HANG_STEP : ROLL_MAX_STEP;
         float stepP = (float) Mth.clamp((targetPitch - pitch0) * TILT_RATE * DT, -(double) maxStep, maxStep);
         float stepR = (float) Mth.clamp((targetRoll - roll0) * TILT_RATE * DT, -(double) maxStep, maxStep);
-        if (this.landingTicks > 0) {
-            // Fast landing recovery: smoothstep from the recorded landing attitude to THIS tick's fit target,
-            // so the blend still tracks a slope the hull rolls onto while it comes down.
-            float t = (LANDING_TICKS - this.landingTicks + 1) / (float) LANDING_TICKS; // 1/N .. 1
-            float e = t * t * (3.0f - 2.0f * t);
-            this.landingTicks--;
-            stepP = (this.landingFromPitch + (targetPitch - this.landingFromPitch) * e) - pitch0;
-            stepR = (this.landingFromRoll + (targetRoll - this.landingFromRoll) * e) - roll0;
-        }
-        // FRICTION TUMBLE: a hull that is over and still travelling rolls the way it is moving - the contact
-        // edge catches and the box topples in that direction, exactly like a barrel skidding on its side.
-        // Rolling without slipping is w = v / r (r = contact edge to centre of mass), decomposed on the body's
-        // forward/right axes: moving ahead pitches the nose DOWN, moving right rolls the RIGHT side down.
-        // It replaces the ground fit's follow while it is fast enough, so the two never fight; once the wreck
-        // is slow the fit takes over again and settles it flat.
-        if (this.rollMode == ROLL_OVER && this.speed >= ROLL_TUMBLE_MIN_SPEED) {
-            double vRad = Math.toRadians(this.velocityYaw);
-            double yawRad = Math.toRadians(this.getYRot());
-            double vX = -Math.sin(vRad);
-            double vZ = Math.cos(vRad);
-            // body forward = (-sin yaw, cos yaw), body right = (cos yaw, sin yaw)
-            double along = vX * -Math.sin(yawRad) + vZ * Math.cos(yawRad);
-            double side = vX * Math.cos(yawRad) + vZ * Math.sin(yawRad);
-            double halfZ = 0.0;
-            double halfX = 0.0;
-            for (int i = 0; i < 4; i++) {
-                Vec3 c = local[i];
-                halfX = Math.max(halfX, Math.abs(c.x));
-                halfZ = Math.max(halfZ, Math.abs(c.z));
+
+        // FRICTION TUMBLE (2026-12-28 unified): a wreck's rolling drive exists at EVERY speed (0 at rest,
+        // continuously rising). It is blended with the fit spring by speed below - no threshold branch.
+        // Strength now comes from the contact-face torque model (tumbleStrengths(face)): friction moment
+        // mu*N*hCG versus gravity restoring moment mg*lever; depends on which face is down and the CG.
+        // The direction is now physical for ANY face: pure rolling omega = up x v, projected onto the
+        // body's local X/Z axes (a spin about the current face normal has no X/Z projection -> slides).
+        double rateP = 0.0;
+        double rateR = 0.0;
+        if (this.rollMode == ROLL_OVER) {
+            double[] torqueStrength = this.tumbleStrengths(face);
+            double[] proj = this.tumbleRateProjection(pitch0, roll0, yaw);
+            double projPitch = proj[0];
+            double projRoll = proj[1];
+            double strengthPitch = projPitch > 0.0 ? torqueStrength[0] : torqueStrength[1];
+            double strengthRoll = projRoll > 0.0 ? torqueStrength[2] : torqueStrength[3];
+            if (this.speed > 0.0) {
+                double halfX = 0.0;
+                double halfZ = 0.0;
+                for (int i = 0; i < 4; i++) {
+                    Vec3 c = local[i];
+                    halfX = Math.max(halfX, Math.abs(c.x));
+                    halfZ = Math.max(halfZ, Math.abs(c.z));
+                }
+                double vRad = Math.toRadians(this.velocityYaw);
+                double yawRad = Math.toRadians(yaw);
+                double vX = -Math.sin(vRad);
+                double vZ = Math.cos(vRad);
+                double along = vX * -Math.sin(yawRad) + vZ * Math.cos(yawRad);
+                double side = vX * Math.cos(yawRad) + vZ * Math.sin(yawRad);
+                double radius = Math.hypot(Math.abs(along) * halfZ + Math.abs(side) * halfX,
+                        Math.max(0.1, this.rollMassCenter.y));
+                double rate = Math.min(ROLL_TUMBLE_MAX_RATE,
+                        Math.toDegrees(this.speed / Math.max(0.2, radius)) * ROLL_TUMBLE_GAIN);
+                rateP = rate * projPitch * strengthPitch;
+                rateR = rate * projRoll * strengthRoll;
             }
-            double radius = Math.hypot(Math.abs(along) * halfZ + Math.abs(side) * halfX,
-                    Math.max(0.1, this.rollMassCenter.y));
-            double rate = Math.min(ROLL_TUMBLE_MAX_RATE,
-                    Math.toDegrees(this.speed / Math.max(0.2, radius)) * ROLL_TUMBLE_GAIN);
-            stepP = (float) (-along * rate * DT);
-            stepR = (float) (side * rate * DT);
-            // RIGHTING TORQUE - one per tumble axis. The MAGNITUDE comes from the hull's SPEED (`rightRate`)
-            // alone: it must NOT be scaled by the direction factors, or a hull lying on its side and sliding
-            // straight ahead (|side| ~ 0) gets no roll push at all - it just slides, with no tendency to come
-            // back up (2026-11-24, "侧着翻倒... 向前滑行... 没有回正的趋势"). Which axis is actually tilted is
-            // already answered per axis by `rightingStep` itself (nothing to push within 1 degree of level).
-            //
-            // IT IS AN EXPECTATION, NOT AN EXTRA PUSH (2026-11-24: "向前翻滚时由于回正力的作用会导致载具
-            // 向前翻滚非常快，将回正的力作为预期值，而不是直接加上去"). It used to be `step += righting`, and on a
-            // SOMERSAULT the tumble and the push turn the same way - so the hull rotated at the tumble rate
-            // PLUS the push, nearly double. Now the righting only states the rate the recovery is expected at:
-            // the step is the larger of the two when they agree (a wreck that is already rolling faster keeps
-            // its own speed) and the righting when they disagree (the recovery has the last word).
-            double rightRate = Math.min(ROLL_RIGHT_MAX_RATE, this.speed * ROLL_RIGHT_RATE_PER_MPS);
-            float expectPitch = (float) Math.min(ROLL_RIGHT_MAX_STEP_DEG, ROLL_RIGHTING_GAIN_PITCH * rightRate * DT);
-            int pitchTie = Math.abs(along) > ROLL_RIGHT_TIE_MIN_FACTOR ? (along > 0.0 ? -1 : 1) : 0;
-            stepP = expectedTumbleStep(stepP, this.rightingStep(pitch0, expectPitch, pitchTie));
-            // A SIDE ROLL is only gripped near bottom-down. `wrapDegrees` measures how far the hull still is
-            // from lying on its base quad, so the full push arrives once per revolution (just before it
-            // would come down onto its wheels) and the rest of the turn only gets the weak one.
-            double toBottom = Math.abs(Mth.wrapDegrees(roll0));
-            double rollGain = toBottom <= ROLL_RIGHTING_NEAR_DEG
-                    ? ROLL_RIGHTING_GAIN_ROLL_NEAR : ROLL_RIGHTING_GAIN_ROLL_FAR;
-            float expectRoll = (float) Math.min(ROLL_RIGHT_MAX_STEP_DEG, rollGain * rightRate * DT);
-            int rollTie = Math.abs(side) > ROLL_RIGHT_TIE_MIN_FACTOR ? (side > 0.0 ? 1 : -1) : 0;
-            stepR = expectedTumbleStep(stepR, this.rightingStep(roll0, expectRoll, rollTie));
         }
-        // HANGING SIDE: extra press on top of whatever the fit / tumble decided, applied HERE because the
-        // friction-tumble branch REPLACES stepP/stepR (so adding it before that block made it a no-op for
-        // exactly the case it is for). The DIRECTION is taken from the fit's own target whenever it has one -
-        // that is the ground geometry's answer and cannot be sign-flipped - and from the side that hangs only
-        // when the fit is undecided. It only ever turns the ATTITUDE (never a position snap).
+        double tumbleRateP = rateP;
+        double tumbleRateR = rateR;
+        // HANGING SIDE: the old step accumulator is kept for the latch detector; the dynamic term is an
+        // angular acceleration (delta-degrees / DT^2), so the first tick gives the old 3.5 deg nudge and
+        // the inertia/damper then turns it into real angular momentum instead of a per-tick teleport.
+        double extraAlphaP = 0.0;
+        double extraAlphaR = 0.0;
         if (hangFront) {
             float dir = Math.abs(targetPitch - pitch0) > 0.5f
                     ? Math.signum(targetPitch - pitch0) : (frontHang ? -1.0f : 1.0f);
             stepP += dir * ROLL_HANG_PUSH_DEG;
+            // 2026-12-27 feedback: the old "+3.5 deg/tick" hang push became a huge 1400 deg/s^2 extra
+            // acceleration after the inertia rewrite and made a missing probe drop far too fast. The fit
+            // target (ROLL_DEEP_DROP) + the 120 deg/s cap already tip the hull; keep stepP only for the
+            // low-contact latch detector, and leave the dynamic extra acceleration at zero.
         }
         if (hangLeft) {
             float dir = Math.abs(targetRoll - roll0) > 0.5f
                     ? Math.signum(targetRoll - roll0) : (leftHang ? -1.0f : 1.0f);
             stepR += dir * ROLL_HANG_PUSH_DEG;
         }
-        this.visualPitch = pitch0 + stepP;
-        this.visualRoll = roll0 + stepR;
-        // The fit's rate is not meaningful while the landing recovery runs: feeding its (huge) step back in
-        // would turn the recovery into a takeoff tumble the moment the hull bounced off the ground again.
-        boolean recovering = landing || this.landingTicks > 0;
-        this.pitchRate = recovering ? 0.0f : stepP / (float) DT;
-        this.rollRate = recovering ? 0.0f : stepR / (float) DT;
+        // LOW-CONTACT REST LATCH: see the constant block. It still watches the old target-step reversal;
+        // when it latches, the inertial state is frozen (omega = 0), which is stronger than zeroing a
+        // direct step. pin/rest below keeps the latched pose on the terrain.
+        double throttleSpeedFactor = Mth.clamp(1.0 - this.speed / ROLL_THROTTLE_RIGHT_SPEED, 0.0, 1.0);
+        double throttleSpringScale = ROLL_THROTTLE_RIGHT_STRENGTH * throttleSpeedFactor;
+        boolean throttleRight = throttleSpringScale > 0.0
+                && this.rollMode == ROLL_OVER && this.hullAuthoritative()
+                && isSideRollFace(this.rollFace) && !this.airborne
+                && this.isEngineRunning() && this.throttleLevel > 0.0f;
+        boolean restLatched = false;
+        if (this.rollMode == ROLL_OVER && !this.airborne && this.speed < ROLL_TUMBLE_MIN_SPEED
+                && touching <= ROLL_LOW_CONTACT_LIMIT && !throttleRight) {
+            if (this.lowContactLatchMask >= 0) {
+                if (face == this.lowContactLatchFace && contactMask == this.lowContactLatchMask) {
+                    this.lowContactLatchReleaseTicks = 0;
+                } else {
+                    this.lowContactLatchReleaseTicks++;
+                }
+                if (this.lowContactLatchReleaseTicks >= ROLL_LOW_CONTACT_RELEASE_TICKS) {
+                    this.lowContactLatchMask = -1; // the support really changed: let the fit move again
+                    this.lowContactLatchReleaseTicks = 0;
+                } else {
+                    stepP = 0.0f;
+                    stepR = 0.0f;
+                    restLatched = true;
+                }
+            } else if ((Math.abs(stepP) > ROLL_REST_REVERSE_STEP
+                    && Math.abs(this.restPrevStepP) > ROLL_REST_REVERSE_STEP
+                    && stepP * this.restPrevStepP < 0.0f)
+                    || (Math.abs(stepR) > ROLL_REST_REVERSE_STEP
+                    && Math.abs(this.restPrevStepR) > ROLL_REST_REVERSE_STEP
+                    && stepR * this.restPrevStepR < 0.0f)) {
+                this.lowContactLatchMask = contactMask;
+                this.lowContactLatchFace = face;
+                this.lowContactLatchReleaseTicks = 0;
+                stepP = 0.0f;
+                stepR = 0.0f;
+                restLatched = true;
+            }
+            this.restPrevStepP = restLatched ? 0.0f : stepP;
+            this.restPrevStepR = restLatched ? 0.0f : stepR;
+        } else {
+            this.lowContactLatchMask = -1;
+            this.lowContactLatchReleaseTicks = 0;
+            this.restPrevStepP = 0.0f;
+            this.restPrevStepR = 0.0f;
+        }
+        // REST-PARKED ATTITUDE (2026-12-28 jitter fix): a car that is switched off, speed<1 and
+        // handbrake-applied must NOT keep running the probe g-fall. On a steep snow slope the
+        // falling-probe gravity pumped the attitude, the raise spring pulled it back and the cycle
+        // repeated for ~11 seconds after the driver got out (server hull log 09:05:19-30). While
+        // parked, leave the fit targets (which are up-only/zero) to the normally damped wn8 spring.
+        Player tiltDriver = this.getControllingPassenger() instanceof Player p ? p : null;
+        boolean restingParked = this.rollMode == ROLL_NORMAL
+                && this.speed < ROLL_TUMBLE_MIN_SPEED
+                && (this.handbrakeApplied(tiltDriver) || !this.isEngineRunning());
+        // Integrate the attitude state. Priority: low-contact freeze, throttle righting target (external
+        // command to upright), friction tumble rate constraint, otherwise the ground+G equilibrium spring.
+        // THROTTLE RIGHTING (2026-12-27): a driver command with the engine running while lying on one of
+        // the four SIDE faces. It now commands the same angular spring to 0 (an angular force), instead
+        // of teleporting the angle by a capped step; right-click winch uses the same spring below.
+        if (restLatched) {
+            this.pitchRate = 0.0f;
+            this.rollRate = 0.0f;
+        } else if (throttleRight) {
+            this.integrateAttitudeSpring(0.0f, 0.0f, 0.0, 0.0, throttleSpringScale);
+        } else if (this.rollMode == ROLL_OVER) {
+            // FACE-SLAP ENERGY LOSS (2026-12-29 user: "滚起来像个球，而不是一个长方体"): the moment the
+            // detection face flips is the moment the hull LANDS its next face - a real box pays a
+            // chunk of angular + translational momentum to that slap. Gated to genuine rotation
+            // (slow settling / winch face changes pay nothing) and to grounded hulls.
+            if (this.rollFace != this.lastSlapFace) {
+                if (!this.airborne && (Math.abs(this.pitchRate) + Math.abs(this.rollRate) > ROLL_FACE_SLAP_MIN_RATE
+                        || this.speed >= ROLL_TUMBLE_MIN_SPEED)) {
+                    this.pitchRate *= (float) ROLL_FACE_SLAP_KEEP;
+                    this.rollRate *= (float) ROLL_FACE_SLAP_KEEP;
+                    this.speed *= ROLL_FACE_SLAP_SPEED_KEEP;
+                }
+                this.lastSlapFace = this.rollFace;
+            }
+            // UNIFIED ROLLED ATTITUDE (2026-12-28). Same continuum at every speed:
+            //   speed>=1: spring/fall weight 0, contact servo rate = old 20/s -> old pure rolling drive.
+            //   speed=0 : full probe physics (g-fall when falling, else wn8 critical fit spring) + 5/s
+            //             viscous damping toward omega=0 -> probes keep raising/falling, but the old
+            //             roly-poly bounce is damped away.
+            //   between : fade continuously with mix = speed / ROLL_TUMBLE_MIN_SPEED.
+            double mix = Mth.clamp(this.speed / ROLL_TUMBLE_MIN_SPEED, 0.0, 1.0);
+            // FACE-ALIGNED SLIDE (2026-12-28): blend by the ACTUAL rolling strength of
+            // this motion direction. Long edge (strength .114) while moving keeps spring weight ~.89:
+            // the fit spring lays the detected face flat on the ground and it slides that way, instead of
+            // freezing at whatever angle the tumble stopped at. A short-edge roll (strength 1) mixes
+            // fully to the rolling servo. The fit target/face switch is CG-driven, so the force needed to
+            // tip over a face varies with angle and rollMassCenter.
+            double driveStrength = this.tumbleRollingStrength();
+            double contactMix = mix * driveStrength;
+            double springWeight = 1.0 - contactMix;
+            double wn = ATTITUDE_SPRING_OMEGA;
+            double alphaP;
+            double alphaR;
+            boolean falling = anyFallingProbe && !threePointHold && !anyRaiseTarget;
+            double[] fallAlpha = falling
+                    ? this.probeFallAcceleration(pitch0, roll0, yaw, local, active, ground) : null;
+            if (fallAlpha != null) {
+                // Keep the probes' normal falling physics in rollover too (user: do not block it).
+                // It fades out continuously as speed rises (springWeight = 1-mix); at speed0 full g=10 fall.
+                alphaP = fallAlpha[0] * springWeight;
+                alphaR = fallAlpha[1] * springWeight;
+            } else {
+                alphaP = springWeight * (wn * wn * (targetPitch - this.visualPitch)
+                        - 2.0 * ATTITUDE_DAMPING_RATIO * wn * this.pitchRate);
+                alphaR = springWeight * (wn * wn * (targetRoll - this.visualRoll)
+                        - 2.0 * ATTITUDE_DAMPING_RATIO * wn * this.rollRate);
+            }
+            // BOX PIVOT GRAVITY TORQUE (2026-12-29): while a face holds, the hull pivots about its
+            // leading edge and gravity's moment about that edge is RESTORING while the CG is inside
+            // the support: m g lever with lever = the CG's horizontal distance to the pivot edge.
+            // Point-mass inertia about the pivot, I = m d^2 with d = hypot(hCG, lever): the roll
+            // sags toward each apex (the lever shrinks to 0 as the plumb line approaches the edge),
+            // which is the "tip, hesitate, drop" a ball never has. Applied against the CURRENT
+            // rotation direction; skipped at rest (rate 0) where the fit spring already settles.
+            // 2026-12-29 (user: "驾驶一段时间之后会出现闪烁情况，下车后车子会翻过来"): the torque
+            // must NOT fight the driver's throttle righting. At ~280 deg/s^2 it dwarfs the
+            // righting spring (wn_eff ~0.37 rad/s -> ~10 deg/s^2), so a flipped driver holding W
+            // could no longer push the hull past the balance edge: the wreck rocked +/-25 deg
+            // around upside-down forever (the visible "flicker") and stayed flipped on dismount.
+            // The righting is a driver command and owns the attitude; the box torque only shapes
+            // passive tumbles and the rest settle.
+            if (ROLL_PIVOT_TORQUE > 0.0 && !this.airborne && !throttleRight) {
+                double[] lev = this.tumblingLevers(face);
+                if (lev != null) {
+                    double hCG = lev[4];
+                    double sP = this.pitchRate > 0.0f ? 1.0 : (this.pitchRate < 0.0f ? -1.0 : 0.0);
+                    if (sP != 0.0) {
+                        double leverP = sP > 0.0 ? lev[0] : lev[1];
+                        double dP = Math.max(ROLL_PIVOT_TORQUE_MIN_ARM, Math.hypot(hCG, leverP));
+                        alphaP -= sP * GRAVITY * leverP / (dP * dP) * (180.0 / Math.PI) * ROLL_PIVOT_TORQUE;
+                    }
+                    double sR = this.rollRate > 0.0f ? 1.0 : (this.rollRate < 0.0f ? -1.0 : 0.0);
+                    if (sR != 0.0) {
+                        double leverR = sR > 0.0 ? lev[2] : lev[3];
+                        double dR = Math.max(ROLL_PIVOT_TORQUE_MIN_ARM, Math.hypot(hCG, leverR));
+                        alphaR -= sR * GRAVITY * leverR / (dR * dR) * (180.0 / Math.PI) * ROLL_PIVOT_TORQUE;
+                    }
+                }
+            }
+            alphaP += extraAlphaP;
+            alphaR += extraAlphaR;
+            this.pitchRate = this.clampAttitudeRate((float) (this.pitchRate + alphaP * DT));
+            this.rollRate = this.clampAttitudeRate((float) (this.rollRate + alphaR * DT));
+            double grip = ROLL_TUMBLE_REST_DAMPING
+                    + (ROLL_TUMBLE_RATE_GRIP - ROLL_TUMBLE_REST_DAMPING) * contactMix;
+            double blend = 1.0 - Math.exp(-grip * DT);
+            this.pitchRate = this.clampAttitudeRate((float) (this.pitchRate
+                    + (tumbleRateP - this.pitchRate) * blend));
+            this.rollRate = this.clampAttitudeRate((float) (this.rollRate
+                    + (tumbleRateR - this.rollRate) * blend));
+            this.visualPitch = pitch0 + this.pitchRate * (float) DT;
+            this.visualRoll = roll0 + this.rollRate * (float) DT;
+        } else if (anyRaiseTarget && this.landingSuspensionTicks <= 0) {
+            // INSTANT TERRAIN RAISE (2026-12-28 user: "上抬应该几乎瞬间发生…穿模明显"). While the
+            // vanilla box is on the ground and any probe asks to lift its corner, apply the fitted
+            // terrain target immediately for this tick instead of waiting for the wn12 spring; zero the
+            // angular velocity during the snap so it does not overshoot next tick. Lowering/return and
+            // every non-raising case still use the critically damped spring below (asymmetric as asked).
+            this.visualPitch = targetPitch;
+            this.visualRoll = targetRoll;
+            this.pitchRate = 0.0f;
+            this.rollRate = 0.0f;
+        } else if (anyFallingProbe && !threePointHold && !anyRaiseTarget && !restingParked) {
+            // user: probes without contact (no block OR low ground more than TILT_SUPPORT_DROP below)
+            // fall with UNIFORM acceleration ROLL_PROBE_FALL_G, not a spring pull. See integrateProbeFall.
+            // Three-point support still holds the fourth probe; low-contact latch wins above;
+            // throttle/tumble priority is unchanged. A switched-off parked car is excluded (restingParked)
+            // so the probe fall cannot pump the hull attitude at rest.
+            this.integrateProbeFall(pitch0, roll0, yaw, local, active, ground);
+        } else {
+            // All raising is handled by the instant snap branch above; this (no-raise) path stays at the
+            // base wn8 critical spring, including lowering / G-lean release / ordinary settling.
+            this.integrateAttitudeSpring(targetPitch, targetRoll, extraAlphaP, extraAlphaR);
+        }
         if (this.rollMode != ROLL_NORMAL) {
             // Keep the contact patch where it was, then sit the hull on the ground for the attitude it has
             // JUST been given. The lift at the top of this method was measured at the PREVIOUS attitude, so
@@ -8055,12 +9154,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             this.visualPitch += shiftPitch;
             this.visualRoll += shiftRoll;
             // `prev` shifts by the same amount so the one-frame correction reads as a 180 turn, not as a
-            // whole-revolution sweep. A landing blend that is still running started from the unfolded pose, so
-            // its origin has to move with it too.
             this.prevVisualPitch += shiftPitch;
             this.prevVisualRoll += shiftRoll;
-            this.landingFromPitch += shiftPitch;
-            this.landingFromRoll += shiftRoll;
             // ... and turn the hull's HEADING with it. The fold above leaves the model's on-screen orientation
             // EXACTLY as it was (Y(180 - yaw) . X(p-180)Z(r-180) == Y(-yaw), the same as the unfolded pose), so
             // without this the nose stayed pointing backwards relative to the vehicle's own yaw and snapped round
@@ -8084,114 +9179,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
     }
 
-    // Arm the landing recoil: remember the correction the snap skipped, scaled and capped, and restart the
-    // wobble. See the BOUNCE_* constants.
-    private void startLandingBounce(float skippedPitch, float skippedRoll) {
-        this.bounceAmpPitch = Mth.clamp(skippedPitch * BOUNCE_GAIN, -BOUNCE_MAX, BOUNCE_MAX);
-        this.bounceAmpRoll = Mth.clamp(skippedRoll * BOUNCE_GAIN, -BOUNCE_MAX, BOUNCE_MAX);
-        this.bounceTicks = BOUNCE_TICKS;
-    }
-
-    // One tick of the landing recoil: a damped sine that starts at 0, overshoots toward the attitude the hull
-    // came from, swings back the other way and settles. The offset is ADDED to the rendered attitude
-    // (getPitch/getRoll) rather than written into the fit's state, so it can never feed back into the fit.
-    private void stepLandingBounce() {
-        if (this.bounceTicks <= 0) {
-            this.bouncePitch = 0.0f;
-            this.bounceRoll = 0.0f;
-            return;
-        }
-        this.bounceTicks--;
-        float t = (BOUNCE_TICKS - this.bounceTicks) / (float) BOUNCE_TICKS; // 0 -> 1
-        float shape = (float) (Math.sin(2.0 * Math.PI * t) * (1.0 - t));
-        this.bouncePitch = this.bounceAmpPitch * shape;
-        this.bounceRoll = this.bounceAmpRoll * shape;
-    }
-
-
-    // One axis of the RIGHTING TORQUE: how far (deg, signed) it turns the hull this tick. `angle` is the
-    // hull's angle on that axis, `push` the torque's magnitude in deg/tick.
-    //
-    // The error is taken MODULO 360: a tumble can leave a whole revolution in the state (370 = 10), and the
-    // nearest upright representative is then a full turn away - unwinding the short way is what the eye
-    // expects, while subtracting the raw angle would push the wreck further round instead.
-    //
-    // It never overshoots the angle it is aiming at (hence the clamp), so a hull that is nearly back on its
-    // wheels is not flung past level by the last tick of the push.
-    //
-    // `pastQuarterSign` is the direction the hull is ALREADY rotating (the friction tumble's own sign). It is
-    // only used once the hull is past a quarter turn (|remaining| > 90), where "the shortest way back" stops
-    // being meaningful: from there, pushing back and pushing over are the same distance, and the push used to
-    // pick a side from `wrapDegrees`, which FLIPS at exactly 180 - with the stronger speed-driven push that
-    // became a stable parking spot (a hull stuck perfectly upside down). Continuing the roll instead makes a
-    // hull past the balance point finish the revolution and come down onto its wheels, which is what a roll
-    // over a wreck should look like anyway.
-    private float rightingStep(float angle, float push, int pastQuarterSign) {
-        float err = -Mth.wrapDegrees(angle);
-        float mag = Math.abs(err);
-        if (mag < ROLL_RIGHTING_DONE) {
-            return 0.0f;
-        }
-        float step = Math.min(mag, push);
-        if (mag >= 90.0f && pastQuarterSign != 0) {
-            return pastQuarterSign * step;
-        }
-        return (err > 0.0f ? 1.0f : -1.0f) * step;
-    }
-
-    // The righting is an EXPECTED RATE, not an extra push (see the tumble branch): this tick rotates by
-    // `tumbleStep`. If the recovery expects MORE (|expectation| > |tumble|) and the two agree on the
-    // direction, the expectation is taken - so a slow wreck is helped up to it. If they agree and the tumble
-    // is already faster, the tumble keeps its speed - that is what stops a forward somersault from being
-    // rotated at "tumble + push". If they DISAGREE (the tumble is carrying the hull further over while the
-    // righting wants it back), the righting wins: it is the recovery.
-    private static float expectedTumbleStep(float tumbleStep, float expectedStep) {
-        if (expectedStep == 0.0f) {
-            return tumbleStep;
-        }
-        if (tumbleStep == 0.0f || Math.signum(tumbleStep) != Math.signum(expectedStep)) {
-            return expectedStep;
-        }
-        return Math.abs(tumbleStep) >= Math.abs(expectedStep) ? tumbleStep : expectedStep;
-    }
-
-    // Leaving the ground: turn the takeoff ATTITUDE into a tumble rate. See the TAKEOFF_SPIN_* constants.
-    // Deliberately NOT the fit's own rate: just before a wheel leaves the ground the fit can be chasing a
-    // fresh step (a kerb, a ramp lip), so its rate says more about the terrain than about the launch.
-    private void applyTakeoffSpin() {
-        float pitch = this.visualPitch;
-        float roll = this.visualRoll;
-        double tilt = Math.hypot(pitch, roll);
-        if (tilt < TAKEOFF_SPIN_MIN_TILT) {
-            this.pitchRate = 0.0f;
-            this.rollRate = 0.0f;
-            return;
-        }
-        float angle = this.detectionFaceTilt(pitch, roll);
-        double rate = Mth.clamp(angle * TAKEOFF_SPIN_GAIN, 0.0, TAKEOFF_SPIN_MAX);
-        double scale = rate / tilt; // the tumble continues the way the hull was already leaning
-        this.pitchRate = (float) (pitch * scale);
-        this.rollRate = (float) (roll * scale);
-    }
-
-    // Angle (degrees) between the world vertical and the outward normal of the DETECTION FACE at the given
-    // attitude: 0 = that face points straight down (hull level). The detection face is whichever face is most
-    // downward, so past the ~45 degree balance angle it swaps to a side face and this angle folds back down -
-    // that is the metric asked for, not the hull's total tilt from the horizontal.
-    private float detectionFaceTilt(float pitch, float roll) {
-        Vec3[] world = new Vec3[8];
-        this.hullCornersAt(pitch, roll, world);
-        Vec3 centre = Vec3.ZERO;
-        for (Vec3 w : world) {
-            centre = centre.add(w);
-        }
-        centre = centre.scale(0.125);
-        int face = this.rollDetectionFace(world, centre, pitch, roll);
-        Vec3 normal = rollFaceNormal(world, face, centre);
-        // World-down is (0,-1,0) and the outward normal points down-ish, so its y is -cos(angle).
-        return (float) Math.toDegrees(Math.acos(Mth.clamp(-normal.y, -1.0, 1.0)));
-    }
-
+    // The eight corners in world space at the given attitude, WITHOUT ground sampling (used by hullFlipped's
+    // live detection, which only needs the prism's orientation).
     // The eight corners in world space at the given attitude, WITHOUT ground sampling (used by the takeoff
     // metric, which only needs the prism's orientation).
     private void hullCornersAt(float pitch, float roll, Vec3[] world) {
@@ -8345,8 +9334,9 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         }
     }
 
-    // The winch-back animation: smoothstep from the attitude it went over at to level, over
-    // ROLL_RIGHT_TICKS (1.5 s).
+    // The winch-back: a commanded critically damped angular spring to level, integrated with the same
+    // inertia state as every other attitude (no more direct smoothstep teleport). ROLL_RIGHT_TICKS (1.5 s)
+    // is the window after which the residual angle/omega are snapped to exactly upright.
     //
     // It deliberately does NOT pin the contact edge the way a tumble does. A tumble rolls a box over its
     // edge, so it has to travel; a winch pulls the hull upright WHERE IT LIES, so pinning would slide the
@@ -8354,12 +9344,7 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // origin and only the VERTICAL settle is applied, so it drops onto its wheels instead of sinking.
     private void stepRighting() {
         this.rollRightTicks++;
-        float t = Mth.clamp(this.rollRightTicks / (float) ROLL_RIGHT_TICKS, 0.0f, 1.0f);
-        float e = t * t * (3.0f - 2.0f * t);
-        this.visualPitch = Mth.lerp(e, this.rollRightPitch0, 0.0f);
-        this.visualRoll = Mth.lerp(e, this.rollRightRoll0, 0.0f);
-        this.pitchRate = 0.0f;
-        this.rollRate = 0.0f;
+        this.integrateAttitudeSpring(0.0f, 0.0f, 0.0, 0.0);
         Vec3[] corners = new Vec3[8];
         double[] ground = new double[8];
         this.hullCorners(this.visualPitch, this.visualRoll, corners, ground);
@@ -8371,6 +9356,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         this.rollFaceTicks = 0;
         this.visualPitch = 0.0f;
         this.visualRoll = 0.0f;
+        this.pitchRate = 0.0f;
+        this.rollRate = 0.0f;
         // The box was frozen while the hull was over, and the winch stops the vehicle dead: re-select the gear
         // for the current (zero) speed so the drive is there the moment the animation ends.
         this.resyncDrivetrain();
@@ -8407,27 +9394,51 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
             return;
         }
         PacketDistributor.sendToServer(new VehicleHullStatePayload(
-                this.getId(), this.visualPitch, this.visualRoll, this.rollMode));
+                this.getId(), this.visualPitch, this.visualRoll, this.pitchRate, this.rollRate,
+                (float) this.speed, this.velocityYaw, this.rollMode));
     }
 
     // Server: adopt the pose the driving client is drawing. Only that vehicle's own controlling passenger may
     // speak for it, and never during a winch - righting is a server action and its pose is not negotiable.
     // The pose itself is trusted exactly like the client's position already is (it predicts the whole vehicle
     // while it drives); this only makes the two copies agree, it grants nothing new.
-    public void acceptDriverHullState(Player sender, float pitch, float roll, int mode) {
+    public void acceptDriverHullState(Player sender, float pitch, float roll,
+                                      float pitchRate, float rollRate, float driverSpeed, float driverVelocityYaw,
+                                      int mode) {
         if (this.level().isClientSide || this.rollMode == ROLL_RIGHTING) {
             return;
         }
         if (sender == null || this.getControllingPassenger() != sender) {
             return;
         }
-        if (!Float.isFinite(pitch) || !Float.isFinite(roll)) {
+        if (!Float.isFinite(pitch) || !Float.isFinite(roll)
+                || !Float.isFinite(pitchRate) || !Float.isFinite(rollRate)
+                || !Float.isFinite(driverSpeed) || !Float.isFinite(driverVelocityYaw)) {
             return;
         }
         this.visualPitch = pitch;
         this.visualRoll = roll;
-        this.pitchRate = 0.0f;
-        this.rollRate = 0.0f;
+        this.pitchRate = this.clampAttitudeRate(pitchRate);
+        this.rollRate = this.clampAttitudeRate(rollRate);
+        // SPEED AUTHORITY DURING ROLLOVER (2026-12-28): the client owns the posed hull during a tumble,
+        // and its speed/velocity direction are part of that prediction (otherwise server and driver
+        // diverged: server mode1 speed 0 vs client 18). Adopt the driver's value exactly as its pose.
+        this.speed = Math.max(0.0, driverSpeed);
+        this.velocityYaw = Mth.wrapDegrees(driverVelocityYaw);
+        // Keep the server's detection face in step with the pose it just adopted. While the driver's client
+        // owns the hull, updateVisualTilt returns early (hullMirrorTicks) and never runs updateRollMode(face),
+        // so without this the logged / state-machine face stayed on the pre-mirror value (face2 while the
+        // pose was actually lying on face5). No wire change: the face follows from the same m12 roll geometry.
+        Vec3[] local = this.rollCornersLocal();
+        Vec3[] hull = new Vec3[8];
+        for (int i = 0; i < 8; i++) {
+            hull[i] = this.bodyToWorld(local[i], this.getYRot(), pitch, roll);
+        }
+        Vec3 centre = Vec3.ZERO;
+        for (Vec3 corner : hull) {
+            centre = centre.add(corner);
+        }
+        this.rollFace = this.rollDetectionFace(hull, centre.scale(0.125), pitch, roll);
         // A few ticks of slack: the client sends every tick while over, and a dropped packet must not let this
         // side's own fit grab the hull back for a tick (which would be exactly the jump this fixes).
         this.hullMirrorTicks = 3;
@@ -8456,9 +9467,13 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     private void startRighting() {
         this.rollMode = ROLL_RIGHTING;
         this.rollRightTicks = 0;
-        this.rollRightPitch0 = this.visualPitch;
-        this.rollRightRoll0 = this.visualRoll;
+        this.pitchRate = 0.0f;
+        this.rollRate = 0.0f;
         this.rollFaceTicks = 0;
+        this.lowContactLatchMask = -1;
+        this.lowContactLatchReleaseTicks = 0;
+        this.restPrevStepP = 0.0f;
+        this.restPrevStepR = 0.0f;
         this.speed = 0.0;
         this.flashHullState();
     }
@@ -8467,6 +9482,12 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // thrown out after a while). Public so the client HUD/camera code can ask without duplicating the test.
     public boolean isRolledOver() {
         return this.rollMode != ROLL_NORMAL;
+    }
+
+    // ROLL_FACES: 0 = base quad (upright), 1 = roof (upside down), 2/3/4/5 = front/right/rear/left.
+    // Only these four SIDES accept the throttle righting; the roof does not.
+    private static boolean isSideRollFace(int face) {
+        return face >= 2 && face <= 5;
     }
 
     // "The detection face is not the bottom face" - the definition of a rolled-over hull, evaluated AT THIS
@@ -8503,6 +9524,11 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return Mth.lerp(partialTick, this.prevVisualRoll, this.visualRoll);
     }
 
+    // Visual vertical suspension displacement (blocks, +up) for rendering/camera/light only. Physics and
+    // OBBs keep using getY().
+    public float suspensionOffsetYAt(float partialTick) {
+        return (float) Mth.lerp(partialTick, this.prevSuspensionOffsetY, this.suspensionOffsetY);
+    }
 
     // Terrain height (block top) straight below a point, raycast down from just above the vehicle.
     private double groundHeightAt(double wx, double wz) {
@@ -9586,8 +10612,8 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
     // --- Wheel slip (traction limit) ------------------------------------------------------------------
     // True while the drive tires are spinning against the ground rather than rolling the vehicle along:
     // the wheels turn, the engine free-revs and tire smoke comes off them, but the vehicle does not move.
-    // Reached when the throttle asks the contact patch for more than mu*g*cos(theta) can pass - which on a
-    // slope means the vehicle has run out of GRIP, not out of engine (see applyTractionLimit).
+    // Reached when the driving demand saturates the contact's friction budget (wheeled friction ellipse /
+    // track longitudinal cap) - on a slope the vehicle has run out of GRIP, not out of engine (see §14).
     //
     // LOCAL READOUT. The driver's client runs the physics and computes this itself, which is who the visual
     // is for. A REMOTE observer cannot derive it without the terrain pitch under someone else's vehicle,
@@ -9635,16 +10661,14 @@ public class VehicleWheelEntity extends Entity implements GeoEntity {
         return this.powertrain.gearbox().totalRatio(g);
     }
 
-    // The rendered attitude: the fit's own pitch/roll plus the landing recoil offset (see BOUNCE_*). Riders,
-    // the camera rig and the OBBs all read these, so a landing wobble is felt and seen everywhere.
+    // The rendered attitude = the inertial pitch/roll state, interpolated over the partial tick. Riders, the
+    // camera rig and the OBBs all read these (the landing recoil is now the spring's own physical overshoot).
     public float getPitch(float partialTick) {
-        return Mth.lerp(partialTick, this.prevVisualPitch, this.visualPitch)
-                + Mth.lerp(partialTick, this.prevBouncePitch, this.bouncePitch);
+        return Mth.lerp(partialTick, this.prevVisualPitch, this.visualPitch);
     }
 
     public float getRoll(float partialTick) {
-        return Mth.lerp(partialTick, this.prevVisualRoll, this.visualRoll)
-                + Mth.lerp(partialTick, this.prevBounceRoll, this.bounceRoll);
+        return Mth.lerp(partialTick, this.prevVisualRoll, this.visualRoll);
     }
 
     // The CAMERA rig's tilt - what the view is rolled/pitched by. It is the body tilt while the hull is

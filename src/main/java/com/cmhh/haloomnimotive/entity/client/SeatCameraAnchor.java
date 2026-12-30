@@ -278,7 +278,7 @@ public final class SeatCameraAnchor {
     private static Vec3 toWorld(VehicleWheelEntity vehicle, Vec3 local) {
         Vec3 tilted = vehicle.tiltRigLocal(local, 1.0f);
         Vec3 rotated = tilted.yRot((float) Math.toRadians(-vehicle.getYRot()));
-        return rotated.add(vehicle.getX(), vehicle.getY(), vehicle.getZ());
+        return rotated.add(vehicle.getX(), vehicle.getY() + vehicle.suspensionOffsetYAt(1.0f), vehicle.getZ());
     }
 
     // Vehicle-local -> world with the frame's partial tick interpolated over the vehicle's pose (like
@@ -286,7 +286,7 @@ public final class SeatCameraAnchor {
     // entity tick. Public for the gunner crosshair's muzzle origin.
     public static Vec3 toWorldInterp(VehicleWheelEntity vehicle, Vec3 local, float partialTick) {
         double px = Mth.lerp(partialTick, vehicle.xo, vehicle.getX());
-        double py = Mth.lerp(partialTick, vehicle.yo, vehicle.getY());
+        double py = Mth.lerp(partialTick, vehicle.yo, vehicle.getY()) + vehicle.suspensionOffsetYAt(partialTick);
         double pz = Mth.lerp(partialTick, vehicle.zo, vehicle.getZ());
         float yaw = Mth.rotLerp(partialTick, vehicle.yRotO, vehicle.getYRot());
         Vec3 rotated = vehicle.tiltRigLocal(local, partialTick)

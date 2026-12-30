@@ -65,6 +65,9 @@ public class VehicleWheelModel extends GeoModel<VehicleWheelEntity> {
         }
         float spinRad = animatable.getWheelAngle(partialTick);                       // radians
         float steerRad = (float) Math.toRadians(animatable.getSteerAngle(partialTick)); // degrees -> radians
+        // 4WS rear angle: opposite sign, tan(rear) = 0.30 * tan(front) on a chassis with both axles
+        // steering (m12). Front-only / legacy chassis keep the old same-magnitude opposite visual.
+        float rearSteerRad = animatable.rearSteerRadFromFrontRad(steerRad);
         // A tracked chassis has a differential: the two sides roll at different speeds, so each side's
         // "left wheel"/"right wheel" bone group gets its own angle. A wheeled chassis keeps one angle.
         boolean track = animatable.isTrackPhysics();
@@ -74,15 +77,16 @@ public class VehicleWheelModel extends GeoModel<VehicleWheelEntity> {
         Map<String, Float> wheelLifts = animatable.getWheelTerrainLift();
         if (wheelBones != null) {
             // Signs: spin and steer were observed reversed in-game, so spin is negated; the front
-            // steer sign matches the in-game-verified direction, rear steering goes the opposite way.
+            // steer sign matches the in-game-verified direction, rear steering goes the opposite way
+            // at the reduced four-wheel-steer angle (rearSteerRad, same sign as steerRad).
             // The fourth argument is the per-slot vertical terrain-adaptation lift in model units.
             this.setWheelRotations(wheelBones.get("left front steering wheel"), -spinLeft, -steerRad,
                     wheelLifts.getOrDefault("left front steering wheel", 0.0f));
             this.setWheelRotations(wheelBones.get("right front steering wheel"), -spinRight, -steerRad,
                     wheelLifts.getOrDefault("right front steering wheel", 0.0f));
-            this.setWheelRotations(wheelBones.get("left rear steering wheel"), -spinLeft, steerRad,
+            this.setWheelRotations(wheelBones.get("left rear steering wheel"), -spinLeft, rearSteerRad,
                     wheelLifts.getOrDefault("left rear steering wheel", 0.0f));
-            this.setWheelRotations(wheelBones.get("right rear steering wheel"), -spinRight, steerRad,
+            this.setWheelRotations(wheelBones.get("right rear steering wheel"), -spinRight, rearSteerRad,
                     wheelLifts.getOrDefault("right rear steering wheel", 0.0f));
             this.setWheelRotations(wheelBones.get("left wheel"), -spinLeft, 0.0f,
                     wheelLifts.getOrDefault("left wheel", 0.0f));
@@ -92,8 +96,8 @@ public class VehicleWheelModel extends GeoModel<VehicleWheelEntity> {
             // Fallback (no wheel binding on the chassis): the four m12 wheel bones, front pair steers.
             this.setWheelRotation("wheelR0Turn", -spinRad, -steerRad, 0.0f);
             this.setWheelRotation("wheelL0Turn", -spinRad, -steerRad, 0.0f);
-            this.setWheelRotation("wheelR1", -spinRad, steerRad, 0.0f);
-            this.setWheelRotation("wheelL1", -spinRad, steerRad, 0.0f);
+            this.setWheelRotation("wheelR1", -spinRad, rearSteerRad, 0.0f);
+            this.setWheelRotation("wheelL1", -spinRad, rearSteerRad, 0.0f);
         }
     }
 

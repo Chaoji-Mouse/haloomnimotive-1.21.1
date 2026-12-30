@@ -786,6 +786,10 @@ public final class PackManager {
             }
             double wheelbase = Math.max(0.1, finiteOr(o, "wheelbase", BaseVehicleData.DEFAULT_WHEELBASE));
             double track = Math.max(0.1, finiteOr(o, "track", BaseVehicleData.DEFAULT_TRACK));
+            // Wheeled AWD torque distribution along the driven wheels: 0 = frontmost, 1 = rearmost,
+            // 0.5 = balanced (default). See BaseVehicleData.driveTorqueBias / docs/new-physics.md §14.
+            double driveTorqueBias = Mth.clamp(
+                    finiteOr(o, "drive torque bias", BaseVehicleData.DEFAULT_DRIVE_TORQUE_BIAS), 0.0, 1.0);
             // `roll` - body lean + the ROLLOVER BOX (docs/m12datasample.md):
             //   - `locators`: the FOUR ground-contact points. They used to be the top-level
             //     `wheel locators` key; they moved in here because they are also the box's base quad, so
@@ -872,7 +876,7 @@ public final class PackManager {
                             rollAnglePerG,
                             // The rollover box: height above the locator quad + centre of mass
                             // (`roll.height` / `roll.mass center`; the base quad is `roll.locators`).
-                            rollHeight, rollMassCenter, rollCenter));
+                            rollHeight, rollMassCenter, rollCenter, driveTorqueBias));
             if (prev != null) {
                 HaloOmniMotive.LOGGER.info("Base '{}' overridden by {}", id, source);
             }
@@ -1084,7 +1088,11 @@ public final class PackManager {
             double reliability = finiteOr(o, "reliability", 0.0);
             // `storage`: this PART's own cargo hold ("mini" 9 / "medium" 27 / "large" 54 slots).
             String storage = parseStorage(o);
-            double maxLateralG = Math.max(0.0, finiteOr(o, "maximum lateral g", 0.0));
+            // Friction coefficients for the friction motion model (docs/new-physics.md §14).
+            // 0 = not authored -> resolve defaults lateral = 1.0, longitudinal = 0.8 x lateral for tyres /
+            // 1.6 x for tracks (independent longitudinal/lateral caps).
+            double longitudinalFriction = Math.max(0.0, finiteOr(o, "longitudinal friction", 0.0));
+            double lateralFriction = Math.max(0.0, finiteOr(o, "lateral friction", 0.0));
             double overcomingHeights = Math.max(0.0, finiteOr(o, "overcoming heights", 0.0));
             // Tyre rolling radius (metres, wheels only): the gearing's last link, so it belongs on the
             // tyre rather than the gearbox (docs/powertrain.md §2.2). 0 = not declared.
@@ -1119,6 +1127,8 @@ public final class PackManager {
                     stability.add(new StabilityNode(node.get("angle").getAsDouble(), node.get("sensitivity").getAsDouble()));
                 }
             }
+            // "steer with view": the Halo-style look steering (see PartAppearance.steerWithView).
+            boolean steerWithView = o.has("steer with view") && o.get("steer with view").getAsBoolean();
             List<String> recipe = stringList(o, "recipe");
             List<WeaponDef> weapons = parseWeapons(o);
             TurretView view = parseTurretViewKey(o, "view");
@@ -1177,11 +1187,12 @@ public final class PackManager {
             AnimationInfo animationInfo = parseAnimationInfo(o);
             warnMissingAnimationClips(animation, animationInfo, "Part '" + id + "'");
             PartAppearance app = new PartAppearance(partType, id, model, texture, animation, animationInfo, icon,
-                    bones, mirrorBones, tag, mass, health, reliability, storage, armor, sound, partSound, maxLateralG,
+                    bones, mirrorBones, tag, mass, health, reliability, storage, armor, sound, partSound,
+                    longitudinalFriction, lateralFriction,
                     overcomingHeights,
                     wheelRadius, phases, engine, gearbox, turbo,
                     fuel, maxFuelConsumption, startupTicks, turnRadiusMultiplier, lockTrigger, lockMax, tankSize,
-                    stability, recipe, weapons, view, muzzle, crosshair, crosshairCenterDot, crosshairDef, traverse,
+                    stability, steerWithView, recipe, weapons, view, muzzle, crosshair, crosshairCenterDot, crosshairDef, traverse,
                     requirement, condition, incompatibleTags, childAttachments, parseObbs(o, "obb"),
                     o.has("view") && o.get("view").isJsonObject()
                             ? o.getAsJsonObject("view").deepCopy() : null);
@@ -3112,7 +3123,7 @@ public final class PackManager {
         double health = base.health();
         double reliability = base.reliability();
         double tankSize = base.tankSize();
-        double maxLateralG = 0.0, overcomingHeights = 0.0, maxFuelConsumption = 0.0;
+        double longitudinalFriction = 0.0, lateralFriction = 0.0, overcomingHeights = 0.0, maxFuelConsumption = 0.0;
         int startupTicks = 0;
         double wheelRadius = 0.0; // from the wheel part; 0 = none declared (Powertrain falls back)
         double turnRadiusMultiplier = 1.0;
@@ -3120,6 +3131,7 @@ public final class PackManager {
         String fuel = "";
         Double lockTrigger = null, lockMax = null;
         List<StabilityNode> stability = List.of(); // electronic stability (off by default)
+        boolean steerWithView = false;              // Halo-style look steering (off by default)
         EngineCurve engineCurve = null;             // drivetrain pieces, assembled into a Powertrain below
         Gearbox gearbox = null;
         TurboSpec turbo = null;
@@ -3138,8 +3150,11 @@ public final class PackManager {
             // makes up the hull's HP, so knocking parts out never changes how much hull there is.
             reliability += app.reliability();
             tankSize += app.tankSize();
-            if (app.maxLateralG() > 0) {
-                maxLateralG = app.maxLateralG();
+            if (app.longitudinalFriction() > 0) {
+                longitudinalFriction = app.longitudinalFriction();
+            }
+            if (app.lateralFriction() > 0) {
+                lateralFriction = app.lateralFriction();
             }
             if (app.overcomingHeights() > 0) {
                 overcomingHeights = app.overcomingHeights();
@@ -3180,10 +3195,23 @@ public final class PackManager {
             if (!app.electronicStability().isEmpty()) {
                 stability = app.electronicStability();
             }
+            if (app.steerWithView()) {
+                steerWithView = true;
+            }
         }
         // Defaults when the corresponding attachment isn't equipped.
-        if (maxLateralG <= 0) {
-            maxLateralG = 1.0; // grip limit (was DRIFT_G_ENTER)
+        // Friction-model coefficients (docs/new-physics.md §14): authored `lateral friction` /
+        // `longitudinal friction` win; absent lateral defaults to 1.0.
+        // WHEELED tyres: friction ELLIPSE with lateralFriction (lateral, slightly larger by default) and
+        // longitudinalFriction (longitudinal, default 0.8*lateral) as the two semi-axes. TRACKS:
+        // longitudinal > lateral (default 1.6*lateral), kept as two independent caps so the left/right
+        // drive differential can overcome the sideways friction moment and a dual-flow track vehicle can pivot.
+        if (lateralFriction <= 0) {
+            lateralFriction = 1.0;
+        }
+        if (longitudinalFriction <= 0) {
+            boolean tracked = "vehicle_track".equalsIgnoreCase(base.physics());
+            longitudinalFriction = lateralFriction * (tracked ? 1.6 : 0.8);
         }
         if (overcomingHeights <= 0) {
             overcomingHeights = 2.0; // max climb (was STEP_HEIGHT)
@@ -3268,8 +3296,8 @@ public final class PackManager {
         }
         List<WeaponMount> weaponMounts = buildWeaponMounts(candidates, topKeys, childrenOf, parentOf, resolved, base, vehicleId);
         return new ResolvedVehicle(base, equipped, bindings, mass, health, reliability, tankSize,
-                maxLateralG, overcomingHeights, wheelRadius, phases, fuel, maxFuelConsumption,
-                startupTicks, turnRadiusMultiplier, lockTriggerRatio, lockMaxRatio, stability, maxSpeed, hasPhysics,
+                longitudinalFriction, lateralFriction, overcomingHeights, wheelRadius, phases, fuel, maxFuelConsumption,
+                startupTicks, turnRadiusMultiplier, lockTriggerRatio, lockMaxRatio, stability, steerWithView, maxSpeed, hasPhysics,
                 powertrain, List.copyOf(obbs), base.hitbox(), List.copyOf(hiddenBones), base.sound(), weaponMounts,
                 Map.copyOf(stationBones));
     }

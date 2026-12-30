@@ -40,8 +40,18 @@
   #   转向      = 1 - 失去转向轮/总转向轮 × 0.75（全坏剩 25%）
   #   履带      = 该边 1 - 失去段数/该边总段数（一边全失 = 只能原地转圈，两边全失 = 不能动）
   "armor":{ "front":3, "rear":3, "left":3, "right":3, "top":3, "bottom":3 },
-  # "maximum lateral g"是指此轮胎能在抓地为前提的情况下承受的最大侧向g，也就是说侧向g超过这个值载具将会发生甩尾，在物理写法中可以注意到想要从甩尾恢复到抓地需要将侧向g值降低到一定，这个值应该为"maximum lateral g"x0.5
-  "maximum lateral g":0.8,
+  # 2026-12-28：旧 "maximum lateral g" 字段已删除；gripLimit() 改用 max(lateral friction, longitudinal friction)。
+  # 【可选】摩擦系数（docs/new-physics.md §14）
+  #   轮式轮胎＝一个摩擦椭圆：横向半轴 = lateral friction×N，纵向半轴 = longitudinal friction×N（N=法向载荷）。
+  #     横向通常略大于纵向（现有数据大 23~25%：street 1.0/0.8、offroad 0.8/0.65、drift 0.4/0.32 ...）。
+  #     纵向（引擎/刹车/拖阻）与横向需求按 sqrt((fLon/capLon)^2+(fLat/capLat)^2) 归一化，>1 同比例缩；
+  #     静止无需求时纵向用 capLon、横向用 capLat（横向略大）。轮式手刹抱死也沿滑移方向取同一椭圆
+  #     （纯直滑用纵向 μ、纯侧滑用横向 μ），不再是一个各向同性总 μ 上限。
+  #   履带例外：保留独立上限 capLon=longitudinal×N、capLat=lateral×N（纵>横，给差速原地转留附着），不套椭圆。
+  #   未写时：lateral = 1.0；longitudinal = 轮胎 0.8×横向（→横向默认大25%）/ 履带 1.6×横向。
+  #   默认包数值：street 0.8/1.0、offroad 0.65/0.8、drift 0.32/0.4、sport 1.2/1.5、race 1.6/2.0；track_std 1.0/0.6。
+  "longitudinal friction":0.65,
+  "lateral friction":0.8,
   # "overcoming heights"是指装载此轮胎载具最大爬坡高度
   "overcoming heights":2,
   # "wheel radius": 轮胎滚动半径（**米**）。它是动力链的最后一环：车轮转速 × 半径 = 车速，
@@ -652,6 +662,31 @@
 
 }
 
+# halo_electronic_devices（光环电子设备）
+{
+  "id": "halo_electronic_devices",
+  "tag": "electronic devices",
+  "icon":"default_vehicle:textures/hud/sensitive.png",
+  "mass": 10,
+  "health": -30,
+  "reliability": 0.1,
+  # "steer with view": true —— 光环式视角转向。装上后驾驶员不再用 A/D 打方向，改用鼠标准星朝向：
+  # 车头朝视角方向追（受车速/转弯半径限制，静止时轮式车不会原地打转）；W = 油门、S = 刹车/倒车，
+  # 倒车时车头仍朝视角方向、车往反方向退；A/D 失效；高速时鼠标视角不再被速度方向自动拉回。
+  # 没装这个配件（或写成 false）时维持原 A/D 转向。履带车同样适用（双流变速箱静止时可原地转向）。
+  # 详见 docs/new-physics.md §13。
+  "steer with view": true,
+  "electronic stability":[
+    {"angle":5, "sensitivity":1},
+    {"angle":25, "sensitivity":0.7},
+    {"angle":45, "sensitivity":0.9}
+  ],
+  "recipe":[
+    "minecraft:redstone 18",
+    "minecraft:gold_ingot 2"
+  ]
+}
+
 # 动力总成填写检查清单（engine / gearbox / turbo）
 #
 # 单位是自洽的，整条链不需要任何换算系数：
@@ -677,4 +712,3 @@
 # 配平提示：旧的 "acceleration phase" 曲线是单调下降的，而带齿比的模型是锯齿状的
 # （每挡内加速度随转速上升、换挡掉一截），所以**两者不可能精确对上**。起步、极速、0-100 能配平，
 # 中段瞬时曲线会对不上约 ±25%。想减小偏差就用更多、更密的挡位（6 挡、步长比 ≈0.82）。
-

@@ -114,7 +114,7 @@ com.cmhh.haloomnimotive
     "mass":120, "health":0, "reliability":0 }
   ```
   `tag` = 底盘 `attachments` 里的标签（决定骨绑定/可见性/不兼容）；`bones`/`mirrorBones` 为**通用回退绑定**（底盘目录无该标签 bone 时用）；`mass/health/reliability/tank size` 累加到最终值。**物理属性**按配件类型（详见 [attachmentsdatasample.md](attachmentsdatasample.md)、物理 [new-physics.md](new-physics.md)、动力总成 [powertrain.md](powertrain.md)）：
-  - 轮胎：`maximum lateral g`（抓地极限）、`overcoming heights`（爬坡）、`wheel radius`（滚动半径 → 参与齿比）
+  - 轮胎：`lateral friction` / `longitudinal friction`（轮式摩擦椭圆两半轴；旧 `maximum lateral g` 已删除）、`overcoming heights`（爬坡）、`wheel radius`（滚动半径 → 参与齿比）
   - 引擎：`engine`（`idle rpm`/`redline`/`torque` 扭矩曲线）+ `fuel`/`max fuel consumption`；`acceleration phase` 为**无变速箱时的回退曲线**
   - 变速箱：`gearbox`（`gears`/`final drive`/`reverse ratio`/`shift time`）
   - 强制进气：`turbo`（`boost`/`spin up ratio`/`full boost ratio`/`lag`/`dump lag`/`coast`/`shift drop`；两个比例都相对红线，`lag` 0 = 无迟滞即机械增压）

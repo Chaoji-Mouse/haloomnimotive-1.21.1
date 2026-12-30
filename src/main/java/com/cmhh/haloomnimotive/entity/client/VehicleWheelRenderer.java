@@ -42,6 +42,9 @@ public class VehicleWheelRenderer extends GeoEntityRenderer<VehicleWheelEntity> 
         // actual yaw instead so the model follows the steering. The visual terrain tilt (pitch/roll,
         // see docs/m12-animation.md) is applied after yaw; sign of pitch verified in-game (front
         // higher = nose up = positive X rotation).
+        // Vertical suspension bounce (visual only), BEFORE yaw/pitch/roll so +Y is world up and the
+        // whole model + attached layers move together. Collision boxes stay at the entity's getY().
+        poseStack.translate(0.0, animatable.suspensionOffsetYAt(partialTick), 0.0);
         if (!animatable.hasPose(Pose.SLEEPING)) {
             float yaw = Mth.rotLerp(partialTick, animatable.yRotO, animatable.getYRot());
             float pitch = animatable.getPitch(partialTick);

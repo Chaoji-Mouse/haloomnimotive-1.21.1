@@ -308,7 +308,7 @@ public final class VehicleLightBloomRenderer {
         // fields), not xo/yo/zo (those are also touched by absMoveTo / teleports and can disagree for a
         // tick). Using the wrong pair leaves the glow one tick behind the model after a teleport/seat move.
         double x = Mth.lerp(partialTick, vehicle.xOld, vehicle.getX());
-        double y = Mth.lerp(partialTick, vehicle.yOld, vehicle.getY());
+        double y = Mth.lerp(partialTick, vehicle.yOld, vehicle.getY()) + vehicle.suspensionOffsetYAt(partialTick);
         double z = Mth.lerp(partialTick, vehicle.zOld, vehicle.getZ());
         return p.add(x, y, z);
     }

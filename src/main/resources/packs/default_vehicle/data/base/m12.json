@@ -9,6 +9,7 @@
   "reliability":0.5,
   "physics": "vehicle_wheel",
   "turning radius": 8,
+  "drive torque bias": 0.7,
   "tank size": 1000,
   "engine efficiency":1,
   "air resistance":1,
@@ -28,7 +29,7 @@
   "roll":{
     "locators": [[-1.345, 0, 2.315], [1.345, 0, 2.315], [-1.345, 0, -2.315], [1.345, 0, -2.315]],
     "height": 2,
-    "mass center":[0,1,0],
+    "mass center":[0,0.2,0],
     "center":[0,1,0]
   },
   "sound": {

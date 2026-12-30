@@ -11843,3 +11843,1126 @@ m12/m808 是 1（= 上一轮的行为）。要更强就改各车 JSON 的这个�
 - `NOTICE` 新增 §5：把"全部由 CMHH 制作、无第三方资源"写进 jar，并附**维护规则** —— 以后只要引入任何非本人制作的资源，必须先在 `NOTICE` 里单独列出它自己的协议再发布；
 - `docs/license.md` 的 R2 改为"已确认，已关闭"，工作口径改为：默认包资源变更时同步核对 NOTICE §5；
 - 结论里只剩 **R1（Halo IP）** 这一条真正的外部风险 —— 自建不等于没有 IP 风险，"是谁做的"和"画的是谁的设计"是两件事。
+
+#### 2026-12-23 翻滚 — 三点支撑：三个探测点着地时不再把悬空的第四个往下拉
+
+**需求（用户原话）**："载具翻车后惯性不足以支撑继续旋转的情况下若载具停在不平整的地面上时载具会抖动，注意到此时 4 个探测点有 2 个对角线上的探测点接触到底面，另外一个对角线上的两个探测点处于悬空状态，悬空的两个探测点下落的逻辑会使载具摇晃，看看怎么添加一个修复进去，这种情况下如果有 3 个探测点接触地面时就不让悬空的探测点往下落了直到情况发生变化。"
+
+**定位**：`updateVisualTilt` 里停驻姿态完全由探测点拟合接管（`speed < ROLL_TUMBLE_MIN_SPEED` 时翻滚那一支不执行）。每个探测点的目标高度 `want[k]` 对悬空点是 `w.y - ROLL_DEEP_DROP`（24 格），最小二乘每 tick 把它往深渊拽，`restHullOnGround` / `pinHullCorner` 又顶着着地角把它钉回来 —— 一拉一顶，姿态在 20 Hz 上来回跳。另外悬空那侧还有一条 `hangFront/hangLeft` 的 ±3.5°/tick 下压。
+
+**改动**（`VehicleWheelEntity`）：
+
+1. 新常量 `ROLL_CONTACT_GAP = 0.06`（格）：角点离其地面 ≤ 6 cm 算"接触"，与 `ROLL_PIN_BAND` 同值；
+2. `updateVisualTilt` 的 `want[]` 循环之后：数出检测面 4 个探测点里"接触"的个数，`>= 3` 记 `threePointHold`；对不接触的那个把 `want[k]` 冻结成 `world[ci].y`（= 当前高度，残差 0）；
+3. `hangRelevant = rollMode != ROLL_RIGHTING && !threePointHold`：三点支撑时同时屏蔽 `hangFront / hangLeft` 的下压；
+4. 每 tick 重算，没有计时器/锁存 —— 接触点掉到 2 个以下或悬空点重新着地，逻辑立刻恢复原样；
+5. 无新字段、无存档/网络格式变化、无数据字段。
+
+**不碰的东西**：翻滚（`speed >= 1 m/s` 走摩擦翻滚 + 回正那一支，`stepP/stepR` 被整体替换）、下坡重力、回正判定（§3.5）、`air resistance`、`allProbesSupported`、`ROLL_HANG_PUSH_DEG` 本身。
+
+**文档**：`docs/new-physics.md` §3.4.4a。
+
+**验证**：`./gradlew compileJava` 通过（仅"deprecated API"提示）。离线探针 `tools/RockProbe.java`（按 `updateVisualTilt` + `runPhysicsAndMove` 逐步重放的解析地形模拟器，11 个场景：对角两柱、象限缺口、对角台阶、单块、斜坡、2 格悬崖上鼻头悬空的唇口、角点缺口）——**在探针的建模精度内，基线全部收敛，没有复现出 20 Hz 抖动**，说明真正触发抖动的地形/状态组合比探针能造出来的更细（例如探测点被埋后 `restHullOnGround` 的抬升方向、或"接触"的判定带）。所以本次**不做数值 A/B，靠游戏内验收**；签收标准：停下后不抖（画面上不晃、`[hull]` 日志里 pitch/roll 不再每 tick 交替）。
+
+#### 2026-12-23 翻滚 — 移除翻滚时的“魔法回正力”（扶正力矩）
+
+**需求**："移除翻滚时的魔法回正力"。
+
+**删掉的东西（`VehicleWheelEntity`）**：
+
+1. 摩擦翻滚分支（`updateVisualTilt` 的 `rollMode == ROLL_OVER && speed >= ROLL_TUMBLE_MIN_SPEED`）里，`stepP/stepR` 只保留翻滚本身 `-along * rate * DT` / `side * rate * DT`；`rightRate`、`expectPitch/expectRoll`、`expectedTumbleStep(...rightingStep(...))` 全部删除；
+2. 方法 `rightingStep()` 与 `expectedTumbleStep()` 整段删除（已无调用者，且引用了被删常量）；
+3. 常量全部删除：`ROLL_RIGHTING_GAIN_PITCH`、`ROLL_RIGHTING_GAIN_ROLL_NEAR`、`ROLL_RIGHTING_GAIN_ROLL_FAR`、`ROLL_RIGHTING_NEAR_DEG`、`ROLL_RIGHTING_DONE`、`ROLL_RIGHT_RATE_PER_MPS`、`ROLL_RIGHT_MAX_RATE`、`ROLL_RIGHT_MAX_STEP_DEG`、`ROLL_RIGHT_TIE_MIN_FACTOR`；原注释块换成一段“已移除”说明。
+
+**保留的东西**：`ROLL_RIGHT_TICKS` / `stepRighting()` / `startRighting()` / `ROLL_RIGHTING` 状态 = **右键扶正绞盘**（1.5 s），这是玩家主动动作不是自动力；`ROLL_TUMBLE_MIN_SPEED` / `ROLL_TUMBLE_GAIN` / `ROLL_TUMBLE_MAX_RATE` = 翻滚本身；下坡重力；`threePointHold`；`air resistance`；`hangFront/hangLeft` 悬空下压（这是“压向地面”的趋势，不是回正）。
+
+**行为变化**：车壳**只按行进速度翻滚**（`ω = min(60, deg(v/r) × 0.5)`，≤3°/tick）；速度 < 1 m/s 后停住并保持姿态，**不会自己站起来**；要起来只有右键扶正（1.5 s）或靠下坡继续滚到轮子朝下。之前“慢速/侧滚会被回正力接住”的现象不再存在。
+
+**文档**：`new-physics.md` §3.3 整节改写为“已移除”+ 历史说明；`m12-animation.md`、`content.md` 里描述扶正力矩的段落同步改为“已移除”。
+
+
+#### 2026-12-25 操控 — 光环电子设备启用「视角转向」（halo_electronic_devices）
+
+**需求（用户原话）**：「落实 D:\halovecs-reb\haloomnimotive-1.21.1\src\main\resources\packs\default_vehicle\data\attachments\other\halo_electronic_devices.json，当载具装载了这个后方向操作方式将从左右方向键变为视角方向（和游戏光环一样），前进键油门，后退键倒车，左右方向键失去作用，不懂问我」
+
+**需求澄清（逐一问过用户）**：① 车头朝视角追（受车速限制，静止时轮式不原地打转）；② 倒车时车头仍朝视角，车往反方向退；③ 用配件 JSON 字段开关（选「给该配件 JSON 加字段」）；④ 静止时完全靠车速；⑤ 倒车时仍朝视角转向；⑥ 履带车也启用；⑦ 禁用高速时鼠标视角被速度方向拉回的自动跟随。
+
+**改动**：
+
+1. 数据：`halo_electronic_devices.json` 新增 `"steer with view": true`；补本地化 `lang/part/halo_electronic_devices.json`（光环电子设备 / Halo Electronics）。
+2. 数据模型：`PartAppearance` 新增 `boolean steerWithView`；`ResolvedVehicle` 新增 `boolean steerWithView`（任一已装配件为 true 即启用）；`PackManager.parseAttachmentFile` 解析 `steer with view`，resolve 聚合 `steerWithView |= app.steerWithView()`。
+3. `VehicleWheelEntity`：字段 `steerWithView`（`applyResolvedAttributes` 读 `v.steerWithView()`）；`updatePhysics` 里 `viewSteer = steerWithView && driver != null`，启用时 `a = d = false`（A/D 失效）、W/S 照旧；`maxOmega` 提为变量，`viewSteer` 时把速度限幅后的权限传入 `updateSteering`；`slipSteering`/`intendedLatG` 由 `|viewSteerRate|` 给出。
+4. `updateSteering` 开头新增视角分支：`errDeg = wrapDegrees(driver.getYRot() - getYRot())`，`desired = clamp(2.5*errRad - 0.40*yawRate, ±|omega|)`，死区 0.75°；前轮视觉 lock 按 `errDeg/45°` 满舵；沿用 `STEER_RAMP_RATE`（速度缩放）；末尾原旋转代码抽成 `applyYawRotation()` 共用。
+5. 履带 `updateTrackPhysics`：`viewSteer` 时 `omega` 传 `trackSteerOmega()`（双流怠速可原地追视角、离合-制动需车速）；腾空分支同样允许 `viewSteer`。
+6. `HaloOmniMotiveClient.onClientTick`：`following = !stabilized && !vehicle.isSteerWithView() && speed > 15km/h` —— 禁用速度跟随；`RiderAnimations` 驾驶转向动画改为读 `vehicle.riderSteerDirection(player)`（视角模式下由 heading 误差/横摆率符号给方向）。
+7. 文档：`attachmentsdatasample.md` 补 `halo_electronic_devices` 示例与字段说明；`new-physics.md` 新增 §13。回归点：未装该设备（或 `steer with view: false`）时整条键盘转向路径与原先一致；电子稳定曲线照旧；未新增 SynchedEntityData 字段、无存档/网络格式变化。
+
+**原版依据（已核对 1.21.1 源码）**：`LocalPlayer.tick` 骑乘时每 tick 发送 `ServerboundMovePlayerPacket.Rot(yRot, xRot, onGround)`；`ServerGamePacketListenerImpl.handleMovePlayer` 对乘客直接 `absMoveTo(x,y,z,yRot,xRot)`。故驾驶员 `yRot` 在服务端即视角准星朝向，直接可作目标，无需新增网络包。
+
+**验证**：`./gradlew compileJava` 通过；`./gradlew build -x test` 通过（jar 22:44:25）。**未做**游戏内运行验证（无客户端），待玩家实测：装上光环电子设备后 A/D 无效、车头追鼠标准星、静止不转、W/S 前后、倒车朝视角、高速视角不被拉回。
+
+
+#### 2026-12-27 载具物理 — 摩擦力运动模型（刚体 + 逐接地点库仑摩擦）
+
+**需求（用户原话，2026-12-26）**：重做载具运动逻辑，改为摩擦力系统：轮胎与履带共用同一套；每个轮胎/履带单独计算摩擦；纵向/横向摩擦按各自朝向；前进动力来自传动轮向前的摩擦力；转向轮转向后摩擦的纵横方向随之改变；车身是带简单惯性的刚体，转向由多个轮胎摩擦力的力矩自然产生。
+**用户已确认口径**：全轮驱动（总驱动力均分 4 接地点；履带左右各半）；不模拟轮胎转动/滑移率（库仑摩擦 + 驱动力钳制）；履带 4 接地点来自 `track locators`，转向用左右差速（双流可原地，离合-制动需车速）；保留高速锁舵 `steerSpeedDamp`；轮式静止不能原地打转；旧数据横向缺省 = `maximum lateral g`；**最终纠正：轮胎横向系数 > 纵向系数**（不是 1.5×纵向）；轮式/履带四接地点均分法向载荷。
+
+**数据层**：`PartAppearance` / `ResolvedVehicle` 新增 `longitudinalFriction` / `lateralFriction`；`PackManager.parseAttachmentFile` 读 `longitudinal friction` / `lateral friction`（`finiteOr`，<=0 = 未写），resolve 聚合（每个已装配件的非 0 值覆盖）。缺省：横向 = `maximum lateral g`；纵向 = 轮胎 `0.8×横向`、履带 `1.6×横向`（履带例外纵>横，供差速原地转）。默认包写入：street .8/1.0、offroad .65/.8、drift .32/.4、sport 1.2/1.5、race 1.6/2.0、track_std 1.0/.6。`maximum lateral g` 旧语义（甩尾进入/×0.5 恢复、纵向 1.0 倍硬上限）作废，仅保留为缺省/`gripLimit()`（受损缩放、刹车需求参考、`GradePhysics.resistance`、设计台）。设计台 `VehicleSummary` 的爬坡抓地腿改读 `resolved.longitudinalFriction()`。
+
+**核心 `VehicleWheelEntity.updateFrictionPhysics`（20 Hz）**：平面刚体 `(vx,vz,ω)`，`I = m((Δx)²+(Δz)²)/12`（接地点包围盒，回退 m）；`N_i = m g cosθ / n`（均分）；`capLon=μ_lon·gripMultiplier·N`、`capLat=μ_lat·gripMultiplier·N`；接触点速度 `v_p=v+ω(px f−pz L)`，按转向轮朝向（前 `+steerPhi`、后 `−steerPhi`，m12 四轮反向、m274 只前两轮）分解 vLon/vLat。横向：`fLat=−sign(vLat)·min(capLat, (m/n)|vLat|/dt)`；纵向：引擎力 `m·driveAccelSigned·pedal/n`（全轮均分；履带加 ±diffForce）、刹车 `min(m·brakeDecel/n, capLon, (m/n)|vLon|/dt)`、滑行拖阻 `m·NATURAL_DECEL·brakingEfficiency·(1−pedal)/n`，最后钳到 ±capLon；力矩 `Σ(px fF − pz fL)` 积分 ω、`yRot+=ω dt`；写回 `speed=|v|`、`velocityYaw=atan2(−vx,vz)`。履带差速：`ω*=trackSteerOmega()`（双流 1.1·(0.5+0.5·油门)，离合-制动 `min(|v|/turnRadius, OMEGA_CAP·steerSpeedDamp())`），`diffForce=I(ω*−ω)·8/max(0.05,halfGauge·n)`，与引擎力一起钳到 capLon。驱动/刹车/倒挡/换挡/`updateEngineSpeed`/`updateGForces` 等接管旧动力接口。
+
+**本次续做补的 6 个修复（旧会话中断前的实现遗留）**：
+1. **滑行阻力**：旧会话把滑行拖阻换成约 0.17 m/s² 的 `GradePhysics.RR_COEFF` 滚阻、驱动时还完全不加，导致松油门几乎不减速、`holdPedal()`（Shift 油门保持，用 `NATURAL_DECEL` 解的 pedal）偏高会自己加速。改为在 §14 每个未锁死接地点施加 `NATURAL_DECEL`（质量、制动效率缩放）× `(1−pedal)` 的纵向阻力；`holdPedal()` 的坡度项由含 Crr 的 `gradeResistance()` 改为纯 `slopeAccel()=g tanθ`，并在 `speed<0.05` 返回 0（无滑移速度时没有拖阻可平衡）。探针：W 2s 8.00 m/s 松油门 1s → 5.20（−2.80 m/s²）；16.00 m/s 解 pedal 0.412 保持 8s → 16.000 m/s。
+2. **手刹**：旧实现只剩后轮纵向 lock，丢了旧模型的甩尾/烟。新增 `locked = handbrake && (trackPhysics || pz<0)` → **一个滑动摩擦向量** `−v/|v|·min(capLon,(m/n)|v|/dt)`（不是独立纵横 cap）；前轮保持滚动摩擦；`drifting = !trackPhysics && (anyLatSlip || (handbrake && 非倒挡 && v>0.5))`（履带不进入轮胎甩尾状态，只按横向摩擦物理饱和）。删掉 `HANDBRAKE_LATERAL_GRIP/HANDBRAKE_BRAKE_RATIO`。探针 8 m/s 手刹+A 1s → 2.40 m/s、yaw −41.78°、drifting=true（只直拉手刹 1s → 3.41 m/s）。
+3. **坡道静摩擦溜车**：重力原先在摩擦求解之后才加，静止坡上车每 tick 清零→又加 g tanθ·dt → 手刹/滑行以 g tanθ·dt 蠕动（5° ≈0.043 m/s、15° ≈0.131 m/s）。改为**半隐式**：先把 `gAccel=−g tanθ` 折入 `vx,vz`，再用含该增量的接触点速度求摩擦，最后只积分轮胎力/力矩。修复后 5°/15° 手刹从静止 6 s 位移严格 0、v=0；25° 后轴附着不足才下滑；5° W 2s 后手刹 3.477 m 是刹停距离。
+4. **`updateDriveIntegrity()` 从未被调用**：`tick()` 里只有定义无调用（`git show HEAD` 也已如此，自损伤系统加入起 `gripMultiplier/steerMultiplier/trackLeftFactor/RightFactor` 永远 1.0，损伤对物理完全失效）。在 `ensureFuel()/updateEngineStart()` 之后、客户端/服务端分支之前补 `this.updateDriveIntegrity();`（双端每 tick 刷新）。
+5. **电子稳定 + 履带损伤分配**：甩尾时若目标轮转角与 yawRate 同号（正打），`targetSteer *= stabilitySensitivity(slideDeg)`（旧 yawRate 目标的等价物）；反打不动。驱动时履带按 `trackLeftFactor/RightFactor`（相对平均值）重分配引擎力（全健康无变化；单侧全坏 = 另一侧推、向坏侧偏航），不再用 `trackDriveAsymmetry` 直接加 yawRate。
+6. **`VehicleSummary` 爬坡读数**：抓地腿由 `maxLateralG` 改 `resolved.longitudinalFriction()`，hasGrip 同改。
+
+**旧代码清理**（本次执行）：删除死方法 `tractionLimitAccel/applyTractionLimit/handbrakeAccel/updateTrackPhysics/trackDriveAsymmetry/updateTrackScrub/updateSlipAndDrift/updateLongitudinal/applyGrade/updateTurnDrag/updateLateral/updateRecovery/rebuildVelocity`；删除 `DRIFT_*/SLIP_* 等 20+ 旧常量`（`DRIFT_STEER_INERTIA/DRIFT_COUNTER_RESISTANCE/DRIFT_LOW_INERTIA_RESPONSE/DRIFT_SMALL_RAMP_RATE/DRIFT_SMALL_COUNTER_RAMP/DRIFT_COUNTER_FULL_ANGLE/INERTIA_SPEED_SCALE/DRIFT_MIN_OMEGA/DRIFT_FLOOR_START/DRIFT_FLOOR_FULL/SLIP_DECAY_RATE/SLIP_CAP/DRIFT_MIN_TIME/DRIFT_SLIDE_FULL_G_DEG/GRIP_RECOVERY/TURN_DRAG_COEFF/SPIN_TURN_OMEGA/HANDBRAKE_BRAKE_RATIO/HANDBRAKE_LATERAL_GRIP/TRACK_SCRUB/TRACK_BRAKE_STEER_DECEL/TRACK_ASYM_OMEGA/TRACK_LONGITUDINAL_GRIP_SCALE/LONGITUDINAL_GRIP_SCALE/SLIP_GRIP_FRACTION`）；`updateSteering` 简化为**仅空中**（旧地面漂移/稳定分支不可达，已去掉；driftOmega 参数删）。实体 10043→9503 行。`updatePhysics` 现在收集输入/巡航/刹车灯后只调 `updateFrictionPhysics`。
+
+**验证**：新增 `tools/FrictionProbe.py`（`updateFrictionPhysics` 的独立 20 Hz Python 复刻，读真实 locator 几何/默认系数；驱动/刹车加速度是场景假设，**不是**真实 Powertrain 曲线/换挡/碰撞/游戏运行）。
+- **旧探针的 deg/rad bug**：旧 `build/tmp_friction_probe.py` 把 `self.yaw`（度）直接传给 `math.sin/cos`，大转角后结论作废；新探针已 `math.radians(self.yaw)`（Java 原实现本来就用 `Math.toRadians(getYRot())`，不受影响）。
+- m12（2780 kg、假设 accel 4.0、brake 9.85、offroad .65/.8）：W 2s 8.00 m/s；松油门 1s 5.20；手刹 8→（1s）3.41 m/s；手刹+A 1s 2.40 m/s、yaw −41.78°、drifting；静止只按 A 2s v=0/yaw=0；静止 W+A 2s 6.01 m/s、yaw −94.4°、drifting，2.25s 峰 6.32 m/s；8 m/s 起 W+A 2s 2.42 m/s、yaw −204°；S 倒车 2s 5.85 m/s → S+A 2s 3.26 m/s、yaw +193.6°（镜像正确）；脚刹 8→停 1.25s（μ_lon 钳到 ≈6.4 m/s²），继续踩 S 1s → 反向 3.97 m/s。
+- m808（60000 kg、假设 accel 1.0、track_std 1.0/.6、auth 1.1）：A-only 2s v=0、yaw −71.1°、ω −0.746 rad/s、drifting=false（履带不进轮胎甩尾）、wheelSpin=false；W+A 2s 1.19 m/s、yaw −71.27°；左履带全坏 W 2s → yaw −1.30°（方向对、幅度小，差速回中扭矩部分抵消，待调）；2 m/s 手刹 1s → 0。
+- 坡道：手刹从静止 5°/15° 位移 0.000、v=0；25° 下滑；5°/15° 无输入 v=0；25° 6s→10.63 m/s 下坡加速。
+
+**文档**：`docs/new-physics.md` 全面改：§1 数据表/§2 子系统/§4 抓地与爬坡/§7/§8 电子稳定/§9 手刹/§10 转向轴/§11 履带整节/§12 定速辅助（12.2 公式、12.3 表、12.5 旧实测标历史并给新数字）/§13 视角转向/新增 §14（14.1 字段默认、14.2–14.7 方程与挂接、14.8 探针表、14.9 限制与待试驾）；`docs/attachmentsdatasample.md` 补两个字段与缺省/默认表；本条目。`grade.md`/`GUIDE.md` 的旧 §6 公式已在 §4/§14 明确标注为历史口径（未逐段重写那两份长文）。
+
+**未进游戏 / 待验收**：以上只有离线数值；无客户端可运行。需玩家试驾 m12 四轮满舵、m274 前轮转向、起步/倒车、手刹甩尾、脚刹到停再倒、坡道手刹、m808 双流原地/带油门/单边履带损坏、Shift 油门保持、光环电子设备视角转向、电子稳定曲线。模型取舍（均分载荷、无摩擦椭圆、无轮胎转动）与可能需调的数值见 §14.9。**未验证**：客户端预测/多人同步、真实 Powertrain 下的具体车速曲线、碰撞/腾空衔接。
+
+**构建**：2026-12-27 00:46:39 `./gradlew build -x test --console=plain -q` 退出 0；`build/libs/haloomnimotive-26.1.1.jar` = 8,844,165 字节。`compileJava` 仅剩既有的 deprecated API 提示。
+
+
+#### 2026-12-27（续）试驾反馈“转向太猛/易甩尾、停下后车身抖动” — 摩擦圆 + 4WS 轮角折算 + 低速粘住 + 发动机轮速口径
+
+**用户反馈**：试驾后“转向的手感完全不对了”——太猛、易甩尾，并且停下后车身抖动；问“会不会是旧的惯性代码没改导致惯性太大”。随后补充：“轮胎的纵向最大静摩擦力应该跟着车轮转速变化，静止状态下横向应该等于纵向”，经澄清改为：**最大静摩擦按横向+纵向的合力算；轮子转起来后获得的向前摩擦也算进合力，结果可用于其他方向的最大静摩擦变小**。最终确认口径：① 总 μ 用 `lateral friction`（一次摩擦圆上限 `capTotal = lateral friction × gripMultiplier × N`，旧 `longitudinal friction` 对轮胎不再独立限幅）；② 超限时横/纵需求**同比例缩小**（标准摩擦圆）；③ “车轮转速”**根据发动机转速来，沿用现有 `getWheelSpinRate()`**，不再新增每轮角速度/角惯量；并要确认打滑时发动机 RPM 会虚高、轮胎会空转。
+
+**诊断（三处根因，均用探针复现）**：
+1. **4WS 半径被减半（“太猛”主因之一）**：`steerMaxDeg()` 原用单轴自行车公式 `atan(wheelbase/turnRadius)`（m12=30.05°），但 m12 的 `turning wheel locators` 有 4 个 → 前后同角反向，曲率 `(tanδf+tanδr)/L = 2tanδ/L` → 几何半径 = 4 m 而非数据写的 `turning radius: 8`。旧模型把 yawRate 直接写 `speed/turnRadius`，所以没暴露。2026-12-27 修前探针 t=3 s：v5.36 / ω−1.394 → R≈3.85 m；W+A 3 s yaw −213°。
+2. **无摩擦圆（“太猛/易甩尾”主因之二）**：旧实现横/纵向各有独立 cap（μ_lat .80 / μ_lon .65），满油门时同时给满横向 .8N 与纵向 .65N，合成超过 μN；打滑也不消耗横向预算。改为轮式摩擦圆：横向归零需求 `fLatDemand=−vLat·(m/n)/dt` 与纵向需求（引擎/刹车/滑行拖阻）先合成 `demand=hypot(fLon,fLat)`，若 `>capTotal` 两分量同乘 `capTotal/demand`。静止无需求时横=纵=capTotal（旧 `longitudinal friction` 不再限轮胎）。**履带例外**：保留独立 `capLon=μ_lon·N / capLat=μ_lat·N`，否则双流原地转被圆压到 −21°/2 s（实测 μ_total 取 .6/.8/1.0/1.2 都一样 −21.3°~−21.8°/ω−.189），所以履带不套圆（回归 −71°/2 s）。
+3. **显式逐点库仑在低速过冲 → 20 Hz 极限环（“停下后车身抖动”根因）**：不是悬挂/旧惯性。探针复现：W+A 2 s 后松油门，在 v≈0.169 m/s 时 `ω` 每 tick 在 ±0.2295 rad/s 之间换向、yaw 每 tick 跳约 0.66°（10 Hz 来回显式）；手刹+A 场景 v≈0.061、ω±0.181 同样不收敛。修复：**轮式低速粘住**（`STICK_SPEED=0.35 m/s`、`STICK_OMEGA=0.45 rad/s`）：积分后若 `!trackPhysics && !driving && brakeDecel<=0 && |gAccel|<=dragAccel+1e-9 && vmag<STICK_SPEED && |ω|<STICK_OMEGA` → 本 tick `vx=vz=ω=0`、`anyLatSlip=false`，yaw 在粘住判定**之后**才加（粘住 tick 不转）。无驱动/非脚刹/坡度不超过滑行拖阻才粘住；陡坡仍下滑、踩油门/脚刹不粘住、履带不粘（否则阻止双轮原地转）。
+
+**改动（VehicleWheelEntity / VehicleSummary / 注释）**：
+- `steerMaxDeg()`：检测 `turningWheelLocators` 中是否同时存在 `pz>0.05` 与 `pz<−0.05`；是（4WS）则 `tanδ ÷ 2`。m12 → **16.10°/轴**（m274 只前两轮 → 约 17.7° 不变）。
+- `updateFrictionPhysics`：轮式分支改摩擦圆（上述）；履带分支拆出保留独立纵/横上限；`capTotal = lateralFriction × gripMultiplier × nLoad`；`capLon` 只用于履带；手刹 locked 向量 `lockCap = 轮式 capTotal / 履带 capLon`；`anyLongSlip` 在轮式“有驱动且合力圆被钳制”时置 true → `wheelSpin=anyDrive&&anyLongSlip`。
+- 新增常量 `STICK_SPEED=0.35`、`STICK_OMEGA=0.45`；积分顺序改为 先 vx/vz/omega → vmag → 低速粘住 → 再 `setYRot(+ω·dt)`。
+- **发动机 RPM / 轮胎空转确认**：没有改 `updateEngineSpeed`/`getWheelSpinRate()` 的结构——`wheelSpin=true` 时 `updateEngineSpeed(grounded=true)` 走 `airborneRpm(pedal, displayRpm, DT)`，`displayRpm` 向红线自由升（仪表虚高）；`getWheelSpinRate() = displayRpm/(gearboxTotalRatio·60)·2π·visualWheelRadius` 变大；`updateVisualState` 在 `getWheelSpin()` 时 `wheelAngle += getWheelSpinRate() × SLIP_WHEEL_VISUAL_SCALE × DT / visualWheelRadius` → 车轮空转。新摩擦圆下 `wheelSpin` 的触发条件由“引擎需求 > 纵向 cap”变为“有驱动且合力圆饱和”，所以带油门转向打滑也会虚高/空转。没有每轮角加速度/滑移率状态（按用户选定口径，轮速来自发动机）。
+- `VehicleSummary`：爬坡抓地腿 μ 按底盘类型——轮式 `resolved.lateralFriction()`（总 μ），履带 `resolved.longitudinalFriction()`；`hasGrip` 改任一摩擦字段>0。上一轮把两者统一改成 longitudinal 的写法作废。
+- 注释同步：`PartAppearance`/`ResolvedVehicle`/`PackManager`/实体字段、`updateFrictionPhysics` 头注、`wheelSpin` 注释都改为“轮式摩擦圆总 μ=lateral；履带独立上限；`longitudinal friction` 对轮胎仅兼容；发动机 RPM→轮速”。
+
+**探针**（`tools/FrictionProbe.py`，已更新并可重复跑；新增 `ALL CHECKS OK` 断言）：
+- 探针改为：轮式摩擦圆、履带独立上限、4WS `tanδ÷2`、低速粘住；新增第 8 组“停车稳定”；断言检查滑行 −2.80、巡航 8 s 零漂移、只按 A 不转、m12 W+A 2 s R∈(6.5,9.5)、松油门/手刹+A 停稳为 0、m808 原地转 yaw<−60。
+- **m12 最终数值**（2780 kg、accel 4.0、brake 9.85、越野总 μ=.80、4WS 16.1°/轴）：W 2 s 8.00 m/s；松油门 1 s 5.20；巡航 pedal .412 8 s 零漂移；A only 静止 v=0/yaw=0；**W+A 从静止：0.5 s 1.98 m/s/−3.94°；1 s 3.93/−14.9°；2 s 7.07 m/s/−55.7°、ω−.888、R≈7.96 m；3 s 8.27/−115.8°；4 s 6.51/−186.9°**（`drift=true spin=true`）；8 m/s 满舵：0.5 s 8.82/−26.3°、1 s 8.58/−60.3°、2 s 5.79/−134°、3 s 3.97/−195.5°、4 s 7.03/−236°；S 2 s→5.85 rev；S+A 2 s→7.95/yaw+108.9°；8→停 1.05 s，继续 S 1 s 反向 4.05 m/s；手刹直线 1 s 2.67、手刹+A 1 s 2.56 m/s/yaw−31.85°；5° 坡 W 2 s 后手刹 3.039 m 停住；5°/15° 手刹静止位移 0，20°/25° 后轴附着不足下滑（6 s 20° −.228 m/.038；25° −.527 m/.089）；5°/15° 无输入静止 v=0，20° 起下滑（20° 6 s 4.61 m/s/−13.94 m；25° 10.63/−32.16 m）；**W+A 2 s 后松油门 5 s：v=0、ω=0、drift=false；W+A 2 s 后手刹+A 5 s：v=0、ω=0**。
+- **m808 最终数值**（60000 kg、accel 1.0、track_std 1.0/.6）：A-only 2 s v=0、yaw−71.1°、ω−.746；W+A 2 s v1.19、yaw−71.27°、ω−.747；左履带全坏 W2s yaw−1.30°（方向对/幅度小）；2 m/s 手刹 1 s→0（履带仍不套摩擦圆/不进 `drifting`）。
+- **旧值对比**：修前 m12 W+A 3 s yaw−213.2°/v5.48（且 4WS 半径 4 m）；修后 −115.8°/8.27 m/s；修前停车极限环 v≈0.169/ω±.2295，修后 0。
+
+**文档**：`docs/new-physics.md` §1 数据表、§4、§7、§9、§10、§11（履带例外）、§12、§13 同步；**§14 整节重写**（14.1–14.9：数据/刚体/转向含 4WS 折算/摩擦圆与履带独立上限/半隐式+静摩擦+粘住/积分/挂接/探针结果/限制）；`docs/attachmentsdatasample.md` 注释、`docs/grade.md`/`docs/GUIDE.md` 顶部提示同步。`FrictionProbe.py` 新增断言与说明。
+
+**未进游戏/待验收**：以上都是离线探针；无客户端可运行。**请试驾重点**：m12 四轮满舵（低速/8 m/s/高速）、m274 前轮转向、倒车、手刹甩尾、脚刹到停、坡道手刹、m808 双流原地/带油门、Shift 保持、视角转向；**确认停车后抖动是否消失、转向是否还太猛**。如果手感仍不对，下一步应先看：4WS 满舵 16.1° 是否仍偏大、摩擦圆同比例缩放是否合意、`STICK_SPEED/OMEGA` 是否让停得太突然、m808 单侧损坏偏航偏小、m12 满舵带油门仍会 `drifting/wheelSpin`（摩擦圆饱和）。
+
+**构建**：2026-12-27 09:51:12 `./gradlew build -x test --console=plain -q` 退出 0；`build/libs/haloomnimotive-26.1.1.jar` = 8,845,019 字节（仅既有 deprecated API 提示）。
+
+
+#### 2026-12-27（三）修 20 Hz 过冲 + 4WS 后轮改 30% + AWD `drive torque bias`
+
+**用户需求**：修 20 Hz 过冲；4WS 后轮策略：将后轮转向角度改小；把 AWD 扭矩分配改成可偏后轴。补充口径（本轮问答确认）：
+- 后轮改小后**保持 `turning radius: 8`**；
+- 后轮≈前轮 **30%**（按 tan：`tan(rear)=0.30×tan(front)`，总 tan 保持 `wheelbase/turnRadius`）；
+- AWD 增加底盘字段，语义是“最前方驱动轮→最后方驱动轮的扭矩重心”；定名 **`drive torque bias`**，0=最前、1=最后，缺省 0.5，m12=0.7；多驱动位置按纵向线性权重。
+
+**只读分析结论（作为改动依据）**：
+- 20 Hz 过冲不止低速停车：m12 8 m/s、前轮4°/8°定速/松油转弯时，`ω` 每 tick 在 −0.113↔−0.394 rad/s 间切、后轴交替打满 ±5454N，`drifting=true`；带油门 4° 甚至四轮轮换打满、`wheelSpin=true`。根因 `fLatDemand = −vLat·(m/n)/Δt` 是逐点显式清零，忽略四轮与横摆惯性耦合；上轮的低速 `stick` 只盖住停车段。
+- 反打对照：旧参数（4WS 前后各 16.1°、均分 `.5`、α=1）左满舵 0.75 s 后 D 反打+全油门 2 s：ω+1.388 rad/s、slip−46.4°，反向甩过头；关后轮转向能收回（slip−2°）；松油门 4WS 也能收回。故改小后轮 + 偏后轴方向正确。
+
+**实现**：
+- `VehicleWheelEntity.LAT_SOLVE_RELAX = 0.5`：摩擦圆横向需求 `fLatDemand = −vLat·share/Δt × 0.5`（只轮式；履带分支不动——逐 tick 检查 m808 ω 恒 −0.747 无交替）。
+- `REAR_STEER_RATIO = 0.30`；新增 `hasFrontSteeringWheels()/hasRearSteeringWheels()/steersBothAxles()`。
+  `steerMaxDeg()` 现在是**前轮**满舵：`tan = (wheelbase/turnRadius)/(1+0.30)`（m12 23.95°）；后轮 = `atan(0.30×tan前)`（7.61°）。
+  `updateFrictionPhysics` 的 `pz<0` 转向轮用同一带符号 helper `rearSteerRadFromFrontRad(radians(steerAngle))`（满舵 −7.6°）；无前轮只有后轮的旧情形保留 `−steerPhi`。
+  `VehicleWheelModel` 的后轮骨骼（含 fallback wheelR1/L1）改用 `rearSteerRad = animatable.rearSteerRadFromFrontRad(steerRad)`，渲染与物理一致；前轮/仅前轮逻辑不变。
+- `BaseVehicleData` 末尾新增 `double driveTorqueBias` + `DEFAULT_DRIVE_TORQUE_BIAS=0.5`；`PackManager` 读取底盘 `drive torque bias` 并 clamp 0..1；`m12.json` 加 `"drive torque bias": 0.7`（放在 turning radius 后）。
+  实体缓存 `driveTorqueBias`；`applyResolvedAttributes` 从 `v.base().driveTorqueBias()` 写入。
+  求解器每个驱动轮：`frontZ=maxZ`、`rearZ=minZ`，`t=(frontZ−pz)/(frontZ−rearZ)`（0最前~1最后），`w=max(0,1−|t−bias|)`，`W=Σw`，`fd = m·driveAccelSigned·w_i/W`（替换原 `/n`）。轮式摩擦圆分支用；履带保留 `m·…/n` + 左右损伤分配，不读该字段。bias=.5 等价原四轮均分；bias=0/1 分别纯前/纯后。
+- 探针同步以上全部 + 新断言：m12 前满舵≈23.95°、drive_bias=0.7 首 tick 前 flon 1668/轮、后 3892/轮（7:3；.5 时 1:1）、8 m/s 前轮8° 定速最后 2 s `drifting/wheelSpin=false` 且 ω 波动<0.02；主探针 **`ALL CHECKS OK`**。
+
+**最终探针数字（`tools/FrictionProbe.py`）**：
+- m12（2780kg、accel4.0、brake9.85、offroad总μ.8、bias .7、前满舵23.95°/后7.6°）：
+  - 平地 W2s 8.00 m/s；松油1s 5.20；Shift保持 pedal .412 8s → 16.000→16.000（零漂移）。
+  - 静止只按 A：v=0 yaw=0，steer −23.9°。W+A 从静止：0.5s 1.96m/s/−3.84°/ω−0.247/R7.91 **drift=false spin=false**；1s 3.88/−14.55°/ω−0.476/R8.15 仍 false；1.5s 5.73/−31.61°/ω−0.687 起摩擦圆饱和（true）；**2s 7.34/−53.88°/ω−0.852/R8.61**；2.5s 8.33/−81.02°/ω−1.029；3s 8.48/−111.97°/ω−1.103/R7.69。
+  - **8 m/s 定速：前轮4°/后1.2° → ω −0.156~−0.157、R51.2m（几何51.0）、drift/spin 0/40**；前8°/后2.4° → ω −0.311~−0.314、R25.6（几何25.4）、0/40；前12° → ω −0.465~−0.472、R17.1、0/40；前16° → R12.8、drift/spin 24/40；满舵23.9° → R9.0、40/40（真正极限）。**原 20 Hz 过冲在普通 4°~12° 转弯消失。**
+  - S2s 5.85 rev -> S+A2s 7.40、yaw+121.55°/ω+1.426；脚刹8→停1.05s，继续S1s反向4.05；手刹直线1s 2.67；手刹+A1s 2.32m/s、yaw−36.51°、ω−0.355、drifting。
+  - 坡道与前一轮相同：5°/15°手刹静止位移0；20°/25°滑（20°6s −.228m/.038，25° −.527m/.089）；5°/15°无输入静止v0，20°起滑（20°4.61/−13.94，25°10.63/−32.16）；5°坡 W2s→手刹 3.039m 停住。
+  - 低速停车仍归零：W+A2s→松油5s v0/ω0；→手刹+A5s v0/ω0。
+  - **drive torque bias=.7**：首tick W 前轮 flon1668/轮、后3892/轮（合计11120N）；bias.5→2780/轮；bias0→仅前、bias1→仅后（单tick顶到5454 cap）。
+- m808（60000kg、accel1.0、track_std 1.0/.6）不变：A-only2s yaw−71.1°/ω−.746（drift=false spin=false）；W+A2s v1.19/yaw−71.27°/ω−.747（此时v>1→spin=false）；左履带全坏 W2s yaw−1.30°；2m/s手刹1s→0。履带逐 tick ω 稳定 −0.747/−0.787，无交替 → α只在轮式。
+- **反打救车（最终参数，8→9 m/s、左满舵0.75s后D反打2s）**：
+  - 当前 4WS24/7.6+bias.7，继续全油门：左打后 ω−1.022/slip+4.8° → 2s后 ω**+1.022**、slip**−26.0°**、drift/spin=true（仍反向甩过头，但较上轮 ω+1.388/slip−46.4° 轻）。
+  - 同上松油门：2s后 ω+0.358、slip+6.4°、drifting=false → **能收回**；保持 pedal .412：ω+.823、slip+1.9°（仍带滑但不扩大）。
+  - 关后轮转向（前轮24°、bias.7）全油门：ω+.682、slip−2.0° → 能救回（对照）。
+  - 结论：后轮改小 + 偏后轴减轻但未根治“全油门反打救车”；下一步可做后轮随速度/侧滑回中或反打回正，本轮未做（用户仅要求改小后轮+偏后轴）。
+
+**文档**：`docs/new-physics.md` §1/§10/§13/§14.1/§14.3/§14.4/§14.7 更新，§14.8/§14.9 整段重写（新数字+反打对照+限制）；`docs/m12datasample.md` 加 `drive torque bias` 字段说明并更新 turning locators 的旧 yaw 轴文字；`FrictionProbe.py` docstring/断言更新。
+
+**构建**：2026-12-27 10:15:49 `./gradlew build -x test --console=plain -q` 退出 0；`build/libs/haloomnimotive-26.1.1.jar` = 8,845,757 字节（仅既有 deprecated API 提示）。**未进游戏**——请试驾 m12 普通转向（4°~12°）确认推头/抖动消失、急反打手感（全油门仍可能反甩，松油能收）、后轴70%是否合适；m274/手刹/坡道/履带回归。
+
+
+#### 2026-12-27（四）手刹改为全轮抱死：锁死轮胎的滑动摩擦与转向无关
+
+**用户需求**：按住手刹时应该抱死轮胎；从结果上拉住手刹时不应该还能正常控制方向，要从抱死轮胎的角度实现。
+
+**实现**：`VehicleWheelEntity.updateFrictionPhysics` 的锁死条件由 `locked = handbrake && (trackPhysics || pz < 0)`（轮式仅后轴）
+改为 **`locked = handbrake`：所有接地点都锁死**——轮式四个轮胎、履带四个接地点全部走同一个滑动摩擦向量分支。
+`lockCap` 仍 = 轮式 `capTotal = lateralFriction×gripMultiplier×N`（总 μ）/ 履带 `capLon`。
+锁死时 `fLon/fLat` 是 `F = −v_contact/|v_contact|·min(lockCap, (m/n)|v_contact|/Δt)` 在轮坐标的两个分量；
+转回世界就是反向于接地点速度的力，**与 steering angle 无关**：锁死轮胎不能产生滚动横向力来执行转向，所以拉手刹时
+A/D 只改视觉轮角，不能改变车辆方向或从甩尾中救车。四轮全锁也比旧“只锁后轴”制动更强。同步更新了顶注/字段/方法/轮胎烟等
+“仅后锁”旧注释；履带原本就是四点全锁（`trackPhysics`），逻辑不变。
+
+**探针（`tools/FrictionProbe.py` 同步 `locked = self.hb`，新增断言 `ALL CHECKS OK`）**：
+- m12 8 m/s **手刹直线 vs 手刹+A**：从 t=.05 v7.608、.25 v6.038、.5 v4.076、**1.00 s v=0**，两条轨迹 yaw/ω 全程 0；
+  手刹+A 的 `steer` 已到 −23.9°，但 yaw=0/ω=0，与直线完全同一结果；全程 1.00 s 停住（旧仅后轴时 1 s 还剩 2.67 m/s）。
+- m12 从甩尾中（W+A 2 s）拉手刹 0.5 s，再按 A 或 D **结果完全一致**：v=3.62 m/s、yaw−68.39°、ω−0.154
+  （steer 角度不同但不影响）；W+A 2 s → 手刹+A 5 s 最终 v=0/ω=0、yaw−66.36°（旧−97.55°，因为全锁后不再继续被方向盘带转）。
+- 坡道（全轮抱死，m12 μ=.8）：从静止手刹 5°/15°/20°/25°/30° 位移均 0；**35° 起滑动**（35° 6s −7.992 m/末速2.642；40° −40.29 m）。
+  旧仅后轴时 20° 已滑。5° 坡 W 2 s（6.28 m/s）后拉手刹，**2.110 m 停住**（旧 3.039 m）。
+- 无手刹的滑行仍是 5°/15° 静止不动、20° 起滑（不变）；`STICK` 仅无驱动/无脚刹时仍归零；m808 履带回归不变
+  （A-only −71.1°/ω−.746、W+A 2s v1.19/−71.27°、damage −1.30°、handbrake→0）。
+- 新增断言：8m/s 手刹+A 0.5s 时 yaw/ω<1e−6、steer 确实已动 >0.25rad、1s 后 v=0；甩尾后手刹 A/D 轨迹/ω 差<1e−9 而 steer 差>0.1。
+
+**文档**：`docs/new-physics.md` §9（手刹表格/坡道/手刹转向段）、§14.4（locked=handbrake 全接地点、与转向角无关）、§14.5（全轮抱死坡道：5–30° hold、35° 起滑）、§14.8（手刹/坡道/甩尾对照数字）、§14.9（限制与试驾重点）；`docs/GUIDE.md` 两处、`docs/overview.md`、`docs/m12datasample.md` 的旧“后轮抱死/手刹乘 breaking efficiency”描述同步；`FrictionProbe.py` docstring/断言。
+
+**构建**：2026-12-27 10:23:02 `./gradlew build -x test --console=plain -q` 退出 0；`build/libs/haloomnimotive-26.1.1.jar` = 8,845,757 字节。**未进游戏**：请试驾手刹在直线/打方向/坡道的手感，确认方向确实不再可控、停车距离/坡道保持符合预期。
+
+
+#### 2026-12-27（五）轮式摩擦改椭圆：横向略大于纵向
+
+**用户需求**：让摩擦力横向略大于纵向。问答确认口径：**用现有两字段做摩擦椭圆**（不是另设固定倍数）；
+**履带不变**（仍纵1.0>横0.6 的独立上限）；**手刹抱死也按同一椭圆**。
+
+**实现**：
+- `VehicleWheelEntity.updateFrictionPhysics`：删除轮式的 `capTotal = lateralFriction*N` 总μ圆，改为
+  `capLat = lateralFriction*gripMultiplier*nLoad`、`capLon = longitudinalFriction*gripMultiplier*nLoad`（纵向字段重新参与轮式）。
+  滚动时 `eNorm = hypot(fLonDemand/capLon, fLatDemand/capLat)`；`eNorm>1 && >1e-12` 时 `scale=1/eNorm`（原为 capTotal/demand）。
+  静/无需求时两轴各有自己半轴：横向 μ_lat·N、纵向 μ_lon·N → 现有数据横向大 23~25%。
+- 手刹全轮抱死（`locked=handbrake`）下，轮式不再用单一 capTotal，而是沿滑移方向取同一椭圆：
+  `slip=hypot(vLon,vLat)`，`lockCap = slip / hypot(vLon/capLon, vLat/capLat)`；`fmag=min(lockCap, share*slip/DT)`，仍反向于接地点速度。
+  纯直滑→capLon（μ_lon）、纯侧滑→capLat（μ_lat）、斜滑在椭圆边界。履带仍 `lockCap=capLon` 的标量独立上限。
+- 抓地读取：`VehicleSummary` 爬坡抓地腿改为统一 `resolved.longitudinalFriction()`（原先轮式用 lateral，因为以前是总μ）；
+  `VehicleWheelEntity.gradeResistance()` 换挡负荷改为 `longitudinalFriction*gripMultiplier`（原先用 gripLimit()=maxLateralG≈μ_lat）。
+  `gripLimit()` 仍用于 `brakeAccel()` 的需求缩放（实际由求解器 capLon 钳制）。履带不变。
+- 注释同步：VehicleWheelEntity/PartAppearance/ResolvedVehicle/PackManager/VehicleSummary 移除“横向是总μ、纵向兼容不用/摩擦圆”旧说法。
+
+**探针同步（`tools/FrictionProbe.py`，`ALL CHECKS OK`）**：轮式 `cap_lat=self.mu_lat*nload`、`cap_lon=self.mu_lon*nload`；滚动 eNorm；
+锁定轮式 `lock_cap = slip/hypot(vlon/cap_lon, vlat/cap_lat)`（履带仍 cap_lon）；`last_total` 末两项现在记 cap_lat/cap_lon。
+新增断言：`capLat/capLon=0.80/0.65`（5454/4432N，1.2308×）、纯脚刹首tick=`mu_lon*g`、手刹静止坡道28°保持/30°下滑；
+旧断言更新：手刹从8m/s停由1.00s变约1.25s、甩尾中手刹A/D不再逐位相同（放宽为yaw差<0.5°、ω<0.05、v<0.2）。
+
+**新基线（m12 2780kg，accel4.0、brake9.85、offroad μ_lon=.65/μ_lat=.80、bias.7、满舵前24.0°/后7.6°）**：
+- 椭圆 capLat=5454N、capLon=4432N；纯脚刹首tick减速度 **6.376 m/s²=0.65g**；8 m/s 脚刹到停 **1.25s**（旧 .8g 1.05s），继续S 1s 反向 **3.97 m/s**（旧4.05）。
+- W 2s仍8.00 m/s（驱动4.0<0.65g），松油1s 5.20；Shift pedal.412 8s 16→16零漂移。
+- W+A 从静止：0.5s 1.96/−3.84°/ω−.247/R7.91 drift=false spin=false；1s 3.88/−14.55°/−.476/R8.15 仍 false；1.5s 5.71/−31.67°/−.693/R8.24 true；**2s 7.21/−54.12°/−.855/R8.43**；3s 8.26/−112.03°/−1.106/R7.47。
+- 8m/s 定速前轮4/8/12°：ω−.156/−.312/−.469、R51.2/25.6/17.1、drift/spin 0/40（20Hz仍无）；前16° R12.8 drift/spin25/40；满舵23.9° 7.98m/s/R8.4/drift40/40。
+- 手刹8m/s：直线1s **1.62m/s**、+A 1s **1.53m/s**（椭圆各向异性，+A略快制动但 **yaw=0、ω=0**、steer已−23.9°）；约1.25s停。5°坡W2s后手刹 **2.575m** 停（旧2.110）。
+- 手刹静止坡道：5°/15°/20°/25°/28°位移0，**30°起滑动**（30°6s v.850/−2.570m；32° v4.334/−13.111；35° v9.874/−29.870；40° v20.081/−60.746）；旧总μ.8时30°可停35°才滑。无手刹5°/15°静、20°起滑（4.608/−13.939；25°10.632/−32.160）不变；手刹+A5s归零。
+- 甩尾中（W+A2s）拉手刹0.5s后：A v4.053/yaw−67.469°/ω−.2217；D v4.005/−67.365°/ω−.2142 → 差yaw **0.104°**、ω.0075、v.048（椭圆各向异性使制动力大小略随轮向变，但无正常转向权；不是旧“完全一致”）。
+- drive bias首tick：.7 前1668N/轮、后3892N/轮（不变，均<capLon4432）；.5 各2780N；bias0/1 单轴被capLon 4432N钳制（旧圆5454N）。
+- m808履带回归不变：A-only −71.1°/ω−.746；W+A2s v1.19/−71.27°；单边坏 −1.30°；手刹停0；履带未套椭圆。
+- 反打对照（8→9m/s，左满舵.75s后D反打2s）：全油门4WS：左打后ω−1.042/slip+5.5° → 2s后 v6.47/yaw+76.81°/ω**+1.057**/slip**−27.3°**（仍反向甩过头）；松油 → v3.06/ω+.345/slip+6.5°/drift=false（能收）；pedal.412 → ω+.812/slip+2.1°；关后轮、前24°全油门 → v10.61/ω+.739/slip−3.4°（能找回右转）。
+
+**文档**：`docs/new-physics.md` §1/§7/§9/§12/§14（§14 标题/总述/14.1/14.4/14.5/14.7/14.8/14.9）全部改为摩擦椭圆并对齐新数字；`docs/attachmentsdatasample.md` 注释、`docs/GUIDE.md`/`docs/grade.md` 顶部现行口径同步；已检索无残留“轮式总μ圆/纵向不用”等现行表述。
+
+**构建**：2026-12-27 10:31:39 `./gradlew build -x test --console=plain -q` 退出 0；`build/libs/haloomnimotive-26.1.1.jar` = **8,845,721 字节**。**未进游戏**：请试驾确认转向是否更稳、给油推头是否好转、刹车距离/手刹变长（纵向.65g）和坡道保持（28°）是否可接受。
+
+
+#### 2026-12-27（六）侧翻时按住油门自动回正（仅四个侧面）
+
+**用户需求**：载具侧翻（指探测面为原本应该为侧面的 4 个面时）时踩油门应给一个力让载具返回来，即按住油门一会儿车自动返回。
+（口径：探测面=前/右/后/左四个侧面，即 `ROLL_FACES` 的 2..5；不含正常底面0，也不含四轮朝天的顶面1。）
+
+**实现**（`VehicleWheelEntity.updateVisualTilt`，2026-12-23 删掉的自主回正力矩以“司机油门+仅侧面”的新版本局部恢复）：
+- 新常量 `ROLL_THROTTLE_RIGHT_MAX_STEP = 3.0f`（deg/tick 上限，即 ≤60°/s）；回正增益用现有 `TILT_RATE = 4.0/s`。
+- 新 helper `isSideRollFace(int face) { return face >= 2 && face <= 5; }`（按 ROLL_FACES：2前/3右/4后/5左）。
+- 在 `updateVisualTilt` 里，原本的 fit → landing → 摩擦翻滚 `stepP/stepR` → 悬空下压都算完后、写回 `visualPitch/Roll` 之前：
+  当且仅当 `rollMode == ROLL_OVER && hullAuthoritative() && isSideRollFace(rollFace) && !airborne && isEngineRunning() && throttleLevel > 0`
+  时，用
+  ```
+  wp = Mth.wrapDegrees(pitch0); wr = Mth.wrapDegrees(roll0);
+  stepP = clamp(-wp * TILT_RATE * DT, ±ROLL_THROTTLE_RIGHT_MAX_STEP);
+  stepR = clamp(-wr * TILT_RATE * DT, ±ROLL_THROTTLE_RIGHT_MAX_STEP);
+  ```
+  **接管（替换）** 本 tick 的 stepP/stepR（不是叠加）：避免被 fit/翻滚/悬挂项抵消，也不会加在翻滚速度上变成更快翻滚。
+- 随后仍走正常 `pinHullCorner()` + `restHullOnGround()`（绕接触棱贴地），不是瞬间切模式/瞬移/位置冲量；不改 speed。
+  姿态越过重心平衡角后底面重新成为探测面，现有 `updateRollMode`（底面且 `speed < ROLL_TUMBLE_MIN_SPEED` 连续3 tick）切回 `ROLL_NORMAL` → 恢复正常驾驶。
+- **闸门**：远程镜像不执行（只 `hullAuthoritative()`：服务端/本地驾驶预测）；空中不执行；手刹/熄火时 rolledPedal=0 不执行；**顶面1（倒扣）不执行**（仍需右键 winch）；无油门不会自动站起（2026-12-23 的移除仍有效）。
+- `throttleLevel` 来自 rolled 分支的 `rolledPedal = acceleratorPedal(driver,false,rolledHandbrake)`：W 加油门即1；S/手刹=0。侧翻期间轮/履带驱动仍被切断、引擎仍空转，这只是姿态回正力矩。
+- 更新注释：`ROLL_*` 常量块、updateVisualTilt 旧“无自动回正/已删”注释、`isRolledOver` 附近加 helper。
+
+**量级（纯数学按上式，TEMP 脚本 `roll-throttle-gain-math.py`；非游戏实测）**：从 ±90° 侧面起，3°/tick 上限、4/s 比例衰减：
+- 约 **0.35s** 从 90° 降到 m12 的底面检测窗口约69.6°（之后由普通底面 fit 接手）；
+- 约 **1.3s** 降到 <15°（趋于0）。
+- 起步若还带速度，还要等侧翻刮地摩擦（6 m/s²）把 speed 降到 <1 m/s + 3 tick 探测滞回；从静止侧翻约半秒切回 NORMAL。倒扣 180° 测试 `sideTrigger=false`（不推）。
+- 代码 build 通过；`FrictionProbe.py` 回归 **ALL CHECKS OK**（翻滚逻辑不在探针内，探针只确认本轮没碰坏地面摩擦）。
+
+**文档**：`docs/new-physics.md` §3.3 由“已移除、无自动恢复”改为“2026-12-23 无条件力移除；2026-12-27 起仅司机油门+四个侧面恢复”，写明触发条件/公式/替换语义/不触发面/量级；§3.4停留门与 §3.5 旧说明补“回正（右键或侧面油门）”；`docs/m12-animation.md` 翻车段同步；`docs/GUIDE.md` 驾驶条目加一句。
+
+**构建**：2026-12-27 10:55:07 `./gradlew build -x test --console=plain -q` 退出 0；`build/libs/haloomnimotive-26.1.1.jar` = **8,845,915 字节**。**未进游戏**：请试驾确认侧翻后按住 W 约1秒能自动回正、松油门/手刹立即停推、四轮朝天不触发、右键回正/翻坡滚动不回归；如回正快慢不合适调 `ROLL_THROTTLE_RIGHT_MAX_STEP`（3°/tick）。
+
+
+#### 2026-12-27（七）低速动力极差 / 低挡急升：多挡箱 `shift time` 10→4 tick
+
+**用户反馈**：载具低速状态动力极差，感觉齿比有问题；低速挡切换很快，然后困在后面几挡慢慢爬升。要求找出问题解决。
+
+**排查（只读）**：
+- 最新试驾日志（16:09–16:11）m12：`mass=3470kg grip=0.8g V8 8AT final=6.41 shiftUp=4925 R=0.35 boost=0.52`，**变速箱已从之前的 6AT 换成 trans_8sp**；m274 仍是 trans_4sp（L4, 520–600kg,grip0.8/1.5）。所以不再用 6sp 的换挡点看 m12。
+- trans_8sp 齿比 3.8/3.03/2.42/1.93/1.54/1.23/.98/.78 final6.41 正常：1→2/2→3/3→4/4→5 约 **26.7 / 33.4 / 41.9 / 52.5 km/h**（shiftUp~4925=功率峰=红线附近）。比率本身无越界，非“齿比算错”；但低挡间隔只有 6.7–10.6km/h，**每个挡都要在升挡时全断扭 0.5s**。
+- `Powertrain.SHIFT_TORQUE_SCALE=0.0`（全断扭） + 各 trans JSON `shift time=10 tick`（用户此前从4调到10）；`updateGear` 升挡后速度不变（平路 pedal=1 时 drag=0），下一挡不会马上掉回；所以问题不是“提前升挡/卡挡”，而是 **密齿比低挡连续升挡 × 0.5s 断扭=低挡段一半时间没有推力**。0–60km/h 需 1→2、2→3、3→4、4→5 四次升挡=2s 纯断扭。
+- m274 4AT 1→2约30km/h、2→3约46、3→4约71，只3次升挡，不应与 m12 8AT 同样严重。
+- 离线回放（20Hz，真实 V8/8AT 齿比+扭矩曲线、shiftUp4925、shiftTimer 全断扭、新椭圆直行 μlon=.65/bias .7；不含真实涡轮动态、非游戏实测）m12 3470kg 平路全油门 0–60 / 0–100：
+  - 无增压近似：shiftTime10 → **5.5s / 11.1s**；shiftTime4 → **4.3s / 9.3s**。
+  - 满增压 0.52 近似：10 → **4.95s / 8.95s**；4 → **3.75s / 7.15s**。
+  - 换挡打断从0–100共3.5s降到1.4s；齿比/换挡点不变。
+- 注意：前一轮 wheelSpin 横向触发改动（已按要求还原）发生在16:08:54，16:09–16:11的低动力试驾可能仍在该构建上；但 wheelSpin 只驱动空转显示/自由转/涡轮，不改变驱动力，且旧日志的8AT+全断扭已足以解释“低挡快切后无力”。两个问题分开处理。
+
+**用户确认方案**：所有多挡变速箱一起把 `shift time` 从 10 改成 4 tick（0.5s→0.2s），保留全断扭与所有齿比；`trans_ele`(0)、`trans_heavy`(1) 已更短，不动。
+
+**改动数据**（仅一个字段/文件）：
+- `trans_4sp.json`、`trans_6sp.json`、`trans_8sp.json`、`trans_12sp.json`：`gearbox.shift time` **10 → 4**。
+- 未改：齿比、final drive、reverse、质量、`SHIFT_TORQUE_SCALE`（仍0全断扭）、换挡逻辑/冷却/降挡hold、任何 Java 代码。
+- `PackManager.ensureBundledPacksOnDisk()` 启动时会同步打包资源到 `run/config/haloomnimotive/packs/default_vehicle`，因此重启新 jar 后自动生效（无需手改 run/config）。
+
+**验证**：
+- 六个 transmission JSON 语法合法：4/6/8/12sp=4，trans_ele=0，trans_heavy=1；jar 内对应资源同样为4/4/4/4/0/1。
+- `./gradlew build -x test --console=plain -q` 退出 0；`build/libs/haloomnimotive-26.1.1.jar` = **8,845,916 字节**，2026-12-27 16:21:10。
+- **未进游戏实测**：请重启游戏（让 jar/配置同步）后试驾 m12 8AT 低速全油门：低挡换挡应明显更衔接、0–60/0–100 变快；m274 4AT/6AT/12AT 的换挡动作也会变短。若仍觉得低速很肉，下一步应查的是新椭圆纵向抓地 `.65g` 与 m12 8AT 低挡牵引/增压，而不是齿比表。
+
+**文档**：`docs/powertrain.md` 示例与出货变速表的 `shift time` 现行值改4；旧 `shift time=10` 的加速实测表标明“旧数据/未重测”；本条 devlog。
+
+
+#### 2026-12-27（八）翻车后抖动复发：1–2 角/棱支撑绕开三点支撑 → 低速低接触锁存
+
+**用户反馈**："之前关于翻车后抖动的问题又出现了"，要求先分析不慌改；分析后在"落实"中实现。
+
+**只读分析（本轮前）**：
+- 最新日志 16:23:32–39、16:24:30–33：翻倒车 `mode=1 speed=0.00 hullGrounded=true rollSlopeValid=false`，Render/Server 20 tick 采样长期差约3.9°（roll −128.2↔−124.3 / pitch−131.4 roll55.7↔51.8）；引擎 running 但怠速（pitch/roll 多秒未动 → 不是油门回正）。按 m12 的真实 roll 几何复算，这些姿态都是 **face5**；server `face2` 是镜像期间旧值（`acceptDriverHullState` 不写 `rollFace`，`hullMirrorTicks>0` 分支直接 return，不跑 `updateRollMode(face)`）。
+- **根因不是 12-23 的 threePointHold 失效，而是这次姿态只有 1–2 个接触角**：threePointHold 判据 `touching>=3` 不触发。4 个 active 角里 2–3 个悬空被 `want` 拉向地面，`restHullOnGround/pinHullCorner` 又顶回 → 每个 tick 在两个支撑解之间换（RockProbe 中 y 跳约0.485格、pitch/roll 3.7–4.4°），即20Hz抖。
+- TEMP RockProbe 副本从日志姿态 `(48.6,−128.2)` 出发复现（未改项目）：H 半平面台阶 140 tick 内 **278 次方向翻转**、pitch跨度4.414°；J 小块顶 278 次、pitch3.844°/roll3.735°；原有 10 场景全 settle。仅把 hold 改≥1 虽可停住，但会在任意单角接触时冻结、阻止正常倾倒/滚坡，不采用。
+
+**实现（`VehicleWheelEntity`，本轮）**：
+1. 常量 `ROLL_LOW_CONTACT_LIMIT=2`、`ROLL_LOW_CONTACT_RELEASE_TICKS=3`、`ROLL_REST_REVERSE_STEP=0.25f`；字段 `lowContactLatchMask/Face/ReleaseTicks`、`restPrevStepP/R`。
+2. `updateVisualTilt`：在 `touching` 计数时同时收集 `contactMask`（4角位掩码）。fit + hang push 后、写回姿态前：仅 `ROLL_OVER && !airborne && speed<ROLL_TUMBLE_MIN_SPEED && touching<=2 && !throttleRight` 时，若本 tick 的 `stepP/R` 与上 tick 的 `restPrevStepP/R` 都 >0.25° 且反号 → 锁存当前 `face + contactMask`、当 tick step=0；锁存期间 face/mask 相同就保持 step=0，只有**连续3 tick** face/mask 不同（真正换支撑）才释放。条件不满足或 throttleRight 时清 latch/prev，每 tick 重算。
+3. `throttleRight` 提成局部布尔（条件不变），与 latch 互斥；其余油门回正、三点支撑、摩擦翻滚、下坡重力、右键 winch、力/速度/摩擦全部未改。低接触 latch 只影响停驻姿态，单调翻倒（step 同号）不受影响。
+4. `startRighting()` 清 latch/prev。`acceptDriverHullState` 收到客户端 pitch/roll 后按 `rollCornersLocal + bodyToWorld + rollDetectionFace` 重算 `rollFace`（无 wire 格式变化），修 server 镜像时 face 停在旧值的问题。
+
+**验证**：
+- `tools/RockProbe.java`：默认 `FIX=true` = 当前代码（threePointHold + low-contact latch），`nofix` 可对照；新增 H（半平面台阶）/J（小块顶）场景，起始即日志姿态48.6/−128.2。默认 **13/13 `=> settles`，0 `=> OSCILLATES`**；H after240 pitch−21.58/roll−176.73，J pitch−8.81/roll−188.97（face1）；`nofix` H/J 各278次方向翻转、pitch跨度4.414/3.844。原 11 场景均不变 settle。
+- `FrictionProbe.py` **ALL CHECKS OK**（本轮未碰摩擦/动力）。
+- `gradlew build -x test --console=plain -q` 退出0；`build/libs/haloomnimotive-26.1.1.jar` = **8,846,664 字节**，2026-12-27 16:35:11。
+- **未进游戏实测**：请重启新 jar 试：①翻到块边/单角支撑后停住应不再20Hz抖（可能先慢速倒到稳定面再停）；②原三点支撑、翻坡滚动、右键扶正、侧面油门回正仍正常；③server/client `[hull]` 的 face/pitch/roll 应一致。
+- 文档：`new-physics.md` §3.4.4a 指引 + 新 **§3.4.4b**（日志证据、算法、RockProbe对照、rollFace修正）。
+
+
+#### 2026-12-27（九）姿态惯性系统：pitch/roll 改为角弹簧+角速度，删除空中按角度自转/落地 blend
+
+**用户需求**："给载具翻滚姿态写一个惯性系统，抛弃之前空中根据角度旋转得系统，载具地形适配与转向 g 力带来的倾斜都写入惯性，有问题问我"。问过并确认：①**全部姿态**含翻车/扶正统一；②**临界阻尼角弹簧**；③**按质量+roll几何算角惯量，统一 ωn/ζ 目标，G 倾角仍用现有 angle per g/spring force rate**。
+
+**实现（VehicleWheelEntity）**：
+- 常量 `ATTITUDE_SPRING_OMEGA=8.0 rad/s`、`ATTITUDE_DAMPING_RATIO=1.0`、`ATTITUDE_MAX_RATE=360°/s`、`ROLL_TUMBLE_RATE_GRIP=20/s`；字段 `attitudeInertiaPitch/Roll`。
+- `updateAttitudeInertia()`（`applyResolvedAttributes` 末尾）用 rollCornersLocal 的 x/z 范围+roll.height+mass 算盒体 I_pitch=m/12(h²+l²)、I_roll=m/12(w²+h²)。
+- `integrateAttitudeSpring(targetP,targetR,extraAlphaP,extraAlphaR)`：K=Iωn²、C=2ζIωn，α=(KΔθ−Cω)/I+extraAlpha（deg/s²）；半隐式更新 omega（+alpha·DT，钳360）→ angle（+omega·DT）。20Hz ζ1 无超调；90°阶跃2%约0.8s（旧 TILT_RATE≈0.75s）。
+- `updateVisualTilt`：删 `justLanded`/landing/bounce/applyTakeoffSpin 及原 step 应用；`stepP/R` 仅保留为旧 TILT_RATE “wanted step”供低接触 latch 反向检测（`TILT_RATE` 不再驱动实际角度）。
+  - NORMAL：fit + G(latG/longG tiltDegPerG) 为 target → 弹簧。
+  - AIR：无弹簧，仅 angle+=omega·DT，保留离地角速度（不再由离地角度产生翻转）；落地同一 omega 进弹簧。
+  - ROLL_OVER：fit target（含三点/低接触 hold）；速度≥1 时 tumble 不再直写 angle，而是接触摩擦把 ω 以 20/s 伺服到滚动约束 (−along·rate, side·rate)；悬空侧 3.5°旧 step → 额外角加速度 dir·3.5/DT²。
+  - 低接触 latch：仍按 step 反向检测；latch 时 ω=0 并保持角度（RockProbe 13/13 仍 settle）。
+  - 油门回正：条件不变，但 target=0 经同一弹簧积分（旧 3°/tick step / `ROLL_THROTTLE_RIGHT_MAX_STEP` 删除）。
+  - 右键 winch：`startRighting` 清 rates/latch，`stepRighting` 用同一临界弹簧目标0，30 tick 后残余归0→NORMAL；删 `rollRightPitch0/Roll0`/smoothstep。
+  - 删 `TAKEOFF_SPIN_GAIN/MAX/MIN`、`applyTakeoffSpin`、`detectionFaceTilt`（hullCornersAt 保留给 hullFlipped）、`LANDING_TICKS/landing*`、`BOUNCE_*/bounce*`、`startLandingBounce/stepLandingBounce`、getPitch/getRoll 的 bounce 加项、normaliseAttitude 的 landingFrom 折叠。
+  - 保留：fit/三点/latch/pin/rest、rollDetectionFace/updateRollMode、下坡重力、normalise、OBB/相机（读 getPitch/getRoll 插值）。
+- 网络：`VehicleHullStatePayload` 增 pitchRate/rollRate；syncHullToServer 发送；acceptDriverHullState 校验有限值/钳制/写入（不再归零）并重算 rollFace；syncRollState 进 RIGHTING 时清 rates+latch，handover 有角惯性。
+
+**RockProbe**：同步惯性积分（FIX=true 新、nofix 旧直接 step 对照；加 pitchRate/rollRate）。默认 **13/13 settles、0 OSCILLATES**；H 240 tick 后 pitch−23.12/roll−176.01、J pitch−9.38/roll−189.58（face1）。nofix H/J 仍各278次翻转/140 tick、pitch跨4.414/3.844——惯性接入没有带回停驻20Hz抖。F/F2（2格悬崖掉落）在新惯性下会保持角速度多转后落稳，探针仅作停驻回归，不代表完整碰撞/多人模型。
+**其他验证**：FrictionProbe.py ALL CHECKS OK；`gradlew build -x test --console=plain -q` 退出0；`build/libs/haloomnimotive-26.1.1.jar` **8,846,326 字节**（2026-12-27 16:48:06）。**未进游戏实测**：请重启试驾——①过坡/过坎车壳有惯性滞后，不再瞬间贴；②飞坡后按离地时的角速度转，不再按倾斜角度硬加翻转；③落地有自然回弹/衰减；④转弯给油 G 倾斜有延迟；⑤翻车后滚坡/停驻/右键扶正/侧面油门回正仍工作。可调常量在 VehicleWheelEntity 顶部：`ATTITUDE_SPRING_OMEGA`、`ATTITUDE_DAMPING_RATIO`、`ATTITUDE_MAX_RATE`、`ROLL_TUMBLE_RATE_GRIP`。
+**文档**：new-physics §3.3 加旧油门公式被 §3.6 取代的注记，§3.4.4b 更新惯性后 H/J 终值，新增 §3.6 姿态惯性；m12-animation §4 顶部加历史提示；devlog 本条。
+
+
+#### 2026-12-27（十）翻车后其他面着地按 μ=0.2 溜车
+
+**用户需求**："翻车之后其他面着地也应该溜车，按μ=0.2算"。
+
+**改动**（`VehicleWheelEntity.runPhysicsAndMove` 的 ROLLED 分支）：
+- 新增 `ROLL_OTHER_FACE_MU=0.2`。`rollFace != FACE_BOTTOM`（侧面/车顶/前/后等着地）时，滑动摩擦 `friction = μ·g·cos(rollSlopeDeg)`（无坡度信息时cos=1）；`speed=max(0,speed-friction*DT)`。
+- 删除旧 `ROLL_ROLL_FRICTION=0.5` 和“`rollSlopeDeg>=ROLL_SLOPE_STOP_DEG(6°)` 用0.5、否则用6.0”分支。平地非轮面由6.0 → **1.962 m/s²**（μ.2g），残留速度滑得更远。
+- `rollFace==FACE_BOTTOM`（轮子/底面朝下、等待回正判定的短暂状态）仍用 `ROLL_SLIDE_FRICTION=6.0` 快速停稳；否则翻正前会久滑。
+- 不变：`updateRollGravity`（slope≥6°时 `g·sinθ·ROLL_ROLL_ACCEL_FACTOR(.6)` 下坡加速度、朝下坡转向、wallSliding 抑制、θ<6°且speed<0.25归零）、翻滚角速度约束、惯性姿态系统、其他物理。
+- `tools/RollSlopeProbe.java` 同步 μ=.2·cosθ；表见 new-physics §3.4.3。
+
+**验证（RollSlopeProbe, 20Hz, 40格坡, 20s）**：
+- **平地已有8m/s**：旧6 m/s²约滑5.3格；新μ.2 **16.1格** 才停（4.0s）。
+- 5°初速8：16.2格停；10°初速8：35.5格停；20°初速8：4.8s到底末速8.81；30°：3.8s末速12.79。
+- 静止起步：0~5°停住；6/8/10/15° 20s只蠕动0.6/0.8/1.0/1.5格（旧模型离散顺序的小残蠕）；20° 20s到35.8格末速3.48；30°7.9s到底末速9.97；45°5.3s到底末速14.91。约 **>18.4°**（atan(μ/.6)）才是静止明显下滑的阈值。
+- 构建：`gradlew build -x test --console=plain -q` 退出0；`build/libs/haloomnimotive-26.1.1.jar` **8,846,372 字节**，2026-12-27 16:51:59（FrictionProbe无关此分支，本轮未碰轮式摩擦）。
+- **未进游戏实测**：请重启后试：翻滚带初速在平地明显溜得更远；侧面/顶面在坡上按μ.2滑/滚；轮子落地后仍较快停稳并恢复控制。
+**文档**：new-physics §3.4.3 重写现行公式/新表（旧6/0.5表替换并标历史）；RollSlopeProbe。
+
+
+#### 2026-12-27（十一）姿态地形适配调慢：ωn 8→6、角速度帽360→120、去掉悬空额外角加速度
+
+**用户反馈**："载具地形适配速度太快了，或者是说探测点没探测到方块时下落的速度太快了。"
+
+**原因**（上一轮惯性系统的两处过猛）：
+- 全局角速度帽 `ATTITUDE_MAX_RATE=360°/s`，而旧直接跟随的上限是 `ROLL_MAX_STEP=6°/tick=120°/s`；大目标/失支撑时可快3倍。
+- 把旧悬空侧 `+3.5°/tick` 直接换成 `extraAlpha=3.5/DT²=1400°/s²`，再叠加深坑 fit 目标（want=w.y−24）和360帽，探测点没探到方块时会瞬间被拽到高角速度。
+
+**改动**（VehicleWheelEntity 常量/积分；RockProbe 同步）：
+- `ATTITUDE_SPRING_OMEGA 8.0 → 6.0` rad/s（ζ仍1）。小角度响应略慢，90°阶跃在120帽下约**1.25s**到2%（旧8/360约0.8s；旧直接TILT_RATE≈0.75s）。
+- `ATTITUDE_MAX_RATE 360 → 120°/s`（普通与翻车同一帽，回到旧的6°/tick上限）。新增 `ROLL_RIGHTING_MAX_RATE=360°/s`，仅 `rollMode==ROLL_RIGHTING` 的右键 winch 使用（180°回正约1.15s，仍能在30 tick=1.5s窗口内完成）；其他状态不享受。
+- 悬空侧 `extraAlphaP/R` 置0：旧`stepP/R +=±3.5°`仅保留给低接触 latch 的反向检测；实际倾倒由 fit target + 120°/s 帽负责。不再有“没探到方块猛地下坠”的额外角加速度。
+- 其他不变：惯性积分/质量几何惯量、G lean target、空中只保角速度、翻滚速率伺服、油门/winch target0、低接触latch、μ=.2溜车等。
+
+**验证**：
+- `tools/RockProbe.java`：current **13/13 `=> settles`、0 OSCILLATES**；H 240tick终值 pitch−20.77/roll−179.42，J pitch−5.21/roll−187.04（face1）。nofix H/J仍278次翻转（对照未动）。变体扫过ωn 5/6/7/8、cap120/150/360、alpha0/1，全部仍13 settle。
+- 数值（20Hz）：wn6 cap120 from90→0 约1.25s（8/360→1.10s）；winch cap360 from180→0 约1.15s（<1.5s timer）；说明 slow了地形适配但 winch 不被拖坏。
+- `gradlew build -x test --console=plain -q` 退出0；`build/libs/haloomnimotive-26.1.1.jar` **8,846,381 字节**，2026-12-27 16:57:54。
+- **未进游戏实测**：请试过坡/过坎看车壳跟随是否变柔、探测点落空时是否还猛倒；若仍偏快/偏慢调 `ATTITUDE_SPRING_OMEGA` 和 `ATTITUDE_MAX_RATE`（两者相乘决定峰值角速度）；winch速度由 `ROLL_RIGHTING_MAX_RATE` 单独管。
+**文档**：new-physics §3.6 常量/响应/悬空说明/终值更新+调慢Note；§3.4.4b 括注同步；m12-animation 顶部提示同步ωn。
+
+
+#### 2026-12-27（十二）油门回正力随速度线性衰减：0速最大（×0.04，90°约0.6s），16km/h降到0
+
+**用户反馈**："我之前提到的按住油门翻回来的速度太快了，而且翻回来的力应该跟速度存在以下关系：速度0时最大，速度16时最小到0。"
+**确认口径**（问过）：16 是 **HUD 的 16 km/h**（内部 4.444 m/s）；0速最大力也要降，约 **0.6s** 从90°到进入底面检测窗口69.6°（此前ωn6/全弹簧约0.2s）。
+
+**改动**（VehicleWheelEntity）：
+- 新常量 `ROLL_THROTTLE_RIGHT_SPEED = 16.0/3.6 m/s`（=16km/h）、`ROLL_THROTTLE_RIGHT_STRENGTH = 0.04`。
+- `integrateAttitudeSpring` 增5参重载：弹簧/阻尼力矩整体乘 `springScale`（4参调用仍=1）。油门分支使用 `springScale = 0.04 * f`。
+- `f = clamp(1 - speed / (16/3.6), 0, 1)`（speed 是内部 m/s 的当前车速）。`f==0`（≥16km/h）时 `throttleRight=false`：不接管，正常 fit/tumble；0时最大。
+- 仅油门回正乘这个因子；地形适配/G倾斜/右键winch/翻车弹簧仍是正常力度（winch cap360不变）。低接触 latch 的 `!throttleRight` 判定也随 f 工作。
+- 旧0速恒力（ωn6 full spring，90→69.6 约0.2s）取消。
+
+**数值表**（20Hz 临界弹簧，纯侧面90°→69.6°角度窗口，未计地形/滚车速度）：
+| 车速（HUD） | 到69.6°时间 | 峰值角速度 |
+|---|---|---|
+| 0 km/h | **0.60s** | 62.5°/s |
+| 2 | 0.65s | 59.5°/s |
+| 4 | 0.70s | 55.4°/s |
+| 8 | 0.85s | 45.9°/s |
+| 12 | 1.15s | 32.2°/s |
+| ≥16 | 无油门回正力 | — |
+- `speed` 是内部 m/s（HUD km/h = ×3.6）；0速/16km/h端点按 f 线性插值。
+
+**验证/构建**：`gradlew compileJava` 通过；`gradlew build -x test --console=plain -q` 退出0；jar **8,846,590 字节**，2026-12-27 17:04:21。**未进游戏实测**：重启后试翻倒（侧面）按住W：静止时约0.6s开始翻回、低速随速度变慢、≥16km/h时踩油门不再回正（靠滚车/右键）；右键winch timing不变（cap360/1.5s）。
+**文档**：new-physics §3.6 常量、THROTTLE RIGHTING 分支与速度表；§3.3 顶部提示补充；devlog 本条。
+
+
+#### 2026-12-27（十三）纠正：只让“没探到方块”的探测点按 g=5 匀加速下落，地形适配上升恢复快
+
+**用户澄清**："我只是说改探测点下落的速度，现在地形适配上升的速度也被改了，并且探测点下落应该是匀加速运动，g取5。"
+
+**纠正上一轮误改**：
+- 恢复全局 `ATTITUDE_SPRING_OMEGA 6→8 rad/s`、`ATTITUDE_MAX_RATE 120→360°/s`；删除只为上一轮调慢加的 `ROLL_RIGHTING_MAX_RATE`（恢复单帽）。正常地形 fit/上升/G倾斜回到8/360的原速度（90°阶跃约0.8s）。
+- 由于ωn变回8，为保持上一轮用户确认的油门回正0.6s/@0km/h 速度表，`ROLL_THROTTLE_RIGHT_STRENGTH` 由0.04调为 **0.0225**（有效 ωn·√scale 不变：0.6s→0.6s，2/4/8/12km/h表同前）。
+- `ROLL_OTHER_FACE_MU=.2`、翻车惯性、三点/低接触latch、油门速度衰减16km/h端点等不动。
+
+**新增：探测点缺失 g=5 匀加速**（仅 `ground[active[k]] == NaN` 的 active 探测点，且不走 threePointHold/lowContact latch/throttleRight/tumble 优先级）：
+- `ROLL_PROBE_FALL_G=5.0 blocks/s²`。
+- `integrateProbeFall(...)`：取缺失点当前姿态的 fit 雅可比 `jp=dy/dpitch, jr=dy/droll`（blocks/deg，用同一 bodyToWorld/0.05°差分）的平均 `avgJp/avgJr`；方向 `u=normalize(targetPitch−pitch0,targetRoll−roll0)`（fit深坑方向；退化时用−avgJ 的梯度）。`coeff = −(avgJp*uP+avgJr*uR)`；`alphaDeg = 5.0 / coeff`（deg/s²）。`pitchRate += uP·alphaDeg·DT; rollRate += uR·…` → `visualPitch/Roll += rate·DT`。
+- **没有弹簧、没有阻尼、没有角速度帽**：缺失探测点的竖直加速度恒为 g=5（按jacobian换算，多个缺失点取平均），因此是真正的匀加速（角速度每 tick 线性增长）。重新有地面/方块后正常弹簧用同一个ω接管；threePointHold仍冻结悬挂角、latch仍可停驻。
+- 有地面但低（`want=g`）不属于“没探到方块”，仍走正常地形弹簧；旧 `dir·3.5/DT²=1400°/s²` 额外角加速度此前已删除，保持0。
+- 为何用雅可比：探测点竖直落距每轴由 pitch/roll 共同决定；直接把5°/s²当角加速度是错的。雅可比换算保证“点”的竖直加速度=5 blocks/s²（g取5），并适配不同 lever/姿态。
+
+**验证**：`tools/RockProbe.java` 恢复 ωn8/360、新增 same g5 missing 分支。默认 current **13/13 `=> settles`、0 OSCILLATES**；H 240tick 后 pitch−21.00/roll−179.44，J pitch−5.25/roll−187.13（face1）；nofix H/J 仍各278次翻转。`gradlew build -x test --console=plain -q` 退出0；jar **8,847,296 字节**，2026-12-27 17:12:55。**未进游戏实测**：请重启试——①正常过坡/过坎车壳上升跟随应恢复到上一轮前的快；②单轮/多轮悬空（脚下没方块）时应看到匀加速倾倒，不是瞬间被弹簧拽下去，也不是一卡一卡恒速；③翻车停驻/抖动/右键winch/油门速度衰减（0速0.6s，16km/h为0）仍正常。
+**文档**：new-physics §3.6 常量/响应/悬空/latch/验证及"2026-12-27修正"注记；§3.3顶部；m12-animation 顶部；devlog 本条。
+
+
+#### 2026-12-27（十四）探测点地形适配的“抬高”只在原版碰撞箱接地（onGround）时允许
+
+**用户需求**："仅在载具原版碰撞箱接触地面时探测点地形适配抬高，也就是说原版碰撞箱悬空时不做地形适配的抬高"。
+
+**定位/改动**（`VehicleWheelEntity.updateVisualTilt`）：
+- `updateVisualTilt` 在 tick 末 `updateObbState()` 里运行（可控端 `runPhysicsAndMove()` 的 `move()` 之后；服务端同理），所以 `this.onGround()` 是本 tick 原版碰撞箱接地结果。
+- want 计算处新增 `boolean allowProbeRaise = this.onGround()`。`wantK = g < base−TILT_SUPPORT_DROP ? g : Math.max(g, base)` 后：
+  - `onGround()==true`：不变（正常地形适配可抬高上台阶）。
+  - `onGround()==false`：`wantK = Math.min(wantK, w.y)`（w=当前 active 角点世界坐标）→ **探针目标不得高于角点当前高度**，只能下降/贴低。这样即便探针射线在1格 supported 范围内看到更高地面，也不会把车壳拉高；等原版箱接地后才恢复上抬。
+- 不影响：`anyMissingProbe`(NaN) 的 g=5 匀加速下落（NaN want 是 w.y−24，不经过该 clamp 上限问题）、三点支撑/低接触 latch、G 倾斜（fit 之后加到 targetPitch/Roll，不经过此 clamp）、`rollMode!=NORMAL` 的 `restHullOnGround` 位置摆放、油门回正速度衰减、翻车 μ=.2、惯性弹簧(ωn8/360)等。
+- `RockProbe` 不模拟原版碰撞箱（它只重放 probe fit），所以该 gate 只在 `VehicleWheelEntity` 生效，RockProbe 13/13 settle 仍作为其它回归。
+
+**验证**：`gradlew build -x test --console=plain -q` 退出0；jar **8,847,362 字节**，2026-12-27 17:30:39；`git diff --check` 通过；RockProbe current 13/13 settles、0 OSCILLATES（未受 gate 影响）。**未进游戏实测**：请重启试——①在空中（原版碰撞箱悬空、探针仍能看到下方/前方方块）车壳不应被地形适配往上顶；②轮子/碰撞箱落地后才正常上抬上台阶；③下落/g5/翻车/油门回正/winch 不回归。
+**文档**：new-physics §3.6 RAISE GATE；m12-animation 顶部；devlog 本条。
+
+
+#### 2026-12-27（十五）修悬崖极速前滚翻：g5 雅可比奇点加力臂下限（α≤150°/s²）+ 下落降为 g=3
+
+**用户反馈**："惯性怎么算的，现在载具冲下悬崖时有概率以极高的速度前滚翻旋转，找出问题，不慌改"（先只读分析）。分析后"1，并且将下落速度再改慢点"——选建议1（有下界的有效力臂），并再降下落速度。
+
+**根因（只读复算）**：
+- `integrateProbeFall` 的 g5 用当前垂直雅可比换算：`coeff= −(avgJp·uP+avgJr·uR)`，`alphaDeg=5/coeff`。m12 前对探针缺失、纯 pitch 时：pitch0 jp=.0404→124°/s²；−60 .0202→247；−70 .0138→361；−80 .007→711；−90→0（alpha→∞）；旧 guard 只挡 coeff≤1e-5，刚过门槛仍可达50万°/s²。
+- 此分支无弹簧/阻尼/角速度帽（g5 uniform要求），且 `pitch/roll` 的角速度会保留进 AIR/ROLL_OVER；日志17:35:23.455→24.455 (Server) pitch −28.7→131.5（1s均速160.2°/s）；之后 ~60°/s（tumble≤60）；tumble伺服20/s反推需约2000°/s初速，符合奇异爆量。`ATTITUDE_MAX_RATE=360`只管弹簧分支，管不到这里。
+- 触发条件：active探测点ground=NaN 且 !threePointHold、非latch/throttle/tumble；冲崖时NORMAL+onGround false部分探针NaN即可累计。
+
+**修复（本轮）**：
+- `ROLL_PROBE_FALL_G 5.0 → 3.0 blocks/s²`（下落再慢约40%）。
+- 新增 `ROLL_PROBE_FALL_MIN_LEVER=0.02 blocks/deg`；`coeffEff = Math.max(coeff, ROLL_PROBE_FALL_MIN_LEVER)`；`alphaDeg = ROLL_PROBE_FALL_G / coeffEff`。`coeff<=1e-5`方向无效仍 return。
+- 效果：正常m12前对缺失pitch0 α=3/.0404≈74°/s²（旧g5≈124）；coeff<.02时封顶 α=150°/s²（旧奇异可达数百~50万）；每tick最多+7.5°/s角速度。仍是无弹簧/阻尼/额外ω帽的匀加速（奇异区被力臂下限截断，竖直加速度略低于g=3）。
+- 未动：ωn8/360正常地形弹簧、油门速度衰减/strength.0225、μ=.2、g5→g3仍只在missing为NaN且非hold/latch/throttle/tumble时触发；Raise gate等不变。
+- RockProbe同步 g3/minlever；默认 current 仍 **13/13 settles、0 OSCILLATES**（H pitch−20.96/roll−179.42，J pitch−5.24/roll−187.12，轻微变化因g3）。nofix未动。
+- 构建：`gradlew build -x test --console=plain -q`退出0；jar **8,847,399 字节**，2026-12-27 17:45:00；`git diff --check`0。**未进游戏实测**：重启后冲崖应不再偶发极速前滚翻；下落明显变慢。若还想更慢调 `ROLL_PROBE_FALL_G`（现3）；若α上限仍偏快调小 `ROLL_PROBE_FALL_MIN_LEVER`会提高上限，调大则降低（150 = g/floor）。
+**文档**：new-physics §3.6 常量、g5段改为g3+floor、新增“极速前滚翻修复”注记；m12-animation top同步g3；devlog本条。
+
+
+#### 2026-12-27（十六）更正根因：不是 g-fall 堆叠，而是地形弹簧下降目标“向下吸”→ 改为探针只抬不吸
+
+**用户质疑**："g-fall为什么会异常堆叠？我不是模拟物体正常自由落体吗？短时间内速度不会叠那么快吧"；随后："意思就是说地形弹簧将探测点向下吸了对吧，探测点不应该主动向下吸，探测点仅保留向上抬"。问过口径并确认：**只取消低处地面的下拉，保留 NaN 缺失点的 g=3 匀加速下落**。
+
+**撤回上一轮结论**：g=3 + 力臂下限0.02 → α≤150°/s²，1s 从静止也只有150°/s、平均角度75°；短时间叠不出日志的250°/s。上一轮把 air=false 阶段当g-fall证据不足。实际最新日志17:48:10.437→11.436 Render：`air=false,onGround=false,hullGrounded=true,fall4.91,speed15.49,pitch17.6,roll35.4` → `air=true,fall7.36,speed14.93,pitch−191.7,roll173.8`（1s矢量变化~250°）；`onGround=false && air=false` 说明 supported=true，**前探针若命中低处地面（非NaN）走ωn8/360地形弹簧**：α=64·Δθ，一 tick= α·0.05：Δθ30°→+96°/s，60°→+192°/s，90°→+288°/s（1–2 tick撞360帽）。离地后AIR仅保ω；且AIR分支不调updateRollMode→仍mode0/face0，无ROLL_OVER的60°/s tumble阻尼；pitch被缠到−295仍mode0。
+
+**改动（VehicleWheelEntity.updateVisualTilt 的 want 计算）**：
+- 非NaN探针：`wantK = g<base−TILT_SUPPORT_DROP ? g : max(g,base)` 后新增 **`wantK = Math.max(wantK, w.y)`** —— 目标不低于当前角点，**低处地面/低洼不再向下拉**。
+- 原 `if(!allowProbeRaise) wantK=Math.min(wantK,w.y)` 保留 → onGround false时非NaN目标恰好=当前高度（零残差，不可抬也不下拉）；onGround true且地面高于角点时仍向上抬（上坡/台阶）。
+- NaN（ground=NaN）分支不变：want=w.y−24、g3/力臂下限0.02→α≤150°/s² 仍走 integrateProbeFall（用户明确保留）。
+- 其他不动：G倾斜、三点支撑/latch、ωn8/360地形弹簧、油门速度衰减、μ=.2、raise gate、AIR仅保ω等。
+- tools/RockProbe.java 同步“非NaN want不低于当前角点”；current仍 **13/13 settle、0 OSCILLATE**；H/J 停在初始姿态（48.5/−128.58，face1）——没有向下吸就不再被拉翻。nofix未动。
+- 构建：`gradlew build -x test --console=plain -q` 退出0；jar **8,847,420 字节**，2026-12-28 07:52:48；git diff --check0。**未进游戏实测**：重启后试冲崖/前轮先悬空：低处地面不应再把车头往下吸；g3缺失仍缓慢匀加速下落；上坡/台阶仍能抬；翻车/停驻/winch/油门回正检查回归。
+**文档**：new-physics §3.6 推翻旧“g5堆叠”结论并新增 RAISE GATE+NO DOWNWARD PULL；m12-animation 顶部；devlog 本条。
+
+
+#### 2026-12-28（十七）删除旧 `maximum lateral g` 字段：grip/刹车参考迁到 max(μ_lat, μ_lon)
+
+**用户**：确认现在轮胎摩擦是横向大于纵向；"`maximum lateral g`字段是不是没用了，没用了的话把他删掉"。
+
+**审查**：横向>纵向确认（数据：drift .4/.32、offroad .8/.65、street1/.8、sport1.5/1.2、race2/1.6；代码 capLat=μ_lat×grip×N，capLon=μ_lon×grip×N，轮式椭圆）。`maximum lateral g` **还不是完全没用**：
+- `PartAppearance` / `ResolvedVehicle` / `VehicleWheelEntity` 字段传递；
+- `VehicleWheelEntity.gripLimit()` 仅用于 `brakeAccel()` 的刹车需求缩放（`BRAKE_REF*(gripLimit/REF_GRIP)*massScaled*brakingEfficiency`，最终仍被 capLon/椭圆钳）；
+- `PackManager` 解析/缺省：lateral friction 缺失回退 maximum lateral g；lateral 默认1.0逻辑；
+- `vehicle_wheel resolved: grip={}g` debug 日志。
+- 6 出货数据中：轮式 maximum lateral g == lateral friction；track_std maxLatG1.0，但 lat.6/lon1.0（≠lat），所以不能简单用 lat 替代，否则履带刹车参考变弱。
+
+**迁移与删除**：
+- `VehicleWheelEntity.gripLimit()`：`maxLateralG * gripMultiplier` → **`Math.max(lateralFriction, longitudinalFriction) * gripMultiplier`**；出货数据下：轮式=lat(.4/.8/1/1.5/2)、track_std=max(.6,1.0)=1.0 — 与原 maximum lateral g 完全一致 → 刹车需求/受损缩放/诊断值不变。
+- debug `grip=` 同用 `Math.max(lateralFriction, longitudinalFriction)`。
+- `PackManager`：删 `maximum lateral g` 解析与 `maxLateralG` resolve 变量/聚合/PackManager→PartAppearance→ResolvedVehicle 构造实参；默认改为 `lateralFriction<=0 → 1.0`（旧的“从 maximum lateral g 回退”取消）；`longitudinalFriction<=0 → lateral*(tracked?1.6:0.8)` 不变。
+- `PartAppearance`/`ResolvedVehicle` 删除 record 字段（构造参数顺序同步）；`VehicleWheelEntity` 删除 `maxLateralG` 字段与赋值。
+- 删除 6 个源 JSON（wheel_drift/offroad/race/sport/street + track_std）及 run/config 的 6 份运行同步副本里的 `"maximum lateral g"`；JSON 均校验有效。旧包若还写该字段会被忽略；若旧包只写了 maximum lateral g、没写 lateral friction，现在 lateral 默认1.0（不再继承旧值）——这是删除该字段的兼容性变化。
+- 文档：new-physics §1字段表/§14.1/§14字段解析/缺省全部改为已删除+新默认+grip公式；attachmentsdatasample 示例移除；GUIDE/design/powertrain 作者文档同步；历史 grade.md/devlog 保留旧口径注明历史。工具注释更新 SlipProbe/ShiftClimbProbe。
+
+**验证**：compileJava/build 退出0；jar **8,847,137 字节**，2026-12-28 07:57:38；6 JSON valid；src/main 无 `maxLateralG` 代码引用（仅注释提到旧字段）；git diff --check通过。**未进游戏实测**：请重启——确认换胎抓地/刹车/履带原地转/损坏后 grip 缩放与改动前一致（数值应完全一样，因为参考值相同），只是 JSON 不再需要写 maximum lateral g。
+
+
+#### 2026-12-28（十八）恢复“短边比长边更容易翻滚”：在 tumble 目标角速度上乘短/长边强度
+
+**用户**："之前实现过一个内容但是后来移除了，看看能不能重新实现：载具翻车时短边应该比长边更容易翻滚"。
+
+**找回旧实现**：devlog 2026-11-14 9478–9544：旧 `tumbleStrength = clamp(cgHeight × ROLL_TUMBLE_GRIP(4) / halfExtent − 1, 0, 1)` 分别乘 pitch(halfZ)/roll(halfX) 的翻滚步长；后来改成吃满型曲线，最后“按要求删掉按边长度/重心高度衰减”，只剩 `ω=min(60,.5v/r)`。
+**为什么不能原样恢复**：旧示例的 m12 cgHeight=1.0、m274=.5；但当前数据 `roll.mass center y`：m12 .2、m274 .1、m808 1.0（m12 halfX1.345/halfZ2.315）。按旧式：m12 `0.2*4/1.345−1<0`、`0.8/2.315−1<0` → 两轴0；m274 也两轴0；只有m808侧向.33、纵向0。直接恢复会让 m12/m274 永远无法翻滚，违背“可以重新实现”的目标。
+
+**本次恢复（边长比例部分，适配当前低重心/惯量模型）**：
+- 在 `updateVisualTilt` 的 `tumbleNow` 分支：`halfX/halfZ` 已由当前4个 roll locators 取最大半宽/半长；`shortHalf=min(halfX,halfZ)`。
+  - `strengthPitch = min(1, shortHalf/halfZ)`（沿行进→pitch→跨长边 halfZ）
+  - `strengthRoll  = min(1, shortHalf/halfX)`（侧向→roll→跨短边 halfX）
+  - `tumbleRateP = -along * rate * strengthPitch; tumbleRateR = side * rate * strengthRoll`。
+- `rate` 仍然先 `min(ROLL_TUMBLE_MAX_RATE=60, deg(speed/radius)*ROLL_TUMBLE_GAIN=.5)`，再乘强度；随后 20/s 角速度伺服、当前惯性积分不动（不再回到旧直接 step 写角度）。**短轴=1，长轴<1**。
+- 数值：m12 halfX1.345,halfZ2.315 → roll(short)=1.0→60°/s、pitch(long)=.581→34.9°/s；m274 halfX.935,halfZ1.279 → pitch=.731→43.9°/s；m808 halfX3,halfZ4 → pitch=.75→45°/s（短向都60）。等边两者1。
+- **未恢复CG高度衰减**：因为当前低重心数据会把它归零；只恢复用户这次要的“短边更容易”。若以后想按重心高度再衰减，需要先改 mass center 数据或定一个新的 cg 基准，不要直接套旧公式。
+- 其他不变：`speed<1` 的 fit/latch/三点支撑；油门回正/winch；惯性 ωn8/ζ1；`radius` 仍随实际尺寸变化（因此尺寸既影响 radius 又影响 aspect strength）。
+
+**验证**：`gradlew build -x test --console=plain -q` 退出0；jar **8,847,245 字节**，2026-12-28 08:00:53；`RockProbe` current 13/13 settle、0 limit cycle；`RollSlopeProbe` exit0（m12侧滚是短边 strength=1，数值不受影响）；未进游戏实测：请试侧翻/前翻：相同速度下侧翻（短边）应比前/后翻（长边）滚得更快，m12 长边约58%的目标角速度；如果长边衰减太强/太弱只调 `shortHalf/halfZ` 比例（或另定系数），不要改回零 strength。
+
+**文档**：new-physics §3.6 ROLL_OVER公式更新；m12-animation§4.2正文+参数表更新（删除“不做几何衰减”旧说明）；devlog本条。
+
+
+#### 2026-12-28（十九）缺失探测点下落 g 3.0 → 0.7 blocks/s²（只调 ROLL_PROBE_FALL_G，不动 Minecraft 重力）
+
+**用户**："g改为0.7，你应该知道是哪个g的吧"——指 `integrateProbeFall` 的缺失探测点匀加速 **ROLL_PROBE_FALL_G**（此前 g5→g3 的那个），不是 Minecraft/物理重力，也不是已删除的 maximum lateral g。
+- `VehicleWheelEntity.ROLL_PROBE_FALL_G = 3.0 → 0.7 blocks/s²`；`ROLL_PROBE_FALL_MIN_LEVER=0.02 blocks/deg` 不变。
+- α = g / max(coeff,0.02)：**最大 0.7/0.02 = 35°/s²**（原150），m12 front-pair pitch0 正常值≈17.3°/s²（原≈74），每 tick 最多 +1.75°/s。仍无弹簧/阻尼/速度帽，远离奇异区按点竖直 g=0.7 匀加速；NaN 缺失才触发，非NaN只抬不吸/onGround raise gate/三点/latch/throttle/tumble 优先级不变；地形上升弹簧 ωn8/360 不动。
+- RockProbe `ROLL_PROBE_FALL_G=0.7`；current **13/13 settle、0 limit cycle**；H/J 终值 pitch48.58/roll−128.30（g0.7 下落更少，停在初始附近）。nofix未动。
+- 构建：`gradlew build -x test --console=plain -q` 退出0；jar **8,847,245 字节**，2026-12-28 08:03:42（大小与上一版相同，字节时间更新）；`git diff --check`0。**未进游戏实测**：重启后冲崖/前轮先悬空时 NaN 探针下落应比 g3 慢约4.3倍（0.7/3），不会再被任何向下弹簧吸。
+- 文档：new-physics §3.6 常量/g公式/ROLL_OVER/NaN 段全部g0.7+α≤35；m12-animation 顶部同步；历史条目保留旧值。
+
+
+#### 2026-12-28（二十）g0.7 下“探测点不往下掉”的修复：低处地面也进入 g 匀加速下落（不再只有 NaN）
+
+**用户**："有bug啊，现在探测点不往下掉了"；给出选项后确认：**“低处地面也做g匀加速下落”**（g仍0.7；重力下落不是地形弹簧向下吸）。
+
+**诊断**：g0.7 本身仍在执行，但很小：m12 front-pair pitch0 α=0.7/.0404≈17.3°/s²，支撑0.5s只转约2°。更重要的是上一轮按用户选的“探针只抬不吸”把低地面 want 改成了当前角点，因此只要探针仍看到低地面（非NaN），就走原弹簧且 target=当前→不再向下；只有完全没探到方块（NaN）才进 g-fall。最新日志显示 g0.7 试驾支持阶段 pitch只变0~1°（无翻滚），g3旧场有mode1。Fix=把“悬空”扩大为**任何 active 探针 gap=worldCorner.y−ground > ROLL_CONTACT_GAP=0.06 或 NaN**，都受 g=0.7 重力匀加速；低地面仍不设向下 want（want=max(...,w.y) 保持）——不是弹簧吸，是自由落体。
+
+**代码**（VehicleWheelEntity.updateVisualTilt）：
+- 删除旧 anyMissingProbe；`touching/contactMask` 循环同时算 `anyFallingProbe`：非NaN且 gap≤CONTACT_GAP 才 touching，否则（NaN 或 gap>0.06）anyFallingProbe=true。
+- 动态优先级不变：restLatched → throttleRight → tumbleNow → **anyFallingProbe && !threePointHold → integrateProbeFall** → 否则地形弹簧。即≥3接触的三点支撑仍冻结第4点；latch/rollRight/tumble仍优先（tumbleNow speed≥1仍走短边强度tumble）。
+- `integrateProbeFall(pitch0,roll0,yaw,local,active,ground)`：收集所有悬空点（NaN 或 h−g>0.06）的雅可比平均 avgJp/avgJr；方向改统一 `uP/uR=−avgJp/avgJr / hypot`（不再用 target−current，避免G倾斜/只抬不吸后 target=current 导致方向错）；`len=hypot(avgJp,avgJr)`；`coeffEff=max(len,0.02)`；`alphaDeg=0.7/coeffEff`（≤35°/s²）；ω+=u·α·dt，angle+=ωdt；无弹簧/阻尼/速度帽。非NaN want仍只抬不吸，raise gate(onGround)不动。
+- RockProbe同步：`anyFalling = NaN || gap>CONTACT_GAP`，gfall过滤同一条件，方向统一梯度。
+
+**验证**：compile/build 退出0；jar **8,847,114 字节**，2026-12-28 08:08:55；RockProbe current **13/13 settle、0 OSCILLATE**；H/J 在 g0.7+低地面gfall下从原停驻解继续缓慢落到 `mode1 face2 y64.321 pitch−90.48 roll−227.09` / `y65.327 pitch−89.79 roll−249.22`（12s内，非限环）；说明低地面探针确实会慢慢掉了——但停驻姿态可能与之前不同。**未进游戏实测**：重启后看到低地面/悬崖时，探针应持续缓慢往下加速（g0.7 很慢）；三点支撑≥3仍不会把单个悬空角吸下；tumble/latch/油门/winch照旧。若这导致静止低接触姿态缓慢蠕变，这是 low-ground gfall 的预期副作用，可再定是否要加“低速/停驻时不触发”。
+**文档**：new-physics §3.6 常量/NaN段/ROLL_OVER/只抬不吸段改为 NaN 或 gap>0.06 + 梯度方向 + g0.7；m12-animation顶部；devlog本条。
+
+
+#### 2026-12-28（二十一）g 0.7→10；修复地形抬高/适配被 g-fall 拖慢：anyRaiseTarget 时仍走 ωn8/360 弹簧
+
+**用户**："g取10，并且现在的地形适配怎么变得这么慢？我不是说了不用动地形抬高等适配的速度吗？"
+
+**根因**：上一轮（二十）为让低处地面也 g 下落，把 `anyFallingProbe = NaN || gap>ROLL_CONTACT_GAP(0.06)`，并在 dynamics 中 `else if (anyFallingProbe && !threePointHold) integrateProbeFall` **完全替代地形弹簧**。正常上坡/地形抬高时，总有某个非接触/低处探针 gap>0.06 → anyFallingProbe=true → 整个姿态由 g0.7 的匀加速接管（α~17°/s²、无弹簧阻尼），所以地形抬高/适配变得很慢。g0.7 太小又放大了这个现象。这不是地形参数被改，而是 g-fall 分支抢占了 spring。
+
+**修复（2026-12-28）**：
+- `ROLL_PROBE_FALL_G 0.7 → 10.0`；力臂下限0.02不变 → **αmax=10/0.02=500°/s²**；m12 front-pair pitch0 α=10/.0404≈247.5°/s²（每tick≤+25°/s）。
+- 低地面 g-fall 阈值从 `gap>ROLL_CONTACT_GAP=0.06` 改为 **`gap>TILT_SUPPORT_DROP=0.45`**：普通行驶的几厘米悬隙不再触发 g-fall（touching/三点仍用0.06判定）。NaN 仍算 falling。
+- 新增 **`anyRaiseTarget`**：want 循环里 `allowProbeRaise(onGround) && wantK>w.y+1e-3` → true。dynamics 分支改为 `else if (anyFallingProbe && !threePointHold && !anyRaiseTarget) integrateProbeFall`；有抬高目标时落到 else `integrateAttitudeSpring(targetPitch,targetRoll)`（ωn8、ζ1、cap360），**地形抬高/上坡 adapt 速度保持原快**。无抬高目标、确有 NaN或gap>0.45 的悬空探针时仍 g10 匀加速（另 restLatched/throttle/tumble 优先）。
+- `integrateProbeFall` 的参与点过滤同步 `NaN || h−g>TILT_SUPPORT_DROP=0.45`；方向仍统一 −gradient；非NaN want仍只抬不吸；raise gate(onGround)不变。
+- RockProbe同步：G=10；anyFalling = NaN || gap>TILT_SUPPORT_DROP；anyRaise=(want>w.y+1e-3)；分支加 `!anyRaise`；gfall过滤gap>TILT_SUPPORT_DROP。**current 13/13 settle、0 OSCILLATE**；H `mode1 face2 y64.411 pitch−87.59 roll−235.01`，J `y64.386 pitch1.13 roll−274.43`；nofix未动。
+- 构建：`gradlew build -x test --console=plain -q` 退出0；jar **8,847,178 字节**，2026-12-28 08:13:17；diff check0。**未进游戏实测**：重启后地形抬高应恢复之前 ωn8 的响应；冲崖/低处地面探针按g10（比之前快14倍）匀加速；有抬高目标时不再被g-fall拖慢；三点/latch/tumble/油门照旧。
+
+**文档**：new-physics §3.6 常量/2026-12-27块/2026-12-28注记/ROLL_OVER/NaN段改g10+0.45+anyRaise；m12-animation顶部；devlog本条。
+
+
+#### 2026-12-28（二十二）电子设备载具的牵引力控制（TC）：检测到打滑时最多削15%驱动输出
+
+**用户需求**："装了电子设备的载具应该在检测到打滑时略微限制发动机输出来使载具重新获得抓地"。
+
+**实现**：
+- 门：`!this.electronicStability.isEmpty()`（装带 `electronic stability` 曲线的电子设备；出货4种都有；空=无电子设备→不触发）。
+- 新增字段 `tractionSlip`（`anyDrive && anyLongSlip`，在摩擦求解末尾 `this.wheelSpin=anyDrive&&anyLongSlip` 后赋值；履带原地 pivot 的强制 wheelSpin 之后才加，所以不算）与 `tractionControlCut`（0..0.15）。
+- 触发：`tractionControlSlip = !electronicStability.isEmpty() && (tractionSlip || drifting)`（上一 tick 摩擦解结果；轮式纵向椭圆饱和或横向甩尾/手刹滑移）；在 `updateFrictionPhysics` 末尾对 `tractionControlCut` 做指数平滑：target 0.15 或0，attack 12/s、release 4/s；`cut += (target-cut)*(1-exp(-rate*DT))`。20Hz：1tick≈6.8%、2≈10.5%、3≈12.5%、封顶15%；释放≈0.25s到37%。
+- 输出：`forwardDriveAccel()` 两条 return（legacy curve + powertrain driveAccelLaunching）和 `reverseDriveAccel()` 两条 return 都乘 `(1 − tractionControlCut)`（在换挡 cut、trackDriveEfficiency、driveThrustFactor、massScaled 之后）；**只削驱动**；不改摩擦 cap/载荷/刹车/手刹/换挡/引擎转速显示（wheelSpin仍让RPM free-rev）；off-throttle/undriven无效果；track pivot不计入 tractionSlip，不削原地转向。
+- 重置：`updateFrictionPhysics` 开始 `tractionSlip=false`（不贸然清 cut：forwardDriveAccel 本 tick 还要读上一 tick 的 cut）；末尾重算 tractionSlip、更新 cut；ROLL_OVER/AIR 分支清 tractionSlip+cut；remote副本不参与本地驱动。
+- 常量：`TRACTION_CONTROL_MAX_CUT=0.15`，`TRACTION_CONTROL_ATTACK_RATE=12.0/s`，`TRACTION_CONTROL_RELEASE_RATE=4.0/s`。
+
+**验证**：`gradlew build -x test --console=plain -q` 退出0；jar **8,847,452 字节**，2026-12-28 08:18:41；RockProbe 13/13 settle（TC不参与低接触测试）；diff check0。**未进游戏实测**：装任一电子设备，给大油起步/湿滑地打滑时，发动机仍显示空转（现有 wheelSpin 反馈保留）但轮上驱动力应少一点（最多15%），帮助恢复抓地；不装电子设备保持原样；刹车/手刹/换挡/履带原地转向不应被 TC 误削。若15%太轻/太重改 `TRACTION_CONTROL_MAX_CUT`。
+
+**文档**：new-physics §8 新增“牵引力控制（TC）”，顶部电子稳定字段行/ GUIDE 电子设备注释同步；devlog本条。
+
+
+#### 2026-12-28（二十三）地形适配上抬再加速：anyRaiseTarget 的 spring ×2.25 → 等效 ωn 12/ζ1/cap360
+
+**用户**："地形适配上抬的速度太慢了，再快一些"。
+
+**改法（只影响上抬）**：
+- 新增 `TERRAIN_RAISE_SPRING_SCALE=2.25`；动态分支 `else`（非rest/throttle/tumble/gfall，包含 anyRaiseTarget）改为 `springScale = anyRaiseTarget ? 2.25 : 1.0; integrateAttitudeSpring(targetPitch,targetRoll,extraA,extraR,springScale)`。
+- `integrateAttitudeSpring` 的 springScale 同时乘 K=Iωn² 和 C=2ζIωn；2.25 → **等效 ωn=8√2.25=12 rad/s**，ζ仍1（临界不超调），`ATTITUDE_MAX_RATE` 仍360°/s；普通非 raise/G 倾斜/翻车/油门回正/winch完全不变（仍是8或各自scale）。
+- 原 `Mth.clamp(springScale, 0.0, 1.0)` 会把2.25截成1→等于没加速；改为 `[0,4]`（throttle scale≤0.0225等其他调用不受影响）。响应约快1.5×（12/8），90°阶跃到2%约0.54s vs 0.8s（理想临界弹簧）。
+- 不改任何下降/g-fall/探针只抬不吸/raise gate/短路；仅把“上抬”弹簧加快。
+
+**验证**：gradlew build -x test 退出0；jar **8,847,509 字节**，2026-12-28 08:25:04；RockProbe current 13/13 settle（probe不跑raise spring）；diff check0。**未进游戏实测**：重启后上坡/上台阶车壳上抬应明显更快，转弯G倾/翻车回正/下落速度不应变。若还嫌慢只调 `TERRAIN_RAISE_SPRING_SCALE`（现2.25；等效ωn=8×√scale）或改cap；不要动基础 ATTITUDE_SPRING_OMEGA(8) 以免影响G倾/回正。
+
+**文档**：new-physics §3.6 常量/2026-12-28旧注记/ROLL_OVER/NaN段；m12-animation顶部；devlog本条。
+
+
+#### 2026-12-28（二十四）工作室重构：移除地板，cmd 自存区域 + 3×3自动生成 + mark四角 + 编辑工作室页 + 放置/扩域校验
+
+**用户需求**："现在来改一下工作室：移除工作室地板；工作室cmd在最后方添加一页“编辑工作室”，可以在那一页编辑工作室长宽（3到16）；工作室cmd放置后自动在工作室方块背后生成一个3x3的工作室区域（可以编辑长宽），4个顶点用方块模型mark标记，cmd方块所在的那一条边为放置工作方块的检测区域（比如加油站放这个区域里面），也就是说实际上工作室默认占用了3x4的空间，工作室区域内无法放置第二个cmd，阻止放置并提示位置不可用，如果防止后区域会重合或者区域内有方块也提示不可用，扩大范围遇到这个情况也提示"。
+
+**移除地板**：删 `block/StudioBaseBlock.java`、`STUDIO_BASE_BLOCK/ITEM`、创造栏项、`blockstates/studio_base.json`、`models/block|item/studio_base.json`、`textures/block/studio_base.png`、语言键 `studio_base/row.noBase/tip.noBase`；`StudioCmdBlock.findFloorSeed/isStudioBase`、`GasStationBlock.findFloorSeed`、`StudioCmdBlockEntity.scanFloor`/旧 scanStudio 全删。`GasStationBlockEntity.floorBehind`→`studioHere()`。旧世界 studio_base 变未知方块；旧 cmd NBT 缺宽深→默认3×3。
+**新区域模型**（StudioCmdBlockEntity）：NBT `studio width`/`studio depth`，默认3，范围3..16。`Studio` 类由 cmd pos/FACING/width/depth 计算：工作区=背后 width×depth，前沿行=cmd所在 width×1，**footprint=工作区+前沿行（默认3×4）**；宽度以 cmd 为中轴 offsets `-floor(W/2)..W-1-floor(W/2)`，深度1..D沿 FACING.getOpposite()。`area()`=w*d；`footprintCells()`、`areaCells()`、`cornerCells()`（工作区前后×左右四角）。`vehiclesOn` 用工作区 bounds；`stationInfos` 扫 footprint 内所有 `GasStationBlock.PART==0`（不再要求背面贴 base/朝向）；`GasStationBlockEntity.studioHere` 用 `findStudioContaining`（footprint contains）并给 vehiclesOn 车辆加油。`scanStudio` 不再扫描方块，直接返回 cmd 自身区域。
+**4角 mark**：新增 `StudioMarkBlock`（无碰撞、无物品、不可破坏、RenderShape.ENTITYBLOCK_ANIMATED）+ `StudioMarkBlockEntity`（GeoBlockEntity）+ `StudioMarkModel/Renderer`（geometry 从 `models/block/mark.json` 复制到 `geo/mark.geo.json`，texture `textures/block/mark.png`）；注册 `STUDIO_MARK_BLOCK`/`STUDIO_MARK_BE` 与客户端BER；`blockstates/studio_mark.json`+占位 `models/block/studio_mark.json`。`StudioCmdBlock.setPlacedBy` 放上后半后调 `initializeNewStudio()`：宽深=3×3，放4个mark；`onRemove` 调 `removeStudioMarkers()`清4角；`serverTick` 首次补缺失mark。
+**放置校验**：`StudioCmdBlockEntity.checkPlacement(level,pos,facing,3,3)` 返回错误lang key/null；顺序：①候选 cmd 在任一已有studio footprint内→`place.inWorkshop`；②新footprint与任何已有footprint相交→`place.overlap`；③新footprint各格 y..y+2 非空气（cmd待放置格dy0除外）→`place.blocked`。`StudioCmdBlock.getStateForPlacement` 调它（无效 return null，防/setblock/发射器绕过）；新增 `StudioCmdBlockItem extends BlockItem` 在 `place` 前置校验，失败 `displayClientMessage(Component.translatable(error), true)` + FAIL；Halo 用 `ITEMS.register("studio_cmd", () -> new StudioCmdBlockItem(...))`。
+**编辑工作室**：`StudioEditPayload(pos,width,depth)` C2S，注册playToServer；handler检查ServerPlayer距离≤64、getBlockEntity为StudioCmdBlockEntity→`cmd.requestResize(w,d)`→发回 `StudioInfoPayload`。`StudioCmdBlockEntity.validateResize`：范围3..16（`edit.outOfRange`）；目标footprint与其它studio（排除self）相交→`edit.overlap`；`target.footprint - old.footprint` 新增格 y..y+2 有非空气方块→`edit.blocked`；新四角非空气且非StudioMarkBlock→`edit.blocked`。成功 `applyResize`：remove old 4 marks→写宽深→ensure new 4 marks→setChanged→sendBlockUpdated→notice `edit.updated`；失败存editNotice并返回。`StudioInfoPayload` 增 `width/depth/notice`，StreamCodec同步；`StudioCmdScreen` 最后tab“编辑工作室”（in last after 加油站），页内显示宽/长数值、−/+/应用/还原（clamp3..16），`pendingWidth/Depth` 仅在服务器宽深变化时同步（自动刷新不会冲掉未应用值），notice红/绿显示；`StudioEditPayload` 服务端还会action bar显示notice。
+**文档**：new-physics §1加油行更新 + 新增 §15 工作室区域说明；content 燃油行更新。
+**验证**：`gradlew build -x test --console=plain -q` 退出0；jar **8,861,740 字节**，2026-12-28 09:02:06（之后 mark geo 路径复制与文档更新不改class逻辑，最终构建时间/大小见结尾）；`git diff --check`通过。**未进游戏实测**：重点试①放置cmd自动3×3+4 marks默认3×4②已有工作室内放第二cmd拒绝+提示；区域重合/有方块拒绝+提示③编辑页宽长3~16与应用；扩大撞重合/方块提示不可用且尺寸不变④加油站放区域或前沿行被列出并给车里加油⑤删cmd markers无残留、创造栏无studio_base。
+
+
+#### 2026-12-28（二十五）修驻车异常抖动（驻车禁 g-fall + 上抬增益加条件）；编辑工作室改用滑块
+
+**用户**："载具异常抖动" + "将调整工作室大小的方式改为滑块"。
+
+**抖动诊断**（最新日志 + 实体/区域存档只读解析）：
+- 09:04:17 起动 m12 在雪山快速行驶；09:05:18 司机下车时 `ign=false`；之后 Server `handbrake=true`、`speed=0`、发动机停机，但 `[hull]` 的 pitch/roll 在 09:05:19–30 仍交替大幅摆动（pitch −30→−16→−25.6，roll −43→−19→−31→−22.3，约11s才停）。车停在雪坡上（周围 snow 表面高度 66→69，不是平地）；该次世界存档里没有 studio_cmd/studio_mark（排除工作室方块碰撞）。
+- 根因：`restingParked` 之前不存在。驻车时 `integrateProbeFall` 仍然按 g10 对 gap>0.45 的雪坡低处探针加速，下一次 raise 目标（want>w.y）又让地形弹簧拉回，反复“压下去—拉回来”；ωn12上抬增益又对任何 `anyRaiseTarget`（任意倾斜都可能有下方角点低于 base）生效，放大了陡坡上的姿态噪声。
+
+**修复**：
+- `restingParked = rollMode==ROLL_NORMAL && speed < ROLL_TUMBLE_MIN_SPEED(1.0) && (handbrakeApplied(driver) || !isEngineRunning())`；dynamics：`anyFalling && !threePointHold && !anyRaiseTarget && !restingParked` 才走 `integrateProbeFall`。驻车/熄火/低速拉手刹时改走原 ωn8 临界地形弹簧（非NaN want只抬不吸/零下拉，NaN want仍是深坑但有阻尼），不再由g10泵姿态。
+- 上抬加速 `TERRAIN_RAISE_SPRING_SCALE=2.25`（等效ωn12/ζ1/cap360）改为在 `rollMode==NORMAL && speed>0.05 && maxRaiseDemand>TERRAIN_RAISE_BOOST_MIN_LIFT=0.05 blocks` 才启用；`maxRaiseDemand`=本tick `wantK - 当前角点高度` 的最大值（真正上坡/台阶抬升）。普通倾斜稳态残差<0.05格回ωn8，避免常规贴地/坡面噪声被 stiff 放大。`anyRaiseTarget` 仍按 >1e-3 阻止 gfall 抢占。
+- 全部改动限定 ROLL_NORMAL；ROLL_OVER 的 g-fall/latch/ωn8 完全不变（保护此前 RockProbe 13/13）。
+
+**滑块 UI**（`StudioCmdScreen`）：编辑工作室页删除 `−`/`+` 与 EDIT_MINUS/PLUS_*；新增 `drawSlider`（轨道+手柄，3..16 共14档，手柄吸附整数，右侧显示值）、`clickSlider`（点轨道即定位档位）、`mouseDragged`（按住拖动实时更新 pendingWidth/Depth）、`mouseReleased`（结束拖动）。宽/长各一条水平滑块：x=190..450，y=166/220，h=10；仍保留 应用（发送 StudioEditPayload）/还原（回服务器当前宽深）与范围/不可用提示；自动刷新仍不会冲掉未应用值。提示文案改为“拖动滑块选择 3–16，修改后点应用”。
+**验证**：gradlew build -x test 退出0；jar **8,862,616 字节**，2026-12-28 09:18:52；`RockProbe` 13/13 settle、`RollSlopeProbe` exit0；`git diff --check`0。**未进游戏实测**：重点试①在雪坡开一段后停车熄火/下车，车体应在约1s内稳定不再长时间摆动②行驶中上坡/上台阶仍较快上抬（但稳态坡面不抖）③编辑页两条滑块可点击/拖动，数值3..16，应用后标记移动；扩大冲突仍提示不可用。
+
+
+#### 2026-12-28（二十六）翻车统一动力学：不再两套物理；加滚阻；长边只滑不翻；静止不再“不倒翁”
+
+**用户反馈**："载具经历角度变化后还是会小幅度抖动，像弹簧？载具翻车之后先像球一样滚动一段距离直到停下来之后又像不倒翁一样弹来弹去，修复这个问题，有速度时的翻滚阻力我没看出来，翻滚方向上如果边足够长是不能让车子翻过去的，车子应该滑行，停止后车子弹来弹去也是个问题，而且看起来像是有速度和没速度走的两种物理？"
+
+**新日志证据（09:21–09:25，09:18版）**：
+- 09:22:20 mode1 face3 speed5.85→3.89→1.92→0；speed=0 后 Server/Render pitch −203→−157→−214→… 到 09:25:03 才停，期间多次 mode1 自动转回 mode0 = “不倒翁”。
+- 09:24:56–09:25:02：Server mode1 speed=0.00，而 Render 同一车 speed=18.10→16.14→…→4.51，hull/pitch 由 client 镜像；Server 按自己的0速度跑一套、客户端按18跑另一套 = “有速度/没速度两种物理”。
+- 根因：原 `tumbleNow=speed≥1` 分支将≥1交给20/s滚动伺服、<1交给fit弹簧（+gfall），停下后弹簧把车体来回拉正；速度又没有随 VehicleHullStatePayload同步。
+
+**实现**：
+- **统一ROLL_OVER角动力学**（替代 tumbleNow 阈值分支）：所有速度连续混合 `mix=clamp(speed/ROLL_TUMBLE_MIN_SPEED,0,1)`；先加 fit临界弹簧（权重 `1−mix`, ωn8 ζ1 cap360），再以 `grip=ROLL_TUMBLE_REST_DAMPING(5)+(ROLL_TUMBLE_RATE_GRIP(20)−5)·mix` 的一阶接触伺服把 ω 拉向 `ω_tumble=(−along·rate·sPitch, side·rate·sRoll)`（rate=min(60,deg(v/r)*.5)）。speed≥1 时弹簧权重0→旧纯滚动；speed0→旧ωn8弹簧+**5/s粘性朝ω0**；中间无跳变。**ROLL_OVER 不再走 integrateProbeFall(g-fall)**，静止的g10泵消失；低接触latch/三点支撑/油门回正/winch保留。
+- **长边 cutoff**：`tumbleStrength(extent,shortHalf)=clamp((2.0−extent)/(2.0−1.5),0,1)·min(1,shortHalf/extent)`（半尺寸块）。半长≥2.0→0完全只滑；≤1.5满(再乘aspect)。m12：pitch halfZ2.315→**0**（前后不翻只滑）、roll halfX1.345→1；m274：roll1、pitch（1.279）→.731；m808：roll halfX3→0、pitch4→0（只滑）。m12横滚、m274长轴仍能翻但阻力不同。
+- **滚动阻力**：非轮面且 rollingStrengthAlongVelocity>0 时，速度额外 `ROLL_TUMBLE_ROLLING_RESISTANCE=1.2 m/s² × strength`（与μ=.2的1.96 m/s²叠加）；长边strength0不加→同 μ=.2滑动，不滚。斜坡下坡拉力+0.6g sinθ保持（30°净约0.2还能滚，<~28°停）。
+- **速度同步**：`VehicleHullStatePayload` 增 `speed, velocityYaw`（stream codec/构造/handler）；`syncHullToServer` 发client当前speed/velocityYaw；`acceptDriverHullState` 校验有限性并采纳（非负speed）。驾驶客户端在翻天/交还控制时主导，server不再 speed0 vs client18分叉。
+- 不动：ROLL_NORMAL弹簧/raise boost/gfall、G倾、油门回正速度衰减、winch、翻车非轮面μ=.2、下坡重力、短边/长边既有行为（excepted cutoff）、低接触 latch。
+- `RockProbe` 同步 speed0 特例：ωn8弹簧+5/s粘性，无gfall；13/13 settle/0 oscillates/0 slowly；H/J新终值pitch48.09/roll−130.25(face1)（旧−21/−179→再改）。`RollSlopeProbe` 加入1.2滚阻+连续rate。
+**验证**：gradlew build -x test 退出0；jar **8,863,550 字节**，2026-12-28 09:35:50；git diff --check通过；RockProbe13/13。**未进游戏实测**：重点试①平地侧翻（短边）仍滚动但明显更快停、停下不再弹回/左右摇；②m12前后滚（长边）应只滑不翻转；m274长轴仍滚弱、m808只滑；③翻滚中/停车后 server日志 speed 与 Render一致；④停车熄火后小抖动消失；若滚动阻力太强/太弱调 `ROLL_TUMBLE_ROLLING_RESISTANCE`(1.2)、长边阈值调 `ROLL_TUMBLE_LONG_EDGE_ZERO/FULL`(2.0/1.5)。
+
+**文档**：new-physics §3.6 ROLL_OVER/网络/验证，m12-animation§4.2 同步；devlog本条。
+
+
+#### 2026-12-28（二十七）更正翻滚阻力：非零连续 aspect^4（不是只滑不翻）；恢复探测点 g-fall 到滚动姿态
+
+**用户反馈**："现在翻滚之后的物理效果没了"；追问后："想要向另一个面翻滚有阻力，不要阻止探测点正常的上抬与下落的物理，是翻不过去的感觉而不是翻都不翻"。
+
+**上一版（二十六）错在哪**：`tumbleStrength` 把半长≥2.0的边直接归零（m12 halfZ2.315→0；m808两轴0），用户实测09:40日志出现 pitch−103.4° 恒定、roll几乎不转，只有滑行→“翻滚效果没了”；同时为了消抖动把 ROLL_OVER 的 g-fall 整个去掉，被用户指为阻止探测点正常下落。
+
+**修正（2026-12-28）**：
+- 删除 `ROLL_TUMBLE_LONG_EDGE_FULL/ZERO` 硬 cutoff。改 `tumbleStrength(halfExtent,shortHalf)=(min(1,shortHalf/halfExtent))^ROLL_TUMBLE_EDGE_RESISTANCE_POWER(4)`：无零强度。
+  m12 roll=1.0（60°/s）；m12 pitch=.114（60°帽后约6.9°/s，约原.581的五分之一，有阻力很难翻过）、m274 pitch=.286、m808 pitch=.316、roll1。短边仍全速、长边衰减但非禁止。
+- ROLL_OVER统一律里 **恢复探测点 g-fall**：抽 `probeFallAcceleration()` 返回{alphaP,alphaR}；rolled分支当 `anyFallingProbe&&!threePointHold&&!anyRaiseTarget` 且速度<1（权重`springWeight=1−mix`）时加g-fall（g=10/力臂.02）而不是spring；否则spring权重1−mix；两者之后都叠加 **5/s粘性阻尼朝ω=0**（伺服率5+15mix、目标tumbleRate）。speed≥1 spring/fall权重0，照旧20/s rolling servo；中途连续，无阈值跳变。滚动时探头正常上抬(拟合弹簧)/下落(gfall)都保留。
+- 滚阻 `ROLL_TUMBLE_ROLLING_RESISTANCE=1.2 m/s² × rollingStrengthAlongVelocity` 保留：m12侧滚+1.2（总3.16）、m12前后仅+.137；m274 p+.343；m808 p+.379。坡下滑拉力照旧。
+- `RockProbe` FIX段同步gfall+5/s：13/13 settle、0 OSCILLATES、0 slowly；H/J新终值pitch39.62/roll−137.16（face1）。
+- 构建：`gradlew build -x test`退出0；jar **8,863,804 字节**，2026-12-28 10:10:20；`git diff --check`0。**未进游戏实测**：重点试①前后（长边）方向：车会吃力地滚一小段/倾—翻不过去，而不是完全不滚；②侧向短边可滚并更快停；③滚动/停下仍保有探头上抬/下落；④停下无持续不倒翁回弹；⑤翻滚时Server/Render speed一致。
+**文档**：new-physics §3.6 ROLL_OVER修正为当前连续aspect^4+gfall权重；m12-animation§4.2同步；devlog本条。
+
+
+#### 2026-12-28（二十八）上抬改瞬时对齐（防穿模）；翻滚滑行面贴地；翻面阻力随角度/重心变化
+
+**用户反馈**（10:18）："探测点上抬应该几乎瞬间发生，而不是像现在这样慢慢抬，现在这样穿模的情况非常明显 / 翻车时关于翻面的阻力似乎没有什么问题了，但是滑行时应该是拿面贴地而不是现在哪个角度着地就哪个角度滑行，并且翻面所需力随着角度变化/重心位置变化应该发生改变"。
+
+**日志依据**（10:13）：mode1 face3 speed5.07→2.97→0.87 期间 pitch−42.4→−48.0→−50.6、roll92.3→92.1→92.0 基本冻结，停在 roll92°（未贴面）；speed=0 后拟合弹簧才把它拉到 roll~127/pitch~10 → 滑行是斜着滑、停下才贴面。玩家还看到上抬弹簧慢导致车壳穿模。
+
+**改动**：
+- **NORMAL 上抬瞬时对齐**：`updateVisualTilt` 动态链新增 `else if (anyRaiseTarget)` → `visualPitch=targetPitch(拟合+G), visualRoll=targetRoll`，`pitchRate=rollRate=0`。只有 onGround && 有 wantK>w.y+1e-3 时成立；非上抬/下落/静止/G松开仍走 ωn8 临界弹簧。删除已无效的 `TERRAIN_RAISE_SPRING_SCALE=2.25 / TERRAIN_RAISE_BOOST_MIN_LIFT=.05 / maxRaiseDemand`。
+- **ROLL_OVER 滑行面贴地**：原先 `springWeight=1−mix`、`grip=5+15mix`（由速度单独决定）。改 `contactMix = mix × tumbleRollingStrength()`（该 tick 运动方向在可滚方向的加权强度）；`springWeight=1−contactMix`、`grip=5+15×contactMix`。m12前后方向strength .114：即使 speed≥1，springWeight≈.89，拟合弹簧把当前检测面压平贴地后再滑；m12侧向/短边 strength1 才基本走滚动伺服。停下 speed0→contactMix0→完全拟合+5/s粘性。
+- **翻面所需力随角度/重心**：贴面拟合目标随姿态角偏离增长（弹簧力矩∝角度差）；面切换由既有 `rollDetectionFace` 使用 `rollMassCenter` 决定重心垂线是否越过支撑棱，所以重心偏移(如m808 cg.z=−1)也改变换面阈值。没有新增固定阈值。
+- 保留上次 aspect^4 非零阻力（m12前后.114/侧1，m274 .286，m808 .316）、滚阻1.2×strength、ROLL_OVER内gfall权重1−contactMix、5/s粘性、speed同步。
+**验证**：gradlew build -x test 退出0；jar **8,863,759 字节**，2026-12-28 10:19:57；`git diff --check`0；RockProbe的speed0特例（gfall+5/s阻尼）仍13/13 settle（H/J 39.62/−137.16 face1；正常模式瞬时上抬不由RockProbe测试）。**未进游戏实测**：重点试①上坡/台阶：车壳应瞬时抬到地面，不再穿模（向下过渡仍有弹簧）；②侧翻滑行：车身以一个检测面平贴地滑而不是斜角度滑；③前后长边翻：仍有阻力/基本翻不过去但会稍微倾斜；④停下无持续摇摆；⑤翻滚时 server speed与render一致。
+
+
+#### 2026-12-28（二十九）翻滚阻力改为“接触面摩擦 × 支点棱 × 重心杠杆”物理力矩；不再用 aspect^4 经验指数
+
+**用户反馈**（10:30）："翻车的翻滚阻力是不是有点太大了，载具立起来了都滚不动，按照接触面摩擦力与翻滚支点还有重心杠杆计算"。
+
+**根因**：上一版 `tumbleStrength=(short/long)^4` 固定按底盘轴长/短边比例算，完全不知道当前哪一面贴地、重心在多高、翻向哪条棱：m12 侧/前脸朝下时 CG 离轮侧支点只有 .2，摩擦翻倒力矩 μmg·hCG 足以翻回轮子，但旧指数固定成 roll1/pitch.114、向哪个方向都一样；同时旧方向映射 `along→pitch, side→roll` 只在底面朝下成立，车立起来时速度切向轴变了，所以出现“滚不动/物理效果没了”。用户要求物理计算。
+
+**实现**（VehicleWheelEntity）：
+- 删 `ROLL_TUMBLE_EDGE_RESISTANCE_POWER` / `tumbleStrength(extent,short)`；新增 `tumbleStrengths(face)` 返回 `{pitchPos,pitchNeg,rollPos,rollNeg}`：
+  - `hCG`= `rollMassCenter` 到当前贴地面 `ROLL_FACES[face]` 平面的垂直高度（法线nFace.y<0，`hCG=nFace·(CG−facePoint)/nFace.y`）。
+  - 对每个 Euler 旋转轴 a：pitch 轴=`Ry(yaw)e_x`；roll 轴=`Ry(yaw)Rx(-pitch)e_z`（`R=Ry(yaw)Rx(-pitch)Rz(-roll)`）。取水平 `n=up×a_horizontal`；支撑面四角投影 `d=n·corner`，`lever(+rate)=max(d)−n·CG`、`lever(−rate)=n·CG−min(d)`（+rate 时 n·r 大的一侧被压向地，即那条是支点棱）。轴近竖直 hy<.15→该DOF自旋，strength0。
+  - `strength(sign)=clamp(ROLL_OTHER_FACE_MU(0.2)·hCG/lever(sign),0,1)` = 摩擦翻倒力矩/重力回正力矩。**随姿态角度/哪一面贴地/重心x、y、z偏移变化**。
+  - `tippingLevers()` helper 复用支撑面投影。
+- 方向映射修正：新增 `tumbleRateProjection(pitch,roll,yaw)`：纯滚动 `ω_dir=up×v`，投影到上述真实 pitch/roll 转轴（`projPitch=−(ω·aP)`, `projRoll=−(ω·aR)`），按符号选 signed strength；只有面内切向分量翻面，过法线自旋不翻（滑行贴面）。`tumbleRollingStrength()` 同样用 up×v+proj+按符号strength，供 contactMix（贴面滑行）和 1.2×strength 滚阻使用。
+- 数值（m12，平放/yaw0）：
+  roof pitch .156/roll .268；front(+z)down: pitch+ (向wheels) **1.0**, pitch− (向roof) .257；right(+x)down: pitch± .116, roll+ (向roof) .149, roll− (向wheels) **1.0**；bottom .017/.030。
+  m274: roof .180/.246；front pitch+1/pitch−.222；right roll+.163/roll−1。
+  m808: roof .060/.100；front pitch+1/pitch−.667；right roll+.400/roll−.600；back pitch+.400/pitch−.600。
+  意义：车头/车身立起来（CG靠近轮侧支点）时 μh/lever>1 →强度1，摩擦转矩足以翻回轮子；向车顶/远端支点方向 μh<lever → strength低，重力回正占优仍翻不过去——这正是要求的随角度/重心变化。
+- 保留：统一连续动力学、contactMix 面贴地、NORMAL 瞬时上抬、非零 aspect 阻力（已换物理强度）、滚阻1.2×strength、gfall恢复（权重1−contactMix）、5/s粘性、signed全速/低速伺服、speed/velocityYaw同步。旧硬编码 face switch 版本在开发中被替换（因为侧躺时 Euler pitch 轴是水平世界轴，不是本地X）。
+**验证**：`gradlew build -x test`退出0；jar **8,864,970 字节**，2026-12-28 10:38:18；`git diff --check`0；RockProbe (speed0统一律/gfall+5s)未受强度影响仍13/13；独立Python重放旋转矩阵/支点投影核对 m12 bottom/roof/front/right-left 输出与Java公式一致（上表）。**未进游戏实测**：重点试①车头/侧面着地时会靠摩擦/重力翻回轮子而不是卡死；②向车顶方向仍难翻；③各面滑行贴地、停下不持续弹；④胎/壳无穿模；若某方向力度不对，调 `ROLL_OTHER_FACE_MU`(.2)或 `ROLL_TUMBLE_ROLLING_RESISTANCE`(1.2)，不要恢复固定指数。
+
+
+#### 2026-12-28（三十）油门回正调慢到约2s；重新加入落地惯性→悬挂晃动（一次性欠阻尼窗口）
+
+**用户反馈**："载具踩油门回转的速度应该再慢一点，2秒左右 / 载具腾空后落地姿态变化应该有惯性导致悬挂晃动，加上这个"。已向用户确认"踩油门回转"=**侧翻后踩油门回正的翻滚过程**（不是发动机转速响应）。
+
+**日志依据**：10:42 试驾，mode1 face5 pitch−179.1 roll63.4 speed0→等；旧 `ROLL_THROTTLE_RIGHT_STRENGTH=.0225` 有效ωn=1.2 rad/s，在20Hz+真实 `rollDetectionFace` 模拟下从该姿态回到 face0 底面判定（可交还NORMAL）约1.6s；用户感受偏快。
+
+**实现**：
+- **油门回正**：`ROLL_THROTTLE_RIGHT_STRENGTH` .0225→**.014**（ωn_eff=8√.014≈0.947，仍ζ1临界；速度因子 f=clamp(1−speed/(16km/h)) 与≥16km/h为0不变）。同模拟下日志姿态恢复时间≈**2.00s**（旧1.6s），纯侧90°→底面≈0.7s。油门回正分支只改强度，trigger/弹簧目标0/winch等不动。
+- **落地悬挂惯性**（用户要求；之前旧 LANDING_TICKS/BOUNCE_* 仍保持删除，不恢复旧代码）：
+  - 新常量 `LANDING_SUSPENSION_DAMPING_RATIO=0.35`、`LANDING_SUSPENSION_TICKS=36`（1.8s）、`LANDING_SUSPENSION_MIN_IMPACT=1.0 m/s`；字段 `landingSuspensionTicks`。
+  - `onLanded(impactSpeed)`（真实 airborne→ground 上升沿，impactSpeed≥1.0 且 `rollMode==NORMAL`）启动计时36；`updateVisualTilt` 在 `airborne=false` 后按 ROLL_NORMAL 递减、非NORMAL清零（tick顺序：runPhysicsAndMove→onLanded → updateObbState→updateVisualTilt 同帧生效）。
+  - `integrateAttitudeSpring` 在 `rollMode==NORMAL && landingSuspensionTicks>0` 时 `ζ=0.35`（否则1.0）；ωn8，因此自然频率/衰减：周期≈0.84s、过冲≈30.9%、1s后幅值≈6%、1.8s≈0.65%。空中保留角速度+落地姿态误差共同产生过冲/回弹。
+  - 窗口内 NORMAL 的 `anyRaiseTarget` 瞬时对齐 gate 加 `&& landingSuspensionTicks<=0`，让弹簧自由晃动；非上抬/其他逻辑仍走欠阻尼 spring。窗口结束恢复ζ1与瞬时贴合，不留永久抖动。ROLL_OVER 落地不走该窗口。
+  - 仅影响姿态/相机/OBB（同 `visualPitch/Roll`），不改速度/碰撞伤害/落地音效。
+**验证**：`gradlew build -x test`退出0；jar **8,865,164 字节**，2026-12-28 10:48:20；`git diff --check`0；Python 20Hz临界/欠阻尼模拟核对油门强度（.014→2.00s）与ζ.35响应；RockProbe speed0(翻滚律)不受影响仍13/13。**未进游戏实测**：重点试①侧翻后按住油门，回正翻滚约2s完成（比旧慢约25%）；②跳台落地，车身应有1–2下明显但衰减的悬挂前后/侧向晃动，随后静止；③上坡瞬时上抬/停车不抖不被破坏；④若晃动太猛/太小改 `LANDING_SUSPENSION_DAMPING_RATIO`(.35)，持续太久改 `LANDING_SUSPENSION_TICKS`(36)，油门快慢改 `ROLL_THROTTLE_RIGHT_STRENGTH`(.014)。
+
+
+#### 2026-12-28（三十一）悬挂加“上下”晃动；翻面计算摩擦改0.8；油门回正改约5秒
+
+**用户反馈**："给悬挂添加上下的晃动 / 测试发现翻滚时载具还是有点难翻面，将计算翻面的摩擦力改为0.8 / 踩油门把翻了的车回正时间改为5秒"。
+
+**实现**：
+- **垂直悬挂晃动（仅视觉）**：新常量 `LANDING_BOUNCE_OMEGA=10.0 rad/s`、`LANDING_BOUNCE_ZETA=0.28`、`VEL_PER_IMPACT=0.10`、`MIN=.15`、`MAX=1.0` blocks/s；字段 `suspensionOffsetY/prevSuspensionOffsetY/suspensionVelY`。`onLanded` 在启动俯仰/侧倾欠阻尼窗口(36ticks/1.8s)时同时令 `suspensionVelY=-clamp(.10*impact,.15,1.0)`（先向下压缩）；`updateVisualTilt` 在挂地后每 tick 做4子步半隐式阻尼振子 `y''=-100y-5.6y'`，计时结束或非NORMAL/airborne清零。模拟：影响10m/s→压缩6.4cm、反弹2.6cm；5→3.2cm/1.3cm；周期≈0.65s，1.8s归零。`suspensionOffsetYAt(partialTick)` 插值，加到：
+  - `VehicleWheelRenderer.applyRotations` 开头 `poseStack.translate(0, offset,0)`（在yaw/pitch/roll之前=世界竖直；GeckoLib根渲染不调用getRenderOffset所以放这里）
+  - 实体 `firstPersonCameraAnchor`(无/有partial) 与 `thirdPersonCameraAnchor`
+  - `SeatCameraAnchor.toWorld/toWorldInterp`、`VehicleLightBloomRenderer.lightWorld`
+  物理、碰撞箱/OBB、座位位置保持 getY() 不变（纯悬挂视觉偏移）。俯仰/侧倾窗口本身不变。
+- **翻面摩擦μ=.8**：新增 `ROLL_TUMBLE_TIP_MU=0.8`，只在 `tumbleStrengths(face)` 的 `μ*hCG/lever` 中使用；`ROLL_OTHER_FACE_MU=0.2` 仍用于非轮面滑行减速度/滚动阻力基底。强度整体×4（clamp1）：m12 roof .624/1.0；front→roof1.0（.257×4）；right→roof .596；right侧pitch± .464；front→wheels/side→wheels仍1；bottom .068/.12。m274 roof .72/.984、front→roof .888；m808 roof .24/.4、其余多数1。翻滚强度更容易到1并驱动翻面，滑行摩擦不变。
+- **油门回正5秒**：`ROLL_THROTTLE_RIGHT_STRENGTH` .014→**.0021**（有效ωn .947→.367，仍ζ1临界；速度因子/16km/h归零不变）。同一20Hz日志姿态(−179°,63°)模拟：0.0225=1.6s、0.014=2.00s、0.0021=**4.95s≈5s**。只影响回正翻滚，不影响正常弹簧/发动机。
+**验证**：`gradlew build -x test`退出0；jar **8,865,804 字节**，2026-12-28 11:06:32；`git diff --check`0；Python垂直振子数值模拟（上面）；RockProbe speed0翻滚律仍13/13（强度函数改动不影响其speed0弹簧）。**未进游戏实测**：重点试①飞坡落地时车身上下有明显2–3次衰减晃动且不与碰撞/相机脱节；②翻滚更容易（侧面/车头翻向车顶）；③踩油门回正约5秒，不急。调参：上下晃动幅度 `LANDING_BOUNCE_VEL_PER_IMPACT`(.10)/MAX(1.0)/ZETA(.28)/OMEGA(10)；翻面易度 `ROLL_TUMBLE_TIP_MU`(.8)；油门速度 `ROLL_THROTTLE_RIGHT_STRENGTH`(.0021)。
+
+
+#### 2026-12-29（三十二）脚刹改为轮胎抱死；电子设备=模拟ABS
+
+**用户反馈**："将刹车改为抱死轮胎，装有电子设备的载具将限制抱死力度模拟abs"。
+
+**实现**：
+- **脚刹抱死（轮式、无电子设备）**：`updateFrictionPhysics` 在 `capLon` 之后新增 `brakeLockActive = !trackPhysics && electronicStability.isEmpty() && brakeDecel>0 && mass·brakeDecel/n > capLon`——刹车力矩超过轮胎纵向上限（真实车轮抱死的同一判据）时，本 tick 全部接地点走手刹同款 `locked` 滑动路径：一个反向于接地点速度的力、摩擦椭圆沿滑移方向取边界、失去滚动横向抓地（制动中 A/D 没有转向权）、`drifting=true`（脚刹抱死双向计入，含 W 刹倒车）→ 胎烟（`HANDBRAKE_SMOKE_COUNT` 保底）+ squeal。需求仍是调好的 `brakeAccel()`（11×grip×(REF_MASS/mass)^1.5×制动效率）：重车/弱刹车（需求<上限）不锁，制动效率字段保住含义。m12 满配 3345kg：需求≈9.3 > 街胎上限≈7.85 m/s² → 抱死（直线刹停数值与旧滚动钳制相同——同一上限，只是变成不可转向的滑动）；倒车刹 6 缩放后≈5.1 < 7.85 → 不锁（物理一致）。
+- **ABS（装电子设备，`!electronicStability.isEmpty()`，与牵引力控制同门）**：轮式脚刹需求钳到 **`ABS_BRAKE_LIMIT(0.9)·capLon`**——永远到不了锁定阈值，轮胎保持滚动：制动中可转向、无抱死烟/声、轮子照转；直线刹停减速度 7.07 vs 抱死 7.85 m/s²（长约 10%），即"限制抱死力度"换可控性。手刹仍是纯机械全轮锁死，ABS 不干预；履带脚刹维持原需求制（capLon 钳制，无锁可言）；TC 只削驱动、ABS 只钳刹车，互不影响。
+- **轮子视觉停转**：`updateVisualState` 新增分支——`handbrake || brakeLockActive` 时 `wheelAngle` 冻结（抱死轮是滑不是滚；含手刹，修正此前手刹滑移时轮子照转；本地读数，远程观众轮照转、胎烟由服务端负责）。
+- 重置点：rolled / airborne / `syncPhysicsFromServer` 均清 `brakeLockActive`；类头注释与 §7/§8/§9/§14.4、m12-animation §3.2 文档同步。
+**验证**：`gradlew build -x test` 退出0；jar **8,865,999 字节**，2026-12-29 09:30:21；`git diff --check` 0。**未进游戏实测**：重点试①无电子设备车 8m/s 踩 S：四轮抱死、直行不偏、A/D 不转向、冒烟+尖啸、轮子停转；②同车装电子设备踩 S：可转向、不冒烟、刹距略长约10%；③重车/弱刹车不锁仍滚动刹车；④倒车刹不锁；⑤急弯带刹：ABS 车仍可能一起饱和侧滑（物理上限）。调参：抱死门槛隐含在 `BRAKE_REF`(11)/`REVERSE_BRAKE`(6)；ABS 力度 `ABS_BRAKE_LIMIT`(.9)。
+
+
+#### 2026-12-29（三十三）cmd 第二页“载具调教”
+
+**用户需求**：“给工作站cmd添加载具调教功能，页面插入在cmd第二页的位置‘载具调教’，以滑块的方式调整值（不一定是数据里面的率，按照大概的+1+2，-1-2之类的大块），可以调整高速锁舵率，打滑发动机功率限制率，转向过度/不足，涡轮前后段，刹车重心，载具前配重/减重，载具后配重/减重（前后配重影响总总量，重心前后高低），abs介入率，是否启用halo操控，各挡位齿比与总比，自动换挡红线蓝线；gui顺序按照常用程度与复杂程度从上到下排序；任何问题拿不准的问我”。
+
+**设计确认**（ask 后）：调教**跟车实例保存**（NBT `tuning` 键）；刹车重心=**前后制动力分配**；配重**每格 50kg、低置降重心**（rollHeight×0.25）；过度/不足=**前后轴横抓地分配**（乘积守恒）；齿比=**百分比乘率**（每挡/总比 ±5%/格）；**应用/重置按钮**；halo 开关按用户自定义答复“**电子设备全部合为一个**”——TC/ABS/稳定曲线/halo 视角转向一个总开关（没装电子配件的车置灰）。
+
+**实现**：
+- **新类 `VehicleTuning`**（entity 包）：13 固定槽 + 每挡 1 槽的 int notch（-8..8 / ABS·TC 0..10 / 蓝线 -16..0 / 齿比 -6..6），有效值换算、int[]/NBT 序列化、逐槽钳制（恶意包推不动物理值）。
+- **实体接入**（`VehicleWheelEntity`）：`applyResolvedAttributes` 先记录**基线**（baseMass/baseLockMaxRatio/baseSteerWithView/baseRollMassCenter/basePowertrain，齿比变更检测改比 basePowertrain），末尾 `applyTuning()` 把 notch 折进既有读点：锁舵 `lockMaxRatio`、电子总门 `electronicsActive`、TC 削减/ABS 钳制上限、刹车 bias（逐接地点需求权重，总量不变）、前后轴横抓地（capLatPatch，椭圆/锁定路径同用）、配重（质量 + rollMassCenter 加权前后+高低，翻滚 hCG/g 探针杠杆随之）、齿比/总比/涡轮 spool 点（重建 Powertrain）、红蓝线（`tunedGearFor` 滞回走表，`updateGear` 改用之）。司机变更（服务端 tick 检测 UUID）即发 `VehicleTunePayload`。NBT `tuning` 键读写；`ABS_BRAKE_LIMIT`/`TRACTION_CONTROL_MAX_CUT` 常量删除（默认值移入 VehicleTuning：absRate 8→0.9、tcCut 3→15%）。
+- **网络**：`StudioTunePayload`(应用 C→S)、`StudioTuneInfoPayload`(页面数据 S→C，12 字段含能力位/功率峰/红线/锁舵与涡轮基值)、`VehicleTunePayload`(调教值 S→C，上车即推+应用时跟踪广播)；`StudioRefreshPayload`/`StudioEditPayload` 应答附带调教信息；注册在 registrar "6"。
+- **控制台**：`StudioCmdBlockEntity.requestTune`（重扫驻车→`fromArray` 钳制→广播→NBT，无车提示 `haloomnimotive.studio.tune.noVehicle`）与 `tuneInfo()`。
+- **GUI**（`StudioCmdScreen`）：页序 载具详细→**载具调教**→加油站→编辑工作室（editPage=stations+2，加油站卡下标/编号整体 -1）；双列 22px 行滑块：左列=锁舵/刹车重心/过度不足/ABS/TC/电子开关/涡轮前后段/红线/蓝线+应用/还原（y372），右列=前/后配重/总比/1..N挡（尾部超出自动压缩步距 22→14）；值文本实时换算（锁舵%、前刹%、过度+3、≈4800rpm、±50kg、115%）；无车/无涡轮/无电子置灰；2s 心跳只在服务端值变化时覆盖未应用的拖动。中英 lang 各 21 键。
+- 数值例：m12 满配 3345kg 前后各 +8 格 = +800kg → 4145kg（massScaled .85→.74，加速/刹车变肉、重心同时压低→更难翻）；横抓地 ±8 格 = 前/后 ×1.24/×0.81；红线默认=功率峰（拉红线换挡不变），蓝线默认=红线（纯速度表行为不变）。
+**验证**：`gradlew build -x test` 退出0；jar **8,890,873 字节**，2026-12-29 10:01:54；`git diff --check` 0；compileJava 0。**未进游戏实测**：重点试①停车开第二页：滑块拖动/值显示/应用/还原；②无电子车把开关关掉→脚刹抱死；开着→ABS 钳制不锁可转向；③配重 +8 前后 → 车明显变肉、翻车更难（重心外移+压低）；④过度 +3 → 甩尾更易、不足 −3 → 推头；⑤红线拉高/蓝线拉低 → 挡位不再在边界抖；⑥齿比 ±30% → 0-100 变化、换挡车速表随新齿比重算；⑦下车再上车/存档重载调教仍在（NBT+上车推送）；⑧同底盘第二辆车调教互不影响。调参：各槽步长集中在 `VehicleTuning`（3%/5%/1%/50kg/250rpm/5%），页面布局在 `StudioCmdScreen` 顶部常量。
+
+
+#### 2026-12-29（三十四）调教页二改：单列一行一个 + 整页滚动 + 值只显示±1±2
+
+**用户反馈**："一排只放一个，页面可以上下滚动，每一个值只给玩家看+1+2-1-2"。
+
+**实现**（仅 `StudioCmdScreen`，网络/实体/调教模型不动）：
+- **单列**：`TCOL1/TCOL2` 双列布局删除，改 `TUNE_LX=66 / TUNE_TX=150 / TTRACK_W=260` 单列 22px 行；行序仍是常用优先：锁舵→刹车重心→过度不足→ABS→TC→电子开关→涡轮前→涡轮后→红线→蓝线→前配重→后配重→总比→1..N挡。
+- **滚动**：行坐标在内容系，绘制按 `tuneScroll` 偏移并套 scissor（147..366 视口）；`tuneMaxScroll = contentBottom − 366`，滚轮每格 ±2 行（44px）、0.35/帧 平滑、右侧 704px 处滚动条；**应用/还原/提示固定底部（372 行）不随内容滚**；命中带只注册视口内的行（被裁剪的行不会吞掉上方点击）。
+- **值只显示格数**：`drawTuneRow` 删除所有换算文本（%/rpm/kg/过度+3 全部移除），值文本统一 `notchText`：正数 "+n"、其余原样（"-4"/"8"）；换算仍在服务端/实体内部生效（`VehicleTuning` 不变）。页首 `总质量 a → b kg` 保留（整车统计，不是某一项的值）。
+**验证**：`gradlew build -x test` 退出0；jar **8,890,897 字节**，2026-12-29 10:11:16；`git diff --check` 0。**未进游戏实测**：重点试①滚轮滚动流畅、滚动条可见、底部应用/还原不动；②视口外的行不可点击、滚回来可点；③每行右侧只显示 +2/-1 之类；④挡位多的车（8+挡）滚到底能看到全部挡位。
+
+
+#### 2026-12-29（三十五）调教页三改：涡轮段位合一、开关更名方向视角操控、三行滑块布局
+
+**用户反馈**：“涡轮前后端应该只用一根滑条调整是前端还是后段，电子设备开关是什么啊，不应该是‘方向视角操控’吗 / 改为滑条上方显示名称，下方显示数值，左右显示影响(如转向过度，转向不足) / 总比与123档名称写详细一点，总齿比”。
+
+**实现**（仅 GUI + lang；调教模型/网络/实体不动）：
+- **涡轮段位一根滑条**：删“涡轮前段/后段”两行，改一行**涡轮段位**（显示 slot5，拖动同时写 slot5/6）——起增压与满增压两点**整体**沿红线平移 ±1%/格（负=前段早出低转有力，正=后段晚出高转爆发），窗口宽度不变；左右影响“前段早出/后段晚出”。
+- **开关更名“方向视角操控”**：仍是同一个总开关（用户此前指示“电子设备全部合为一个”）——开=halo 视角转向生效并一并启用 TC/ABS/甩尾稳定曲线；关=纯机械（辅助全停）。没装电子配件显示“无”。
+- **三行式滑块布局**：行高 22→38，每行三段——名称居中在上、`[低影响] 滑条 [高影响]` 在中、格数(+2/-1)居中在下；每根滑条都有左右影响标签（转向不足↔转向过度、偏后刹↔偏前刹、拉高速↔增扭力、减重↔加配重、降挡更早↔贴红线降挡…）；视口约 5.7 行，滚动逻辑不变（滚轮 2 行/格、应用/还原固定底部）。
+- **名称细化**：总比→**总齿比**；“N挡”→**“N挡齿比”**。
+- lang：新增 `tune.turboShift` 与 `tune.side.*` 22 对（中英），删除 `turboFront/turboBack`，更名 `electronics→方向视角操控`、`finalDrive→总齿比`、`gear→%s挡齿比`。
+**验证**：`gradlew build -x test` 退出0；jar **8,891,924 字节**，2026-12-29 14:07:01；`git diff --check` 0。**未进游戏实测**：重点试①涡轮一行左右拖动——整窗平移、前段早出/后段晚出手感差异明显；②“方向视角操控”开关同时启停视角转向与 ABS/TC；③三行布局滚动顺畅、左右影响标签与数值位置正确；④总齿比/N挡齿比名称显示。
+
+
+#### 2026-12-29（三十六）调教页四改：新增“驱动重心”滑条
+
+**用户反馈**：“再添加驱动重心，可以调整靠前靠后（疣猪号我记得之前调整过这个，如果驱动轮不存在前后说法的话就不显示这个）”。所指即底盘 `drive torque bias`（m12 基础值 **0.7** = 前30/后70，§14 的 AWD 前后分配权重 `weight = 1−|t−bias|`）。
+
+**实现**：
+- **调教槽位扩容**：`VehicleTuning` 新增 **slot 13 `driveBias`**（−8..+8，每格 `driveTorqueBias ±3%`，钳 10..90%），`FIXED_SLOTS` 13→**14**，挡位尾巴顺移到 **14+i**。注意：旧存档里已应用的调教数组（13+n 槽）读入时 slot13 会吃到旧 1挡格数、挡位尾巴越界保持 0——旧调教的挡位格需重拖一次。
+- **实体接入**：`baseDriveTorqueBias` 记录底盘值；`applyTuning` 折算 `driveTorqueBias = clamp(base + n×3%, .1..9)`，`updateFrictionPhysics` 的 AWD 权重自动随之。新访问器 `tuneDriveBiasCapable()`：**非履带 且 轮位 z 跨距 > 0.1** 才算“存在前后轴说法”。
+- **网络/页面**：`StudioTuneInfoPayload`/`TuneInfo` 增加 `driveBiasCapable`；GUI 在“刹车重心”之后按条件绘制该行（行序第 3， incapable 时整行不存在、行数计数与滚动高度同步减一）；左右影响标签“靠前/靠后”（en Front/Rear）。lang 中英各 3 键。
+**验证**：`gradlew build -x test` 退出0；jar **8,892,599 字节**，2026-12-29 14:09:45；`git diff --check` 0。**未进游戏实测**：重点试①疣猪号拖“驱动重心”±：前轮驱动占比变化（起步转向特性/甩尾倾向随之）；②履带车/单轴车该行不出现；③挡位滑条在新槽位下读写正常（含旧存档车）。
+
+
+#### 2026-12-29（三十七）调教页五改：行距 38→48；过度/不足改 NFS19 方向（抓地↔甩尾）
+
+**用户反馈**："每一排距离拉大点，有点误导性了 / 试试nfs19的方向？向右的值会让车子偏甩尾，向左的值会让车子偏抓地"。
+
+**实现**：
+- **行距**：`TROW_STEP` 38→**48**——三段内容（名称9+滑条10+数值9=36px）不变，行间留 12px 空隙，上下行不再粘连（38 时上一行的左右影响标签容易误读成下一行的内容）。视口约 4.5 行，滚动逻辑不变。
+- **NFS19 方向**：转向过度/不足滑条左右影响标签"转向不足/转向过度"→"**抓地/甩尾**"（en Grip/Drift）。机制自三改起未变（正=后轴横抓地↓=偏甩尾，负=前轴↓=偏稳定抓地），仅玩家侧措辞换成 NFS grip/drift 口径。
+**验证**：`gradlew build -x test` 退出0；jar **8,892,618 字节**，2026-12-29 16:11:59；`git diff --check` 0。**未进游戏实测**：行距观感不再误导；抓地/甩尾方向与手感对应正确。
+
+
+#### 2026-12-29（三十八）调教页六改：整页统一“左抓右甩”，名称提示不动
+
+**用户反馈**：“不不不我的意思是所有值都按照左抓右甩，不要改名称与提示”。——上一轮把“转向过度/不足”的左右标签改名“抓地/甩尾”理解窄了；正确意图是**整页凡有抓地/滑动两端的滑条统一“左=更抓地更稳、右=更松更易滑”**，名称与左右提示词保持原描述。
+
+**实现**：
+- **翻转数值映射（VehicleTuning 内部换算，GUI/网络无改动）**：
+  - **刹车重心**：前刹占比 `0.5+n×3%` → **`0.5−n×3%`**——负（左）=偏前刹（稳/抓），正（右）=偏后刹（松/易甩）；左右提示词随真实端点对调为左“偏前刹”右“偏后刹”。
+  - **ABS介入率**：`0.5+n×5%` → **`1.0−n×5%`**——左0=介入最强1.0、右10=最弱0.5；**默认格 8→2**（仍=0.9）；提示词对调左“介入强”右“介入弱”。
+  - **打滑功率限制**：`n×5%` → **`(10−n)×5%`**——左0=限制最强50%、右10=不削；**默认格 3→7**（仍=15%）；提示词对调左“限制强”右“限制弱”。
+- **还原五改的标签改名**：转向过度/不足左右标签“抓地/甩尾”→**还原“转向不足/转向过度”**（其方向本就符合左抓右甩：右=后轴横抓地↓）；en Grip/Drift→Understeer/Oversteer。
+- **本就符合方向的不再动**：高速锁舵率（左锁死=稳）、驱动重心（左靠前=稳）、转向过度/不足；涡轮段位/红蓝线/配重/齿比无抓滑两端，维持原向。
+- **迁移提醒**：翻转使**旧存档里已应用过的刹车重心/ABS/TC 格数含义反转**（如旧 ABS 8 格原=0.9、现=0.6）——试驾过的车需重拖这三项。
+**验证**：`gradlew build -x test` 退出0；jar **8,892,605 字节**，2026-12-29 16:15:57；`git diff --check` 0。**未进游戏实测**：重点试①刹车重心向右=后刹多→刹车间尾部更活；②ABS 向右=更容易抱死；③TC 向右=打滑更少被削；④名称/提示词全部保持原样。
+
+
+#### 2026-12-29（三十九）高速锁舵提示词改“锁/不锁”
+
+**用户反馈**：“高速锁舵应该只有从不锁到锁吧，高速灵敏是什么鬼”。——该滑条本质是 `lockMaxRatio`（满速保留的舵量比例），“高速灵敏”是自造词。
+
+**实现**：仅换左右提示词（方向/机制不动，左=更锁=更稳符合左抓右甩）：左“高速锁死”→**“锁”**、右“高速灵敏”→**“不锁”**（en Locked/Unlocked）；§16 行1 同步注明“从不锁到锁”。
+**验证**：build 退出0；jar **8,892,594 字节**，2026-12-29 16:17:15；`git diff --check` 0。**未进游戏实测**：提示词观感。
+
+
+#### 2026-12-29（四十）调教页八改：值=名义量（锁舵0=不锁；ABS/TC 还原翻转）
+
+**用户反馈**：“高速锁舵率不锁应该是0吧 / 怎么感觉给玩家看的值全出问题了？abs介入强反而是负的”。——六改为把强端朝左翻转了 ABS/TC 的数值映射，造成“介入强=0、不锁=+8”这种**数字与名称相反**的读数；锁舵的双极 ±（0=原厂半锁）同样反直觉。
+
+**实现**（确立“**值=名义量**”规则：量型滑条 0=没有该效果、右=更多；平衡型滑条 0=居中、负=稳端、正=甩端，左抓右甩在平衡型上依旧成立）：
+- **高速锁舵率改绝对量**：`steerLock` 槽 -8..+8（底盘值±3%）→ **0..10**，`lockMaxRatio = clamp(1.0 − n×10%, 0.15..1.0)`——**0=不锁**（满速保留全部舵量）、10=锁死；`VehicleTuning.LOCK_STEP=0.1`。**未调过的车**（无 tuning NBT 且未应用过，`tuningPristine` 标志）首次解析时按底盘值换算初始格（m12 0.7→格3），原厂手感不变；一旦应用过/NBT 存在则完全由滑条接管。滑条范围与左右提示词改为左“不锁”右“锁死”。
+- **ABS介入率还原**：`absLimit = 0.5 + n×5%`（0=最弱、10=最强1.0），默认格回到 **8**（=0.9 原厂）；左右提示词还原左“介入弱”右“介入强”。
+- **打滑功率限制还原**：`tcMaxCut = n×5%`（0=不削、10=最强50%），默认格回到 **3**（=15% 原厂）；左“限制弱”右“限制强”。
+- 平衡型（转向过度/不足、刹车重心、驱动重心）不动：0=居中，负=稳端（不足/偏前刹/靠前），正=甩端（过度/偏后刹/靠后）。
+- **迁移提醒**：锁舵槽含义改为绝对量——旧存档的锁舵格数会按新含义读取（旧-3→现0=不锁、旧+8→现8=接近锁死）；ABS/TC 六改期间应用过的格数再次反转回原义。
+**验证**：`gradlew build -x test` 退出0；jar **8,892,698 字节**，2026-12-29 16:22:19；`git diff --check` 0。**未进游戏实测**：①新车锁舵显示初始格（m12=格3）而非0，且驾驶手感与原厂一致；②拖到0=高速不锁、拖到10=锁死；③ABS 数字大=介入强；④TC 数字大=限制强。
+
+
+#### 2026-12-29（四十一）F3+B 显示探测点/重心/探测面/重心垂线
+
+**用户需求**："让F3+b显示碰撞箱时把探测点也显示出来，重心也显示出来，探测面框出来，重心垂线画出来"。
+
+**实现**：
+- **实体调试访问器**（`VehicleWheelEntity`，bodyToWorld 之后）：`debugRollCornersWorld(partialTick)`（8 角世界系，插值原点+yaw+视觉 pitch/roll，同一 rotZ/rotX 复合）、`debugRollMassCenterWorld`、`debugRollFace()`、`debugRollFaceRing(face)`（ROLL_FACES 环）。
+- **渲染**（`HaloOmniMotiveClient.onRenderLevelStage`，AFTER_WEATHER + `shouldRenderHitBoxes()` 门）：沿用既有 OBB_LINES 缓冲新增绘制——棱柱 12 棱（淡蓝 200,200,255）框出全部 6 个探测面；当前探测面 4 边**红色高亮**；8 个探测点白色小十字；重心绿色小方块（0.12 边）+ **绿色垂线**（上 +1.2 / 下 −3.0）。OBB 部分改为仅 `hasObbs()` 时画，无 OBB 的车也画翻滚棱柱。新 `debugLine/debugBox` 辅助。
+- 用途：调教配重前后可直接看到 `rollMassCenter` 与垂线位置/垂线穿出面变化，翻滚检测行为可视化。
+**验证**：`gradlew build -x test` 退出0；jar **8,894,271 字节**，2026-12-29 16:29:43；`git diff --check` 0。**未进游戏实测**：开 F3+B 看①正常行驶：白十字贴四轮+抬高角、绿方块在重心、绿竖线向下；②调教加前/后配重→重心与垂线移动；③翻滚时红色高亮面跟随检测面变化。
+
+
+#### 2026-12-29（四十二）四角 mark 变火把亮度的顺时针蓝色信标
+
+**用户需求**：“工作站用来定位的4个mark柱子应该发出和火把一样的光，4个柱子分别像车灯一样蓝色辉光（blue_bloom.png）顺时针依次闪烁，每一个亮0.5秒停0.5秒，distance:32，size:1”。
+
+**实现**：
+- **火把光照**：`studio_mark` 注册属性加 `lightLevel(state -> 14)`。
+- **蓝色辉光**：新 `StudioMarkBloomRenderer`（block.entity.client），完全复用车灯 `light_bloom` 的屏幕空间加法 blit（HUD 层、AFTER_WEATHER 捕获的本帧投影、距离衰减 `1−d/32`、`size 1`、遮挡 clip、贴图原生尺寸缓存），贴图 `default_vehicle:textures/bloom/blue_bloom.png`；挂在 `VehicleLightBloomRenderer.render` 之后同一 HUD 钩子。辉光中心在 mark 块上方 1.1 格。
+- **顺时针依次闪**：`StudioMarkBlockEntity` 新增 `blinkSlot()`（2s 缓存 `findStudioContaining` 找角序号，周界顺序 0→1→3→2=近左→近右→远右→远左）与 `blinkLit()`（10 tick=0.5s 一步：某角的回合亮 0.5s，随后 0.5s 全暗再轮下一个，4s 一圈）；客户端注册表 `LOADED`（onLoad/setRemoved/onChunkUnloaded 维护）+ `loadedNear` 免逐帧扫块。
+- **控制台同步修复**：`StudioCmdBlockEntity.getUpdateTag` 默认是空 tag，客户端控制台 BE 一直是 3×3 默认值——补发 `studio width/depth`（loadAdditional 本就读这两个键；`applyResize` 已有 sendBlockUpdated，改动尺寸时客户端会收到新值）。
+**验证**：`gradlew build -x test` 退出0；jar **8,901,232 字节**，2026-12-29 16:38:01；`git diff --check` 0。**未进游戏实测**：①四柱地面有火把级光；②蓝色辉光按 近左→近右→远右→远左 轮流、各亮0.5s停0.5s；③32格外不显示、隔墙不透光；④改工作室尺寸后角序号仍正确（客户端收到新宽深）。
+
+
+#### 2026-12-29（四十三）mark 信标二改：辉光上半格、size 2、小→大→最小连续巡回
+
+**用户反馈**：“辉光位置向上半格，size改为2，闪烁的方式是尺寸从小到大再最小，一个的小大小过程结束后另一个立刻开始小大小”。
+
+**实现**：
+- **辉光中心**：mark 块上方 1.1 → **1.6** 格（`GLOW_HEIGHT`）。
+- **尺寸**：`SIZE` 1 → **2**。
+- **闪烁改尺寸脉冲**：`blinkLit()`（亮/灭两态）→ `blinkSizeFactor(partialTick)`（0..1 三角包络）：每个角占一个 **1s 回合（20 tick）**，前 0.5s 从 0 长到满、后 0.5s 缩回 0；一个角缩到 0 的同一瞬间下一个角从 0 开始长——**连续巡回、无全暗间隙**（周期仍 4s，顺时针周界序不变）。渲染端高度乘以该因子（≤0.002 跳过），partialTick 参与相位使脉冲平滑无 20Hz 阶梯。
+**验证**：`gradlew build -x test` 退出0；jar **8,901,391 字节**，2026-12-29 16:42:37；`git diff --check` 0。**未进游戏实测**：①辉光位置比柱顶再高半格、峰值明显更大；②尺寸呼吸“小→大→小”平滑、角与角无缝接续；③巡回方向仍为近左→近右→远右→远左。
+
+
+#### 2026-12-29（四十四）mark 信标三改：distance 32→64
+
+**用户反馈**：“距离改为64”。`StudioMarkBloomRenderer.DISTANCE` 32 → **64**（可见范围与渐隐半径随之加倍）。验证：build 退出0；jar **8,901,390 字节**，2026-12-29 16:43:15；`git diff --check` 0。未进游戏实测：64 格内信标可见。
+
+
+#### 2026-12-29（四十五）mark 信标随占用变色：无车红光、有车蓝光
+
+**用户需求**：“没车的时候闪红光（同目录下有材质），有车时闪蓝光”。
+
+**实现**：
+- **占用状态**：`StudioMarkBlockEntity` 在 2s 一次的角序号刷新里顺带用 `StudioCmdBlockEntity.vehiclesOn(level, studio)`（与服务端 `parkedVehicle` 同一区域查询，纯客户端可跑）算 `blinkOccupied`——无需新增同步包。
+- **双色**：`StudioMarkBloomRenderer` 载入 `red_bloom.png`（空）/`blue_bloom.png`（有车）两张 pack 贴图（尺寸各自缓存），逐 mark 按占用取色；脉冲节奏/高度/size/distance 不变。
+**验证**：`gradlew build -x test` 退出0；jar **8,901,602 字节**，2026-12-29 16:43:58；`git diff --check` 0。**未进游戏实测**：①空工作区四柱红光巡回；②把车停进区域→（≤2s）转蓝；③开走→转红。
+
+
+#### 2026-12-29（四十六）mark 信标颜色对调：无车蓝、有车红
+
+**用户反馈**：“没车的时候蓝光，有车红光，改过来”。——渲染取色对调：`blinkOccupied ? red : blue`（空=蓝、有车=红）；§15 同步。验证：build 退出0；jar **8,901,602 字节**，2026-12-29 16:44:23；`git diff --check` 0。未进游戏实测：空区蓝、停车转红。
+
+
+#### 2026-12-29（四十七）范围双线框落地；信标 size 1.5 与快入缓出
+
+**用户需求**（范围线框定稿）：“范围，工作区和机器区分开框2个框框，颜色用hud里面halo的蓝色，有车了就用红色，机器区用halo蓝色，8格开始”；（信标追加）“辉光大小改为1.5，灯光闪烁应该块入缓出”。
+
+**实现**：
+- **范围双框**：`HaloOmniMotiveClient.onRenderLevelStageAreaOutline`（AFTER_WEATHER、常开不依赖 F3+B）——玩家距两框并集 **8 格**内淡入（6 格内全显），画**工作区框**（停车区地面矩形+四角 0.3 格竖线：无车 halo 蓝/有车红）与**机器区框**（控制台前沿行 d=0，恒 halo 蓝）；线复用 OBB_LINES（深度测试，Create 风格）；颜色采样自 HUD bloom 贴图（blue_bloom 蓝 24,0,255 / red_bloom 红 255,0,0），与信标同一套色彩。数据：mark 缓存 `blinkStudio` + `loadedStudioAreas()`（按 cmdPos 去重，占用沿用 2s 缓存）；`debugLine` 增加带 alpha 重载。
+- **信标 size**：`SIZE` 2 → **1.5**。
+- **快入缓出**：`blinkSizeFactor` 由对称三角改为 **前 30%（0.3s）线性快升至满、后 70%（0.7s）pow1.5 缓落**（`BLINK_RISE=0.3`）——亮得快、灭得缓。
+**验证**：`gradlew build -x test` 退出0；jar **8,905,056 字节**，2026-12-29 16:50:52；`git diff --check` 0。**未进游戏实测**：①靠近 8 格内浮现两框、6 格内全显；②工作区框空=蓝/有车=红，机器区框恒蓝；③信标更小（1.5）、快入缓出的呼吸感；④多工作室各自显示。
+
+
+#### 2026-12-29（四十八）信标闪烁提速：每角 1s→0.5s（整圈 2s）
+
+**用户反馈**：“闪烁速度快一点”。`SLOT_TICKS` 20→**10**：每角脉冲 1s→0.5s（0.15s 快入 + 0.35s 缓出，比例不变），顺时针整圈 4s→**2s**。验证：build 退出0；jar **8,905,056 字节**，2026-12-29 16:51:40；`git diff --check` 0。未进游戏实测：巡回节奏观感。
+
+
+#### 2026-12-29（四十九）范围线框蓝色改用工作站 GUI 滑条蓝
+
+**用户反馈**：“那个蓝色是工作站gui里面的那个蓝色”。`OUTLINE_BLUE` 由 bloom 采样 (24,0,255) 改为 **StudioCmdScreen 滑条填充色 #4EA3C4（78,163,196）**——工作区空/机器区框都用这个蓝；有车红 (255,0,0) 不变。验证：build 退出0；jar **8,905,065 字节**，2026-12-29 16:52:17；`git diff --check` 0。未进游戏实测：框色与 GUI 观感一致。
+
+
+#### 2026-12-29（五十）线框六改：加粗、近处更粗、红改黄橙、去四角竖线
+
+**用户反馈**：“框框线条粗细应该在粗些，进入范围之后应该再粗点，把红色改为黄橙色，框框4个角为什么有个向上的线条？”（四角竖线是四十七版自加的“角标”，按质疑移除。）
+
+**实现**：
+- **粗细**：GL 线宽驱动上限 1px——改为每条边**并排三线**（沿 XZ 垂直方向 ±偏移画平行线），偏移随接近从 0.03 → 0.06（`OUTLINE_SPACING_FAR/NEAR`），远处即粗、近处更粗。
+- **有车颜色**：红 (255,0,0) → **黄橙 #FFB300（255,179,0）**（`OUTLINE_OCCUPIED`）。
+- **四角竖线**：删除（`OUTLINE_CORNER_HEIGHT` 与竖线绘制一并移除），只留地面矩形。
+**验证**：`gradlew build -x test` 退出0；jar **8,905,284 字节**，2026-12-29 16:56:00；`git diff --check` 0。**未进游戏实测**：①框线并排三线的“粗”观感、靠近后加宽；②有车黄橙、无车蓝；③四角无竖线。
+
+
+#### 2026-12-29（五十一）线框七改：占用颜色淡入、机器区框内收
+
+**用户反馈**：“颜色变化添加淡入，设备区的框框不应该覆盖停车区的框框”。
+
+**实现**：
+- **占用颜色淡入**：工作区框颜色不再随 2s 占用缓存瞬间跳变——按控制台维护 `OCCUPANCY_BLEND`（0=蓝..1=黄橙），指数 5/s 缓变（~0.2s），逐帧插值 RGB；离开视野的键自动 retainAll 清理。注意四角信标的辉光仍是贴图瞬间切换（本次只按反馈改框线）。
+- **机器区框内收**：前沿行（d=0）与停车区共用的那条边向控制台方向内收 `线距+0.06`（四向通用的等边界判定），两条框线不再叠画在同一位置。
+**验证**：`gradlew build -x test` 退出0；jar **8,905,974 字节**，2026-12-29 16:58:16；`git diff --check` 0。**未进游戏实测**：①停车/开走时框色 ~0.2s 渐变；②机器区框与停车区框边界分离、互不压线。
+
+
+#### 2026-12-29（五十二）线框八改：三线改实心条带；修复透视遮挡
+
+**用户反馈**：“怎么一条边渲染了3条线啊，而且这个线为什么会遮挡他上方的东西，包括f3+b里面的obb碰撞箱和探测点之类的”。
+
+**根因**：
+- “三条线”＝五十版用并排三线模拟粗细（GL 线宽驱动上限 1px），间距 0.03~0.06 在实际视角下被看穿。
+- “遮挡上方一切”＝线框复用了 F3+B 的透视渲染类型 `OBB_LINES`（**无深度测试**、x-ray 设计），与调试框同在 AFTER_WEATHER 谁后画谁盖谁——线框把 OBB 黄框/探测点十字都压在下面。
+
+**实现**：
+- **实心条带**：新渲染类型 `OBB_QUADS`（POSITION_COLOR 半透明四边形、LEQUAL 深度测试、不写深度、NO_CULL）；每条边=一个沿 XZ 垂直方向膨胀 `半宽` 的贴地四边形，半宽 0.05→0.09 随接近增大（`OUTLINE_STRIP_FAR/NEAR`）——真实粗线，无线缝。
+- **遮挡修复**：阶段挪到 **AFTER_PARTICLES**（早于 F3+B 的 AFTER_WEATHER）+ 不写深度——地形/车辆会正确挡住条带（Create 风格），F3+B 调试元素**恒画在条带上方**。
+**验证**：`gradlew build -x test` 退出0；jar **8,906,116 字节**，2026-12-29 17:03:02；`git diff --check` 0。**未进游戏实测**：①每边一条实心粗带、无线缝；②条带被地形/车正确遮挡；③开 F3+B 时 OBB/探测点/重心都画在条带之上。
+
+
+#### 2026-12-29（五十三）线框九改：F3+B 恒压线框——合并进同一 handler 按调用顺序保证
+
+**用户反馈**：“开 F3+B 时，OBB 碰撞箱、探测点、重心永远画在线框上面，不再被盖这点没实现”。——五十二版把线框放在独立 AFTER_PARTICLES 阶段赌阶段顺序，实测仍被盖。
+
+**实现**：不再依赖任何事件阶段/监听/懒 flush 顺序——删除独立 handler，把线框画改为 `drawStudioAreaOutlines(mc, event)` 私有方法，由 F3+B 的 AFTER_WEATHER handler 在其 x-ray 段**之前**调用；条带用独立 OBB_QUADS 批并在方法内先行 endBatch，随后才 getBuffer(OBB_LINES) 画调试层——同一方法内调用顺序绝对确定，调试元素恒在条带之上。F3+B 关闭时条带照常画（提前于 hitbox gate）。
+**验证**：`gradlew build -x test` 退出0；jar **8,906,106 字节**，2026-12-29 17:07:49；`git diff --check` 0。**未进游戏实测**：开 F3+B 站在工作区边看 OBB 黄框/白十字/绿方块叠在条带上方、无被盖。
+
+
+#### 2026-12-29（五十四）线框十改：停车框 32 格、机器框近距瞄准显示
+
+**用户反馈**：“停车框显示距离改为32格，设备区框框只有当在玩家reach范围内且准心移动到附近时显示”。
+
+**实现**：
+- **停车框（工作区）**：`OUTLINE_TRIGGER/SOLID` 8/6 → **32/24**——32 格淡入、24 格内全显（条带宽度仍随接近 0.05→0.09 增粗）。
+- **机器区框**：改**双条件**显示——①玩家距前沿行矩形 ≤ **reach 4.5 格**（`OUTLINE_MACHINE_REACH`）；②准星世界点距行矩形 ≤ **3 格**淡入、1.5 格内全显（`OUTLINE_MACHINE_AIM`；准星点=mc.hitResult 选中位置，对空瞄准取相机视线×4.5 终点）。两框距离判定各自独立（不再用并集），内收与占用色淡入不变。
+**验证**：`gradlew build -x test` 退出0；jar **8,906,534 字节**，2026-12-29 17:09:26；`git diff --check` 0。**未进游戏实测**：①32 格外无框、内淡入；②走到控制台前 reach 内、准星扫过前沿行才出现机器框、移开即隐；③远看只有停车框。
+
+
+#### 2026-12-29（五十五）【分析不改】低速过冰湖小坑诡异旋转立起
+
+**现象**：低速开过冰湖上的小坑，车突然诡异地旋转、立起来。
+
+**机制链（已逐行核实）**：
+1. **探针入坑**（§3.6 fit，L8542）：轮位探针向下射线找到的地面低于角点 **超过 TILT_SUPPORT_DROP=0.45**，或 **NaN**（冰洞直通水面，射线无方块命中）→ 判为“下落探针”。冰湖小坑=垂直井：坑底 1+ 格深或下面是水，两者都命中该规则。常量注释（L274-278）甚至点名过这个场景（"1-block hole in a floor"），当年为悬崖把“必须掉进去”定成了规则。
+2. **三点支撑只救单轮**（L8549）：≥3 探针触地时悬空探针冻结不下掉。但冰湖坑常为 2×2 或长条，**两个探针同时入坑** → touching≤2 → threePointHold 失效。
+3. **g-fall 暴力且无上限**（L8838→integrateProbeFall，L230-239）：下落探针以 **g=10 格/s²** 匀加速下沉，换算角加速度 `alpha=10/lever`，Jacobian 杠杆下限 **0.02 格/度**——轮距转轴约 1 格时 Jacobian≈0.0175 已触底 → **α≈500 度/s²**；该路径**无弹簧/阻尼/速率上限**（ATTITUDE_MAX_RATE=360 只管弹簧路径）。ω 逐 tick 累积：0.3s≈150°/s、0.6s≈300°/s。
+4. **低速是放大器**：2 m/s 过 2 格宽的坑≈1s 驻留 → 姿态横扫数百度 → 视觉上车头/车角猛砸向坑并继续转；15 m/s 仅 0.13s 驻留 → 轻微一顿被弹簧收回。这就是“低速才炸”。
+5. **翻面状态 3 tick 即翻转**（ROLL_MODE_HYST=3）：俯冲姿态让重心垂线穿出侧面 3 tick → ROLL_OVER 接管；`mix=speed/1.0`——“低速”2-4 m/s 仍给**满速接触伺服（grip 20/s）**，而 μ=0.8 改动后翻面强度整体×4、坑沿几何 hCG/lever 常为 1 → **主动驱转**：立起来甚至翻过去。
+6. **为什么显得“诡异”**：原版碰撞箱（宽~1.8）**桥接**了小坑——实体物理位置几乎不动，只有视觉壳在扎；探针是**一个点**而真实轮胎是有宽度的接触面本可跨过小洞；出坑瞬间又走“瞬时上抬”分支单帧弹回水平。物理没动、壳在旋转+瞬变，观感即“诡异”。NaN（水）探针永不计入触地 → 探针进出坑时 threePointHold 抖动，freeze/fall 交替加剧旋转感。
+
+**候选修法（备选，未实施）**：
+- A【物理正确，推荐】**探针足迹化**：每个轮位改 2-4 条射线（或沿轮胎宽度的小扫掠），足迹内任一点找到 0.45 内支撑即算“有支撑”——1×1/2×2 小洞被轮胎桥接，悬崖仍正确下掉。
+- B 便宜版：下落探针先向坑沿补一条射线测试桥接。
+- C 给 g-fall 加深度上限/速率上限，或把“掉落”阈值从 0.45 提到 ~1.0（只救浅坑，悬崖不受影响）。
+- D “双轮浅坑”规则：两个下落探针的地面都在 N 格内（浅坑而非悬崖）时冻结不下掉。
+- 验证工具已备好：开 F3+B 看白色探测十字何时落入坑、红色探测面何时翻转。
+
+**结论**：主因为 1+3+4（点探针落入冰洞 → 500°/s² 无上限 g-fall → 低速驻留累积），ROLL_OVER+μ0.8（5）把视觉事故变成真实翻车；三点支撑（2）救不了双轮入坑。
+
+
+#### 2026-12-29（五十五·修正）【分析不改】真正主因：NaN 拟合需求 −24 格 + 瞬时上抬单帧贴角
+
+**用户纠正**："旋转的速度不像是 g-fall 叠起来的，而是突然间诡异旋转"。——正确：g-fall 首两 tick 只 1~2°，堆不出瞬移。重新逐行核实（L8492/L8590-8639/L8828-8837）：
+
+1. **NaN 拟合需求 −24 格**（L8491-8493）：探针悬空（冰洞直通水面，水无碰撞体，8 格射线无命中）→ `want[k] = w.y − ROLL_DEEP_DROP(24)`，且 `continue` **跳过"只抬不吸"钳制**——这是为悬崖"翻过边缘"设计的。有底浅坑不会命中（被钳到当前角高，拟合保持水平）——所以偏偏是冰湖的通水洞。
+2. **拟合目标瞬间 ≈87°**（L8590-8639）：对含 −24 需求的 want 做最小二乘 → targetPitch ≈ atan(24/半轮距) ≈ 87°——"立起来"的目标角在探针入洞的同一 tick 就存在，与累积无关。
+3. **瞬时上抬分支单帧贴角**（L8828-8837）：g-fall 的前 1~2° 微潜让仍在冰面的探针角点低于自身地面 → `anyRaiseTarget=true` → `visualPitch=targetPitch` **一帧从水平瞬移到 ≈85°**、速率清零；洞沿探针 NaN↔冰面闪烁时每帧贴不同角 → **频闪式随机怪转**。这是"突然"的真正来源。
+4. g-fall 的真实角色降级为"点火器"（贡献点燃 anyRaiseTarget 的那 1~2°），原 3+4 结论作废主因位。
+5. 后续不变：3 tick 翻面滞回 → ROLL_OVER → μ0.8 接触伺服完成翻滚。
+
+**修法方向（修正后候选，未实施）**：E【对症+便宜】瞬时上抬分支加门——存在 NaN 探针时禁止单帧贴角（退回弹簧路径），瞬移直接消失；F：NaN 需求深度封顶（−24→−3~4，悬崖需回归验证）；A：探针足迹化（通水洞被轮胎跨接，物理正确，悬崖不受影响）。
+
+
+#### 2026-12-29（五十七）【实施】NORMAL 删除 NaN 拟合需求 −24；悬空探针冻结、只留 g-fall
+
+**用户拍板**：“现在我有g-fall了还需要 NaN 拟合需求 −24 格 + 瞬时上抬分支单帧贴角吗，不需要就删了”。
+
+**实现**（L8491-8493，一处改动）：
+- **NORMAL 模式**：NaN 探针（下方无方块——冰洞通水）在拟合里的 want 由 `w.y − ROLL_DEEP_DROP(24格)` 改为**冻结于当前高度 `w.y`**（与三点支撑同一零残差规则：对拟合零贡献）。毒目标（≈87°“立起来”）从源头消失——瞬时上抬分支再也贴不出瞬移；悬空角的下潜只由 **g-fall** 物理驱动（这正是 g-fall 存在的意义）。冰湖小坑跨越 = 至多 1~2° 微抖（g-fall 一 tick 的量，且会被同轮冰面探针的抬升需求拉回）。
+- **ROLL_OVER 保留 −24**：残骸翻滚中悬空探针仍给拟合深潜需求——翻下悬崖的拟合弹簧行为（悬崖轮已调）不动；瞬时上抬分支本来只属于 NORMAL 分支链，不受影响。
+- **瞬时上抬分支保留**：它是 2026-12-28 用户要的“上坡瞬时贴地防穿模”；毒目标删除后它在坑上只会把姿态贴回干净的目标，上坡行为原样。
+**验证**：`gradlew build -x test` 退出0；jar **8,906,739 字节**，2026-12-29 17:21:51；`git diff --check` 0；RockProbe 等探针工具不经过该 NORMAL 路径。**未进游戏实测**：①低速开过冰湖通水小坑：不再瞬移立起，最多轻微一顿；②悬崖正常翻下（ROLL_OVER 路径未动）；③上坡/路缘瞬时贴地防穿模不回归。
+
+
+#### 2026-12-29（五十八）高坠落悬挂弹跳随惯性缩放：MAX_VEL 1.0→2.5
+
+**用户需求**：“从高处摔落到底面时悬挂应该因惯性上下弹”。——（三十一）的垂直振子链路完好（上升沿→onLanded→kick→ω10/ζ.28 振子），问题在数值：`LANDING_BOUNCE_MAX_VEL=1.0` 把所有 ≥10 m/s 的落地压平成同一次 ~10cm 下蹲——20 格高坠落和小跳落手感完全一样，“因惯性”的缩放被上限吃掉。
+
+**实现**：`LANDING_BOUNCE_MAX_VEL` 1.0 → **2.5 blocks/s**（一处常量）。kick=clamp(0.10×impact,0.15,2.5)：15 m/s 落地≈15cm、20 m/s≈20cm、≥25 m/s 封顶≈25cm 下砸；ζ=0.28 仍 2-3 次振铃，1.8s 窗口不变；小落（≤10 m/s）数值不变。相机锚点/灯光原点同随（驾驶员视角也吃到惯性下坠）。
+**验证**：`gradlew build -x test` 退出0；jar **8,906,741 字节**，2026-12-29 17:26:43；`git diff --check` 0。**未进游戏实测**：①20-30 格坠落落地：车身大幅下砸→回弹 2-3 次衰减；②小跳落地弹跳不变小；③若 25cm 下砸觉得夸张（轮子插地感），回退上限至 1.5-2.0。
+
+
+#### 2026-12-29（五十九）下车 1s→0.5s；翻滚非轮胎面磨地火花
+
+**用户需求**：“下车从1秒改为0.5秒 / 载具翻滚时如果不是轮胎面触地的话应该在地上磨出火花，和撞车一样”。
+
+**实现**：
+- **下车**：`DISMOUNT_HOLD_TICKS` 20→**10**（长按 J 0.5s 下车；提示条剩余秒数改用常量推导，不再硬编码 1.0/20.0）。
+- **磨地火花**：翻滚分支滑行段新增 `spawnScrapeSparks()`——`!onWheels`（检测面非底面）且未腾空且滑速 > `ROLL_SCRAPE_SPARK_MIN_SPEED(1.0 m/s)` 时每 2 tick（10Hz，与胎烟同节奏）在**滑行方向的前缘**（velocityYaw × boxWidth/2，y+0.3）喷岩浆火花，数量 `clamp(1+speed·0.4,1,4)` 随滑速增长；服务端 only（同撞车火花），轮面着地的打滑/滑行不触发（轮胎是黑的，金属面才磨火花）。
+**验证**：`gradlew build -x test` 退出0；jar **8,906,929 字节**，2026-12-29 17:30:22；`git diff --check` 0。**未进游戏实测**：①长按 J 约 0.5s 下车、提示条 0.5→0 倒数；②侧翻/车顶滑行时前缘持续火花、停稳即止；③轮面着地滑行无火花。
+
+
+#### 2026-12-29（六十）翻滚补“长方体感”：支点棱重力矩 + 拍面损失
+
+**用户反馈**：“注意到翻滚的力矩感觉还是有问题，滚起来像个球，而不是一个长方体”。——诊断属实：统一翻滚律把 ω 伺服向纯滚动率 `v/r×增益`（球/轮物理），没有绕支点棱的重力矩、没有过顶点的减速、没有拍面掉能。
+
+**实现**（增量两项，全部已调参数 μ/strengths/伺服/油门回正/gfall 不动）：
+- **支点棱重力矩**：`tumbleStrengths` 的原始几何提取为新方法 `tumblingLevers(face)`（返回未钳制的 {leverP±, leverR±, hCG}，行为等价重构）；ROLL_OVER 积分块在弹簧/伺服之外叠加 `α = −sign(rate)·g·lever(selected)/d²·(180/π)`（d=hypot(hCG,lever) 下限 0.25，点质量惯量近似）——**lever>0 恢复**：翻滚向每个顶点爬升时减速（lever 随垂线逼近棱边缩到 0 = 顶点），换面后新 lever 从小恢复到满——周而复始的“翻面犹豫”节奏。速率≈0 时跳过（静止沉降由拟合弹簧负责）。腾空不作用。`ROLL_PIVOT_TORQUE=1.0` 权重（0=关）。
+- **拍面损失**：`lastSlapFace` 跟踪检测面；ROLL_OVER 内翻转沿上若真旋转中（|pitchRate|+|rollRate|>15°/s 或 speed≥1）→ 角速度 ×0.60、平移速度 ×0.85——落面的“哐”；慢沉降/绞盘不扣。
+- 数值：m12 底面侧滚 lever≈0.9、hCG≈1.0 → α≈280°/s²（每 tick 14°/s 的减速），叠加在伺服（blend 0.63/tick）上 ≈ 平衡点低于纯滚动率 ~22°/s 的下陷，随每个面周期起伏。
+**验证**：`gradlew build -x test` 退出0；jar **8,907,475 字节**，2026-12-29 17:35:06；`git diff --check` 0；RockProbe speed0 沉降路径多了恢复矩（预期仍 settle 或更快，未重跑）。**未进游戏实测**：①悬崖/坡上翻滚：一面一面“犹豫-拍下”的节奏而非匀速球滚；②侧翻滑行/油门回正/右键绞盘手感不回归；③若翻不动了（力矩过强）调低 `ROLL_PIVOT_TORQUE`(1.0)或 slap 保速 `ROLL_FACE_SLAP_KEEP`(.60)/`SPEED_KEEP`(.85)。
+
+
+#### 2026-12-29（六十一）摔落伤害在落地点生成火花
+
+**用户需求**：“载具受到摔落伤害也应该在落地点生成火花”。——`onLanded` 的 `hurts` 门（`impactSpeed ≥ FALL_DAMAGE_THRESHOLD && fallDistance > 3 格`）与撞伤同一条判据：扣血的落地在服务端伤害应用处补 `spawnLandingSparks(impactSpeed)`——同撞车火花的岩浆粒子与数量曲线 `min(2+impact·0.5,10)`，但中心在**落点**（车体 XZ、y+0.3、扩散 0.4）而非墙缘；不扣血的软着陆无火花。悬停/翻滚中的磨地火花（六十）不受影响。
+**验证**：`gradlew build -x test` 退出0；jar **8,907,579 字节**，2026-12-29 21:12:52；`git diff --check` 0。**未进游戏实测**：高处摔下扣血→落点岩浆火花迸发；软着陆（不扣血）无火花。
+
+
+#### 2026-12-29（六十二）轮胎空转动画：起步打滑视觉 + 手刹轰油
+
+**用户反馈**：“轮胎空转的动画效果没做出来”；追问选项后答“只是没有动画”。——链路逐段核实完好（椭圆饱和→wheelSpin→RPM free-rev→轮角快转→胎烟），但**街胎数学上永不饱和**（m12 起步单轮需求 ≈0.53g < 1g 上限，越野胎 0.93 临界，仅漂移胎 0.32 大幅饱和）→ 日常地板油起步轮子视觉冻结、毫无空转演出。修法（不改抓地/平衡）：
+- **起步打滑视觉**：`updateFrictionPhysics` 记录最载驱动轮的 `|fLonDemand|/capLon`（`launchSlipDemand`，纯视觉量）；`updateVisualState` 新分支——引擎运行、非手刹/抱死、油门>0.5、车速<`LAUNCH_SLIP_FADE_SPEED(6 m/s)`、需求比例>0.5 时，轮角在滚动率上叠加 `min(比例,1)×(1−车速/6)×油门因子 × getWheelSpinRate()`（发动机转速折算轮速，起步 flare rpm 下 m12 街胎 ≈2 转/s 虚影）。低油门/高车速自动消失；纯本地视觉（同 wheelSpin 的远程限制）。
+- **手刹轰油**：`updateEngineSpeed` 手刹分支改为“油门≤0→怠速；有油门→airborneRpm free-rev”（原来死怠速，轰油门毫无反应）；轮子仍走锁死冻结分支（抱死胎不转，物理正确）。
+- 全饱和（漂移胎）路径不动：wheelSpin 分支 ×3 快转 + SLIP_SMOKE 烟 + 转速飙升照旧。
+**验证**：`gradlew build -x test` 退出0；jar **8,907,844 字节**，2026-12-29 21:56:39；`git diff --check` 0。**未进游戏实测**：①街胎地板油起步：前 0.5-0.8s 轮子明显快转虚影、随车速淡出；②手刹+油门：转速表拉高、轮子不转、松手刹窜出；③漂移胎地板油：原全套（×3 快转+烟）不回归；④缓给油起步（<0.5 油门）无虚影。
+
+
+#### 2026-12-29（六十三）翻车残骸不再滚上坡：下坡重力带符号化
+
+**用户反馈**：“载具翻车之后不应该能滚上坡”。——根因在 `updateRollGravity`：`speed += g·sin·0.6·DT` **不看行进方向一律加速**。朝上坡滚的残骸也被“下坡重力”加速；缓坡（~20°）上 g·sin20°·0.6 ≈ μ0.2·g·cos20° 恰好抵消摩擦 → 残骸全速爬坡永不减速。
+
+**实现**（一处）：重力项乘以行进方向与下坡方向的 `cos(diff)` 并钳 `speed≥0`——**上坡减速到 0**，停在最高点由下坡舵向（1.2s 时间常数）转 ~1-2s 掉头，再加速滚回下坡；横坡分量≈0 不变；下坡加速照旧。残余动量仍可冲上一小段（动能换势能，物理正确），但不再有“重力帮忙爬坡”。
+**验证**：`gradlew build -x test` 退出0；jar **8,907,864 字节**，2026-12-29 21:58:31；`git diff --check` 0。**未进游戏实测**：①坡上翻车朝上坡滚：冲一小段→减速→停→滚回坡底；②朝下坡滚照旧加速到底；③横坡翻滚基本直行不变。
+
+
+#### 2026-12-29（六十四）三类火花改在接触点密集产生
+
+**用户需求**：“滑行，撞击，落地产生的火花应该在接触位置密集产生，而不是在实体位置产生”。——原实现：撞墙=实体位置+半盒偏移；磨地=实体位置+半盒沿滑向；落地=**实体正中心**（最离谱，火花飘在车底中心）。
+
+**实现**：新增 `hullCornersWorld()`（roll 棱柱 8 角的世界坐标，F3+B 调试同一套几何），三类喷火全部改为**按真实接触角拆分爆发**、紧凑扩散（0.12-0.15）：
+- **撞墙**：沿墙法向投影最远的角（前导面的竖直棱对，上下角天然覆盖撞击高度带），count 按角均分。
+- **磨地滑行**：当前检测面贴地环的最低角带（0.25）内**沿滑向最前的 2 个角**（前导棱，磨得最凶处），count 对半。
+- **落地**：全棱柱最低角带（0.25）内的所有角（整个底面一起拍地，平摔=4 角均分、斜摔=先着地的那 1-2 角全量）。
+数量曲线不变（撞/落 `min(2+impact·0.5,10)`、磨 `clamp(1+speed·0.4,1,4)`）。
+**验证**：`gradlew build -x test` 退出0；jar **8,908,988 字节**，2026-12-29 22:27:01；`git diff --check` 0。**未进游戏实测**：①摔落：火花从实际拍地的车角迸出而非车底中心；②撞墙：火花沿撞击面的竖直棱密集；③翻滚磨地：火花贴着前导棱蹭出。
+
+
+#### 2026-12-29（六十五）【热修】支点棱力矩让位油门回正：修“闪烁+下车后翻着”
+
+**用户反馈**：“载具驾驶一段时间之后会出现闪烁情况，下车后车子会翻过来”。——`run/logs/debug.log`（22:28:42-22:29:03）钉死机制：跳坡落地翻成 ROLL_OVER 后，**pitch 在 −143↔−195 摆动 20+ 秒永不衰减**（engine running、驾驶员按 W 油门回正）——回正弹簧有效 α≈10°/s² 被**六十的支点棱重力矩 ≈280°/s²** 压死，残骸永远翻不过平衡棱、来回荡（即“闪烁”），下车时仍扣着（即“翻过来”）。
+
+**实现**（一处条件）：`ROLL_PIVOT_TORQUE` 分支加 `!throttleRight` 门——**油门回正是驾驶员指令、独占姿态**，力矩只塑造被动翻滚与静置沉降；回正行为恢复六十之前的手感（~5s 拉回）。右键绞盘本就走独立分支不受影响。
+**验证**：`gradlew build -x test` 退出0；jar **8,908,984 字节**，2026-12-29 22:32:23；`git diff --check` 0。**未进游戏实测**：①翻车后按住 W：约 5s 拉回轮面（不再永远荡）；②不踩油门时翻滚的“犹豫-拍下”长方体节奏不回归丢失；③右键绞盘照旧。
+
+
+#### 2026-12-29（六十六）修“调整大小后辉光与范围框全消失”：mark 烙印自己的 Studio
+
+**用户反馈**：“工作站调整完大小后辉光贴图与范围框框都不显示了”。——你确认了 **mark 方块已挪到新四角但没辉光**：服务端 `applyResize` 链完整，坏在客户端——mark 靠 `findStudioContaining`（用**客户端控制台 BE 的 width/depth** 建矩形）认主，而客户端控制台的尺寸同步没跟上 resize → 新四角不在旧矩形里 → `blinkStudio=null` 永久 → 辉光、框框全灭。
+
+**实现**（根治，mark 不再依赖控制台的客户端同步）：
+- **mark 烙印**：`StudioMarkBlockEntity` 新增 `studioCmdPos/facing/width/depth` 四字段——控制台 `ensureMarkers` 对每个碰过的 mark（新放或已存在）调 `stampStudio(studio)`；`saveAdditional/loadAdditional` 持久化（区块重载也在）、`getUpdateTag` 覆写携带（BE 数据包随放随到，同控制台 width/depth 修法）。
+- **退回链**：`blinkSlot()` 的 2s 刷新里 `findStudioContaining` 找不到时**退回烙印几何**（`stampedStudio()`，含 `inFootprint` 自校验拒旧烙印）→ 占用查询/辉光/框框全恢复。控制台同步正常时扫描优先，烙印只是兜底。
+- 烙印随 `loadAdditional` 到达即失效 `blinkSlot` 缓存，下一查询帧立刻重解。
+**验证**：`gradlew build -x test` 退出0；jar **8,910,253 字节**，2026-12-29 22:40:35；`git diff --check` 0。**未进游戏实测**：①改大小后立刻有辉光+框框（新角、新矩形）；②旧存档已处于“坏状态”的 mark 没烙印——控制台 GUI 里点一次“应用”（同尺寸也行）即补烙印恢复；③区块重载后照常。
+
+
+#### 2026-12-29（六十七）【二修】resize 辉光消失：改走自定义 payload 直推尺寸
+
+**用户复测**：“工作站调整完大小后辉光贴图与范围框框都不显示了，这个问题还存在”（六十六烙印版无效）。——烙印走的是和原 bug **同一条原版 BE 数据包通道**（`sendBlockUpdated`），该通道在已加载客户端处不可靠（方块状态包到了所以 mark 挪动看得见，BE 数据包没到所以控制台/mark 的尺寸数据全是旧的）。
+
+**实现**：
+- 新 payload `StudioResizePayload(pos, width, depth)`（服务端→客户端，`ByteBufCodecs.VAR_INT`）；`applyResize` 在 setChanged/sendBlockUpdated 之外经 **`PacketDistributor.sendToPlayersTrackingChunk`** 广播——自定义 payload 通道是调教/刷新数据一直在用的、从未出错的传输层。
+- 客户端 handler：控制台 BE `adoptClientSize(w,d)` 直接改写宽深 + `StudioMarkBlockEntity.invalidateAllBlinkCaches()` 失效全部已加载 mark 缓存 → 下一渲染帧 `findStudioContaining` 用真实矩形重解，辉光/框框立即恢复。
+- 六十六的烙印链保留（NBT 持久化对区块重载仍有价值）。
+**验证**：`gradlew build -x test` 退出0；jar **8,912,968 字节**，2026-12-29 22:49:38；`git diff --check` 0。**未进游戏实测**：①改大小当帧辉光+框框即恢复（新角新矩形）；②多次连续改大小正常；③重进存档照常。
+
+
+#### 2026-12-29（五十六）F3+B 调试线十一改：非乘坐车深度测试、乘坐车透视置顶
+
+**用户澄清**：“不是开 F3+B 时 OBB 恒压线框没实现——而是开 F3+B 时，OBB 碰撞箱、探测点、重心**也要和线框一样不要覆盖在最上面**，但当玩家在这个载具上时要覆盖在最上面”。
+
+**实现**：
+- 新渲染类型 `OBB_LINES_DEPTH`（`OBB_LINES` 的孪生：**LEQUAL 深度测试**、不写深度、保留 VIEW_OFFSET_Z_LAYERING 防与重合的模型面 z-fight）：F3+B 调试线（OBB 黄框/棱柱/探测点十字/重心/垂线）对**所有非玩家乘坐**的载具用该批——被地形、墙、其他车体正确遮挡，与地面线框同一规则。
+- 逐车选批：`e.is(mc.player.getVehicle()) ? OBB_LINES : OBB_LINES_DEPTH`（玩家乘坐中=透视无深度测试，穿透自己车身可见探测点/重心）；endBatch 两个类型都 flush。
+- 五十三版的“线框恒在调试线之下”由同 handler 调用顺序继续保证；本改后非乘坐车的调试线还会被线框条带遮挡关系正常化（同为深度测试批，提交顺序：条带→调试线，等深度时调试线在上）。
+**验证**：`gradlew build -x test` 退出0；jar **8,906,712 字节**，2026-12-29 17:14:08；`git diff --check` 0。**未进游戏实测**：①站着看别人的车：黄框/白十字/绿方块被地形和其他车遮挡、不再穿透；②上车后：自己车的调试线透视置顶可见；③线框与调试线叠加关系正常。

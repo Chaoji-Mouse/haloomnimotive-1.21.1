@@ -8,10 +8,11 @@ import com.cmhh.haloomnimotive.block.CollisionFillerBlock;
 import com.cmhh.haloomnimotive.block.DesignDeskBlock;
 import com.cmhh.haloomnimotive.block.LatheBlock;
 import com.cmhh.haloomnimotive.block.GasStationBlock;
-import com.cmhh.haloomnimotive.block.StudioBaseBlock;
 import com.cmhh.haloomnimotive.block.StudioCmdBlock;
+import com.cmhh.haloomnimotive.block.StudioMarkBlock;
 import com.cmhh.haloomnimotive.block.entity.GasStationBlockEntity;
 import com.cmhh.haloomnimotive.block.entity.StudioCmdBlockEntity;
+import com.cmhh.haloomnimotive.block.entity.StudioMarkBlockEntity;
 import net.minecraft.world.level.block.SoundType;
 import com.cmhh.haloomnimotive.block.entity.DesignDeskBlockEntity;
 import com.cmhh.haloomnimotive.block.entity.LatheBlockEntity;
@@ -20,6 +21,7 @@ import com.cmhh.haloomnimotive.entity.LargeCaliberBulletEntity;
 import com.cmhh.haloomnimotive.entity.VehicleWheelEntity;
 import com.cmhh.haloomnimotive.item.BlueprintItem;
 import com.cmhh.haloomnimotive.item.CarKeyItem;
+import com.cmhh.haloomnimotive.item.StudioCmdBlockItem;
 import com.cmhh.haloomnimotive.menu.DesignDeskMenu;
 import com.cmhh.haloomnimotive.menu.LatheMenu;
 import com.cmhh.haloomnimotive.menu.StudioCmdMenu;
@@ -31,8 +33,12 @@ import com.cmhh.haloomnimotive.network.GenerateBlueprintPayload;
 import com.cmhh.haloomnimotive.network.GunnerAimPayload;
 import com.cmhh.haloomnimotive.network.LatheCountsPayload;
 import com.cmhh.haloomnimotive.network.LatheRequestPayload;
+import com.cmhh.haloomnimotive.network.StudioEditPayload;
 import com.cmhh.haloomnimotive.network.StudioInfoPayload;
 import com.cmhh.haloomnimotive.network.StudioRefreshPayload;
+import com.cmhh.haloomnimotive.network.StudioTuneInfoPayload;
+import com.cmhh.haloomnimotive.network.StudioResizePayload;
+import com.cmhh.haloomnimotive.network.StudioTunePayload;
 import com.cmhh.haloomnimotive.network.SwitchSeatPayload;
 import com.cmhh.haloomnimotive.network.SwitchWeaponPayload;
 import com.cmhh.haloomnimotive.network.VehicleBrakeStatePayload;
@@ -42,6 +48,7 @@ import com.cmhh.haloomnimotive.network.VehicleActionPayload;
 import com.cmhh.haloomnimotive.network.VehicleInfoPayload;
 import com.cmhh.haloomnimotive.network.VehicleMotionStatePayload;
 import com.cmhh.haloomnimotive.network.VehicleFirePayload;
+import com.cmhh.haloomnimotive.network.VehicleTunePayload;
 import com.cmhh.haloomnimotive.network.WeaponImpactSoundPayload;
 import com.cmhh.haloomnimotive.pack.PackManager;
 
@@ -132,22 +139,9 @@ public class HaloOmniMotive {
             () -> BlockEntityType.Builder.of(LatheBlockEntity::new, LATHE_BLOCK.get()).build(null));
     public static final DeferredItem<BlockItem> LATHE_BLOCK_ITEM = ITEMS.registerSimpleBlockItem("lathe", LATHE_BLOCK);
 
-    // Studio floor mat: a carpet-shaped block with STONE hardness/resistance, non-flammable and
-    // waterloggable (see StudioBaseBlock). Texture: assets/haloomnimotive/textures/block/studio_base.png.
-    public static final DeferredBlock<StudioBaseBlock> STUDIO_BASE_BLOCK = BLOCKS.register("studio_base",
-            () -> new StudioBaseBlock(BlockBehaviour.Properties.of()
-                    .mapColor(MapColor.STONE)
-                    // Stone's numbers: hardness 1.5, blast resistance 6.0. No ignitedByLava(), so it cannot burn.
-                    .strength(1.5F, 6.0F)
-                    .sound(SoundType.STONE)
-                    .noOcclusion()
-                    .isViewBlocking((state, level, pos) -> false)
-                    .isSuffocating((state, level, pos) -> false)));
-    public static final DeferredItem<BlockItem> STUDIO_BASE_BLOCK_ITEM =
-            ITEMS.registerSimpleBlockItem("studio_base", STUDIO_BASE_BLOCK);
-
-    // Studio console: two blocks tall, four-way facing, bolted to a studio_base on its BACK face, and the host
-    // of the "载具详细" GUI (see StudioCmdBlock / StudioCmdBlockEntity / StudioCmdScreen).
+    // Studio console: two blocks tall, four-way facing, and the host of the studio GUI. Since 2026-12-28
+    // it carries its own area (width x depth, default 3x3 behind the console) - the studio_base floor block
+    // and its scanning have been removed.
     public static final DeferredBlock<StudioCmdBlock> STUDIO_CMD_BLOCK = BLOCKS.register("studio_cmd",
             () -> new StudioCmdBlock(BlockBehaviour.Properties.of()
                     .mapColor(MapColor.METAL)
@@ -157,12 +151,30 @@ public class HaloOmniMotive {
     public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<StudioCmdBlockEntity>> STUDIO_CMD_BE =
             BLOCK_ENTITY_TYPES.register("studio_cmd",
                     () -> BlockEntityType.Builder.of(StudioCmdBlockEntity::new, STUDIO_CMD_BLOCK.get()).build(null));
-    public static final DeferredItem<BlockItem> STUDIO_CMD_BLOCK_ITEM =
-            ITEMS.registerSimpleBlockItem("studio_cmd", STUDIO_CMD_BLOCK);
+    public static final DeferredItem<BlockItem> STUDIO_CMD_BLOCK_ITEM = ITEMS.register("studio_cmd",
+            () -> new StudioCmdBlockItem(STUDIO_CMD_BLOCK.get(), new Item.Properties()));
+
+    // Studio area corner mark: an internal, non-colliding visual block (no item) placed by the console
+    // block entity at the four corners of the working area. Drawn by StudioMarkRenderer from the mark geo.
+    public static final DeferredBlock<StudioMarkBlock> STUDIO_MARK_BLOCK = BLOCKS.register("studio_mark",
+            () -> new StudioMarkBlock(BlockBehaviour.Properties.of()
+                    .mapColor(MapColor.METAL)
+                    .strength(-1.0F, 3600000.0F)
+                    .sound(SoundType.STONE)
+                    .noCollission()
+                    .noOcclusion()
+                    .noLootTable()
+                    .isViewBlocking((state, level, pos) -> false)
+                    .isSuffocating((state, level, pos) -> false)
+                    // 2026-12-29: the corner marks glow like torches (user: "应该发出和火把一样的光").
+                    .lightLevel(state -> 14)));
+    public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<StudioMarkBlockEntity>> STUDIO_MARK_BE =
+            BLOCK_ENTITY_TYPES.register("studio_mark",
+                    () -> BlockEntityType.Builder.of(StudioMarkBlockEntity::new, STUDIO_MARK_BLOCK.get()).build(null));
 
     // Gas station: a three-block-tall column holding EITHER one liquid fuel (16 buckets) OR electricity
-    // (1600 FE), never two - see GasStationBlockEntity. Its BACK face attaches to a studio_base, and the
-    // studio console lists every linked station as its own "加油站N" page.
+    // (1600 FE), never two - see GasStationBlockEntity. A station placed anywhere inside a studio footprint
+    // is detected by that console and listed as its own "加油站N" page.
     public static final DeferredBlock<GasStationBlock> GAS_STATION_BLOCK = BLOCKS.register("gas_station",
             () -> new GasStationBlock(BlockBehaviour.Properties.of()
                     .mapColor(MapColor.METAL)
@@ -341,7 +353,6 @@ public class HaloOmniMotive {
                         output.accept(AP_BULLET.get());
                         output.accept(FUSE.get());
                         output.accept(ROCKET.get());
-                        output.accept(STUDIO_BASE_BLOCK_ITEM.get());
                         output.accept(STUDIO_CMD_BLOCK_ITEM.get());
                         output.accept(GAS_STATION_BLOCK_ITEM.get());
                         output.accept(DIESEL_BUCKET.get());
@@ -427,6 +438,31 @@ public class HaloOmniMotive {
                 StudioInfoPayload.TYPE,
                 StudioInfoPayload.STREAM_CODEC,
                 StudioInfoPayload::handle);
+        event.registrar("6").playToServer(
+                StudioEditPayload.TYPE,
+                StudioEditPayload.STREAM_CODEC,
+                StudioEditPayload::handle);
+        // Studio console "载具调教" page: the apply request (client -> server) and the tune info /
+        // per-vehicle tune broadcasts (server -> client). See StudioTunePayload / StudioTuneInfoPayload
+        // / VehicleTunePayload.
+        event.registrar("6").playToServer(
+                StudioTunePayload.TYPE,
+                StudioTunePayload.STREAM_CODEC,
+                StudioTunePayload::handle);
+        event.registrar("6").playToClient(
+                StudioTuneInfoPayload.TYPE,
+                StudioTuneInfoPayload.STREAM_CODEC,
+                StudioTuneInfoPayload::handle);
+        event.registrar("6").playToClient(
+                VehicleTunePayload.TYPE,
+                VehicleTunePayload.STREAM_CODEC,
+                VehicleTunePayload::handle);
+        // Studio console RESIZE push (server -> client): the live size change must reach the
+        // already-loaded clients without waiting for a chunk resync (2026-12-29 resize glow bug).
+        event.registrar("6").playToClient(
+                StudioResizePayload.TYPE,
+                StudioResizePayload.STREAM_CODEC,
+                StudioResizePayload::handle);
         // Vehicle GUI: one client->server action payload (refresh / repair / open / open-storage) and one
         // server->client panel payload. Both directions must be registered or opening the screen throws.
         event.registrar("6").playToServer(
